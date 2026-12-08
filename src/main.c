@@ -6,6 +6,19 @@
 #include <string.h>
 #include <unistd.h>
 
+static int on_edge_timer(void *data) {
+    struct swm_server *s = data;
+    if (!s->running || s->show_hotkeys || s->active_edge == SWM_EDGE_NONE || s->edge_fired) {
+        return 0;
+    }
+    const struct swm_edge_bind *eb = swm_config_match_edge(&s->config, s->active_edge);
+    if (eb) {
+        s->edge_fired = true;
+        swm_execute_action(s, eb->action, eb->arg);
+    }
+    return 0;
+}
+
 static int on_signal(int sig, void *data) {
     struct swm_server *s = data;
     (void)sig;
@@ -129,6 +142,7 @@ int main(int argc, char **argv) {
     server.loop = wl_display_get_event_loop(server.display);
 
     swm_layout_init(&server.layout, (double)width, (double)height, 1.0);
+    swm_layout_apply_config(&server.layout, &server.config);
 
     if (!swm_wl_core_init(&server) ||
         !swm_xdg_shell_init(&server) ||
@@ -161,6 +175,7 @@ int main(int argc, char **argv) {
     struct wl_event_source *sigint = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, &server);
     struct wl_event_source *sigterm = wl_event_loop_add_signal(server.loop, SIGTERM, on_signal, &server);
     server.frame_timer = wl_event_loop_add_timer(server.loop, on_frame_timer, &server);
+    server.edge_timer = wl_event_loop_add_timer(server.loop, on_edge_timer, &server);
 
     fprintf(stderr,
             "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan nested %dx%d, config=%s)\n",
@@ -170,6 +185,7 @@ int main(int argc, char **argv) {
     swm_schedule_redraw(&server);
     wl_display_run(server.display);
 
+    wl_event_source_remove(server.edge_timer);
     wl_event_source_remove(server.frame_timer);
     wl_event_source_remove(sigint);
     wl_event_source_remove(sigterm);
@@ -177,6 +193,7 @@ int main(int argc, char **argv) {
     swm_vk_destroy(server.vk);
     server.backend->ops->destroy(server.backend);
     swm_wl_core_finish(&server);
+    swm_layout_finish(&server.layout);
     swm_config_free(&server.config);
     wl_display_destroy(server.display);
     return 0;

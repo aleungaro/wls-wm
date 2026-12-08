@@ -315,7 +315,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         } else if (!surf->current_buffer && view->mapped) {
             view->mapped = false;
             swm_layout_remove_view(&s->layout, view);
-            swm_seat_set_keyboard_focus(s, s->layout.focused);
+            swm_configure_all_views(s);
+            swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         }
     }
 
@@ -679,10 +680,20 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
                              uint32_t button, uint32_t state) {
+    if (s->layout.overview_active) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            if (s->pointer_focus) {
+                swm_layout_focus_view(&s->layout, s->pointer_focus);
+                swm_seat_set_keyboard_focus(s, s->pointer_focus);
+            }
+            swm_layout_set_overview(&s->layout, false);
+            swm_schedule_redraw(s);
+        }
+        return; /* Swallow click used to pick window from Scale Overview */
+    }
     if (state == WL_POINTER_BUTTON_STATE_PRESSED && s->pointer_focus) {
         /* Click-to-focus + smoothly glide clicked column into view */
-        s->layout.focused = s->pointer_focus;
-        swm_layout_ensure_focused_visible(&s->layout);
+        swm_layout_focus_view(&s->layout, s->pointer_focus);
         swm_seat_set_keyboard_focus(s, s->pointer_focus);
     }
     if (s->pointer_focus && s->pointer_focus->surface) {

@@ -9,41 +9,59 @@
 #include <unistd.h>
 
 static const char *DEFAULT_CONFIG_TEXT =
-    "# scrollwm shortcut configuration\n"
+    "# scrollwm configuration (v0.2 — Enlightenment x Niri big-screen edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $SCROLLWM_CONFIG\n"
     "#   3. $XDG_CONFIG_HOME/scrollwm/config.conf (default: ~/.config/scrollwm/config.conf)\n"
     "#\n"
-    "# Modifiers: Mod (resolves to 'mod' below), Alt, Super, Shift, Ctrl\n"
+    "# Layout options:\n"
+    "#   mod           = alt | super\n"
+    "#   center_mode   = on-overflow | always | never\n"
+    "#   widths        = 33%, 50%, 66%, 100%   (supports % and px, e.g. 960px)\n"
+    "#   edge_dwell_ms = 220                   (Enlightenment hot-edge dwell delay)\n"
+    "#\n"
+    "# Modifiers: Mod, Alt, Super, Shift, Ctrl\n"
+    "# Edges: top-left, top-right, bottom-left, bottom-right, left, right, top, bottom\n"
     "# Actions:\n"
-    "#   spawn <command...>\n"
-    "#   focus-left | focus-right\n"
-    "#   move-left  | move-right\n"
-    "#   cycle-width\n"
-    "#   close\n"
-    "#   show-hotkeys\n"
-    "#   reload-config\n"
-    "#   quit\n"
+    "#   spawn <cmd...> | focus-left | focus-right | focus-up | focus-down\n"
+    "#   workspace-up | workspace-down | move-left | move-right\n"
+    "#   move-workspace-up | move-workspace-down | consume-window | expel-window\n"
+    "#   cycle-width | center-column | toggle-overview | close | show-hotkeys\n"
+    "#   reload-config | quit\n"
     "\n"
-    "# Use 'alt' when running nested inside niri/sway/hyprland, 'super' on bare-metal TTY.\n"
-    "mod = alt\n"
+    "mod           = alt\n"
+    "center_mode   = on-overflow\n"
+    "widths        = 33%, 50%, 66%, 100%\n"
+    "edge_dwell_ms = 220\n"
     "\n"
-    "bind = Mod+Return,        spawn alacritty\n"
-    "bind = Mod+h,             focus-left\n"
-    "bind = Mod+Left,          focus-left\n"
-    "bind = Mod+l,             focus-right\n"
-    "bind = Mod+Right,         focus-right\n"
-    "bind = Mod+Shift+h,       move-left\n"
-    "bind = Mod+Shift+Left,    move-left\n"
-    "bind = Mod+Shift+l,       move-right\n"
-    "bind = Mod+Shift+Right,   move-right\n"
-    "bind = Mod+r,             cycle-width\n"
-    "bind = Mod+q,             close\n"
-    "bind = Mod+F1,            show-hotkeys\n"
+    "# Enlightenment-style hot corner / edge bindings\n"
+    "edge = top-left, toggle-overview\n"
+    "\n"
+    "# Keybindings\n"
+    "bind = Mod+Return,         spawn alacritty\n"
+    "bind = Mod+Tab,            toggle-overview\n"
+    "bind = Mod+h,              focus-left\n"
+    "bind = Mod+Left,           focus-left\n"
+    "bind = Mod+l,              focus-right\n"
+    "bind = Mod+Right,          focus-right\n"
+    "bind = Mod+k,              focus-up\n"
+    "bind = Mod+Up,             focus-up\n"
+    "bind = Mod+j,              focus-down\n"
+    "bind = Mod+Down,           focus-down\n"
+    "bind = Mod+Shift+h,        move-left\n"
+    "bind = Mod+Shift+l,        move-right\n"
+    "bind = Mod+Shift+k,        move-workspace-up\n"
+    "bind = Mod+Shift+j,        move-workspace-down\n"
+    "bind = Mod+bracketleft,    consume-window\n"
+    "bind = Mod+bracketright,   expel-window\n"
+    "bind = Mod+r,              cycle-width\n"
+    "bind = Mod+c,              center-column\n"
+    "bind = Mod+q,              close\n"
+    "bind = Mod+F1,             show-hotkeys\n"
     "bind = Mod+Shift+question, show-hotkeys\n"
-    "bind = Mod+Shift+r,       reload-config\n"
-    "bind = Mod+Shift+e,       quit\n";
+    "bind = Mod+Shift+r,        reload-config\n"
+    "bind = Mod+Shift+e,        quit\n";
 
 static char *trim(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
@@ -65,6 +83,14 @@ static bool streq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+static void set_default_widths(struct swm_config *cfg) {
+    cfg->width_preset_count = 4;
+    cfg->width_presets[0] = (struct swm_width_preset){ 0.3333333333, false };
+    cfg->width_presets[1] = (struct swm_width_preset){ 0.5,          false };
+    cfg->width_presets[2] = (struct swm_width_preset){ 0.6666666667, false };
+    cfg->width_presets[3] = (struct swm_width_preset){ 1.0,          false };
+}
+
 static void add_bind(struct swm_config *cfg, uint32_t mods, xkb_keysym_t sym,
                      enum swm_action_type action, const char *arg) {
     if (cfg->bind_count >= SWM_MAX_BINDS) {
@@ -77,6 +103,17 @@ static void add_bind(struct swm_config *cfg, uint32_t mods, xkb_keysym_t sym,
     b->arg = arg ? strdup(arg) : NULL;
 }
 
+static void add_edge_bind(struct swm_config *cfg, enum swm_edge_zone zone,
+                          enum swm_action_type action, const char *arg) {
+    if (cfg->edge_bind_count >= SWM_MAX_EDGE_BINDS || zone == SWM_EDGE_NONE) {
+        return;
+    }
+    struct swm_edge_bind *eb = &cfg->edge_binds[cfg->edge_bind_count++];
+    eb->zone = zone;
+    eb->action = action;
+    eb->arg = arg ? strdup(arg) : NULL;
+}
+
 void swm_config_free(struct swm_config *cfg) {
     if (!cfg) return;
     for (int i = 0; i < cfg->bind_count; i++) {
@@ -84,30 +121,48 @@ void swm_config_free(struct swm_config *cfg) {
         cfg->binds[i].arg = NULL;
     }
     cfg->bind_count = 0;
+    for (int i = 0; i < cfg->edge_bind_count; i++) {
+        free(cfg->edge_binds[i].arg);
+        cfg->edge_binds[i].arg = NULL;
+    }
+    cfg->edge_bind_count = 0;
     free(cfg->path);
     cfg->path = NULL;
 }
 
 void swm_config_init_defaults(struct swm_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mod_mask = SWM_MOD_ALT; /* Safe default in nested mode (avoids host WM Super grab) */
+    cfg->mod_mask = SWM_MOD_ALT;
+    cfg->center_mode = SWM_CENTER_ON_OVERFLOW;
+    cfg->edge_dwell_ms = 220;
+    set_default_widths(cfg);
+
+    add_edge_bind(cfg, SWM_EDGE_TOP_LEFT, SWM_ACT_TOGGLE_OVERVIEW, NULL);
 
     uint32_t m = cfg->mod_mask;
-    add_bind(cfg, m,                XKB_KEY_Return, SWM_ACT_SPAWN,         "alacritty");
-    add_bind(cfg, m,                XKB_KEY_h,      SWM_ACT_FOCUS_LEFT,    NULL);
-    add_bind(cfg, m,                XKB_KEY_Left,   SWM_ACT_FOCUS_LEFT,    NULL);
-    add_bind(cfg, m,                XKB_KEY_l,      SWM_ACT_FOCUS_RIGHT,   NULL);
-    add_bind(cfg, m,                XKB_KEY_Right,  SWM_ACT_FOCUS_RIGHT,   NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_h,     SWM_ACT_MOVE_LEFT,     NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_Left,  SWM_ACT_MOVE_LEFT,     NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_l,     SWM_ACT_MOVE_RIGHT,    NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_Right, SWM_ACT_MOVE_RIGHT,    NULL);
-    add_bind(cfg, m,                XKB_KEY_r,        SWM_ACT_CYCLE_WIDTH,   NULL);
-    add_bind(cfg, m,                XKB_KEY_q,        SWM_ACT_CLOSE,         NULL);
-    add_bind(cfg, m,                XKB_KEY_F1,       SWM_ACT_SHOW_HOTKEYS,  NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question, SWM_ACT_SHOW_HOTKEYS, NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,       SWM_ACT_RELOAD_CONFIG, NULL);
-    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_e,       SWM_ACT_QUIT,          NULL);
+    add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "alacritty");
+    add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
+    add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
+    add_bind(cfg, m,                 XKB_KEY_Left,         SWM_ACT_FOCUS_LEFT,      NULL);
+    add_bind(cfg, m,                 XKB_KEY_l,            SWM_ACT_FOCUS_RIGHT,     NULL);
+    add_bind(cfg, m,                 XKB_KEY_Right,        SWM_ACT_FOCUS_RIGHT,     NULL);
+    add_bind(cfg, m,                 XKB_KEY_k,            SWM_ACT_FOCUS_UP,        NULL);
+    add_bind(cfg, m,                 XKB_KEY_Up,           SWM_ACT_FOCUS_UP,        NULL);
+    add_bind(cfg, m,                 XKB_KEY_j,            SWM_ACT_FOCUS_DOWN,      NULL);
+    add_bind(cfg, m,                 XKB_KEY_Down,         SWM_ACT_FOCUS_DOWN,      NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_h,            SWM_ACT_MOVE_LEFT,       NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_l,            SWM_ACT_MOVE_RIGHT,      NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_k,            SWM_ACT_MOVE_WS_UP,      NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_j,            SWM_ACT_MOVE_WS_DOWN,    NULL);
+    add_bind(cfg, m,                 XKB_KEY_bracketleft,  SWM_ACT_CONSUME_WINDOW,  NULL);
+    add_bind(cfg, m,                 XKB_KEY_bracketright, SWM_ACT_EXPEL_WINDOW,    NULL);
+    add_bind(cfg, m,                 XKB_KEY_r,            SWM_ACT_CYCLE_WIDTH,     NULL);
+    add_bind(cfg, m,                 XKB_KEY_c,            SWM_ACT_CENTER_COLUMN,   NULL);
+    add_bind(cfg, m,                 XKB_KEY_q,            SWM_ACT_CLOSE,           NULL);
+    add_bind(cfg, m,                 XKB_KEY_F1,           SWM_ACT_SHOW_HOTKEYS,    NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question,     SWM_ACT_SHOW_HOTKEYS,    NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,            SWM_ACT_RELOAD_CONFIG,   NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_e,            SWM_ACT_QUIT,            NULL);
 }
 
 static bool parse_combo(const struct swm_config *cfg, char *combo,
@@ -136,7 +191,7 @@ static bool parse_combo(const struct swm_config *cfg, char *combo,
             mods |= SWM_MOD_CTRL;
         } else {
             if (sym != XKB_KEY_NoSymbol) {
-                return false; /* Multiple non-modifier keys in one combo */
+                return false;
             }
             sym = xkb_keysym_from_name(part, XKB_KEYSYM_CASE_INSENSITIVE);
             if (sym == XKB_KEY_NoSymbol) {
@@ -153,12 +208,58 @@ static bool parse_combo(const struct swm_config *cfg, char *combo,
     return true;
 }
 
+static enum swm_edge_zone parse_edge_zone(const char *s) {
+    if (streq_ci(s, "top-left"))     return SWM_EDGE_TOP_LEFT;
+    if (streq_ci(s, "top-right"))    return SWM_EDGE_TOP_RIGHT;
+    if (streq_ci(s, "bottom-left"))  return SWM_EDGE_BOTTOM_LEFT;
+    if (streq_ci(s, "bottom-right")) return SWM_EDGE_BOTTOM_RIGHT;
+    if (streq_ci(s, "left"))         return SWM_EDGE_LEFT;
+    if (streq_ci(s, "right"))        return SWM_EDGE_RIGHT;
+    if (streq_ci(s, "top"))          return SWM_EDGE_TOP;
+    if (streq_ci(s, "bottom"))       return SWM_EDGE_BOTTOM;
+    return SWM_EDGE_NONE;
+}
+
+static bool parse_widths(struct swm_config *cfg, char *val) {
+    cfg->width_preset_count = 0;
+    char *tok = val;
+    while (tok && *tok && cfg->width_preset_count < SWM_MAX_WIDTH_PRESETS) {
+        char *comma = strchr(tok, ',');
+        if (comma) *comma = '\0';
+        char *item = trim(tok);
+        tok = comma ? (comma + 1) : NULL;
+        if (*item == '\0') continue;
+
+        char *end = NULL;
+        double v = strtod(item, &end);
+        if (end == item || v <= 0.0) return false;
+        end = trim(end);
+
+        struct swm_width_preset p;
+        if (strcmp(end, "%") == 0) {
+            if (v < 10.0 || v > 100.0) return false;
+            p.value = v / 100.0;
+            p.is_px = false;
+        } else if (streq_ci(end, "px")) {
+            if (v < 160.0 || v > 7680.0) return false;
+            p.value = v;
+            p.is_px = true;
+        } else if (*end == '\0' && v > 0.05 && v <= 1.0) {
+            p.value = v;
+            p.is_px = false;
+        } else {
+            return false;
+        }
+        cfg->width_presets[cfg->width_preset_count++] = p;
+    }
+    return cfg->width_preset_count > 0;
+}
+
 static bool parse_action(char *act_str, enum swm_action_type *out_act, const char **out_arg) {
     *out_arg = NULL;
     char *s = trim(act_str);
     if (*s == '\0') return false;
 
-    /* Split first word (action name) from optional arguments */
     char *sp = s;
     while (*sp && !isspace((unsigned char)*sp)) sp++;
     char *arg = NULL;
@@ -173,34 +274,25 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
         *out_act = SWM_ACT_SPAWN;
         *out_arg = arg;
         return true;
-    } else if (streq_ci(s, "focus-left")) {
-        *out_act = SWM_ACT_FOCUS_LEFT;
-        return true;
-    } else if (streq_ci(s, "focus-right")) {
-        *out_act = SWM_ACT_FOCUS_RIGHT;
-        return true;
-    } else if (streq_ci(s, "move-left")) {
-        *out_act = SWM_ACT_MOVE_LEFT;
-        return true;
-    } else if (streq_ci(s, "move-right")) {
-        *out_act = SWM_ACT_MOVE_RIGHT;
-        return true;
-    } else if (streq_ci(s, "cycle-width")) {
-        *out_act = SWM_ACT_CYCLE_WIDTH;
-        return true;
-    } else if (streq_ci(s, "close")) {
-        *out_act = SWM_ACT_CLOSE;
-        return true;
-    } else if (streq_ci(s, "show-hotkeys")) {
-        *out_act = SWM_ACT_SHOW_HOTKEYS;
-        return true;
-    } else if (streq_ci(s, "reload-config")) {
-        *out_act = SWM_ACT_RELOAD_CONFIG;
-        return true;
-    } else if (streq_ci(s, "quit")) {
-        *out_act = SWM_ACT_QUIT;
-        return true;
-    }
+    } else if (streq_ci(s, "focus-left"))          { *out_act = SWM_ACT_FOCUS_LEFT; return true; }
+    else if (streq_ci(s, "focus-right"))           { *out_act = SWM_ACT_FOCUS_RIGHT; return true; }
+    else if (streq_ci(s, "focus-up"))              { *out_act = SWM_ACT_FOCUS_UP; return true; }
+    else if (streq_ci(s, "focus-down"))            { *out_act = SWM_ACT_FOCUS_DOWN; return true; }
+    else if (streq_ci(s, "workspace-up"))          { *out_act = SWM_ACT_WORKSPACE_UP; return true; }
+    else if (streq_ci(s, "workspace-down"))        { *out_act = SWM_ACT_WORKSPACE_DOWN; return true; }
+    else if (streq_ci(s, "move-left"))             { *out_act = SWM_ACT_MOVE_LEFT; return true; }
+    else if (streq_ci(s, "move-right"))            { *out_act = SWM_ACT_MOVE_RIGHT; return true; }
+    else if (streq_ci(s, "move-workspace-up"))     { *out_act = SWM_ACT_MOVE_WS_UP; return true; }
+    else if (streq_ci(s, "move-workspace-down"))   { *out_act = SWM_ACT_MOVE_WS_DOWN; return true; }
+    else if (streq_ci(s, "consume-window"))        { *out_act = SWM_ACT_CONSUME_WINDOW; return true; }
+    else if (streq_ci(s, "expel-window"))          { *out_act = SWM_ACT_EXPEL_WINDOW; return true; }
+    else if (streq_ci(s, "cycle-width"))           { *out_act = SWM_ACT_CYCLE_WIDTH; return true; }
+    else if (streq_ci(s, "center-column"))         { *out_act = SWM_ACT_CENTER_COLUMN; return true; }
+    else if (streq_ci(s, "toggle-overview"))       { *out_act = SWM_ACT_TOGGLE_OVERVIEW; return true; }
+    else if (streq_ci(s, "close"))                 { *out_act = SWM_ACT_CLOSE; return true; }
+    else if (streq_ci(s, "show-hotkeys"))          { *out_act = SWM_ACT_SHOW_HOTKEYS; return true; }
+    else if (streq_ci(s, "reload-config"))         { *out_act = SWM_ACT_RELOAD_CONFIG; return true; }
+    else if (streq_ci(s, "quit"))                  { *out_act = SWM_ACT_QUIT; return true; }
     return false;
 }
 
@@ -213,6 +305,9 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     struct swm_config next;
     memset(&next, 0, sizeof(next));
     next.mod_mask = SWM_MOD_ALT;
+    next.center_mode = SWM_CENTER_ON_OVERFLOW;
+    next.edge_dwell_ms = 220;
+    set_default_widths(&next);
     next.path = strdup(path);
 
     char line[1024];
@@ -221,7 +316,6 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
 
     while (fgets(line, sizeof(line), f)) {
         lineno++;
-        /* Strip comments (# ...) */
         char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
 
@@ -249,6 +343,57 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 ok = false;
                 break;
             }
+        } else if (streq_ci(key, "center_mode")) {
+            if (streq_ci(val, "never")) {
+                next.center_mode = SWM_CENTER_NEVER;
+            } else if (streq_ci(val, "on-overflow")) {
+                next.center_mode = SWM_CENTER_ON_OVERFLOW;
+            } else if (streq_ci(val, "always")) {
+                next.center_mode = SWM_CENTER_ALWAYS;
+            } else {
+                fprintf(stderr, "[config] %s:%d: invalid center_mode '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "widths")) {
+            if (!parse_widths(&next, val)) {
+                fprintf(stderr, "[config] %s:%d: invalid widths list\n", path, lineno);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "edge_dwell_ms")) {
+            char *end = NULL;
+            long ms = strtol(val, &end, 10);
+            if (end == val || ms < 20 || ms > 5000) {
+                fprintf(stderr, "[config] %s:%d: edge_dwell_ms must be 20..5000\n", path, lineno);
+                ok = false;
+                break;
+            }
+            next.edge_dwell_ms = (int)ms;
+        } else if (streq_ci(key, "edge")) {
+            char *comma = strchr(val, ',');
+            if (!comma) {
+                fprintf(stderr, "[config] %s:%d: edge syntax is 'edge = <zone>, <action>'\n",
+                        path, lineno);
+                ok = false;
+                break;
+            }
+            *comma = '\0';
+            enum swm_edge_zone zone = parse_edge_zone(trim(val));
+            enum swm_action_type act = SWM_ACT_NONE;
+            const char *arg = NULL;
+            if (zone == SWM_EDGE_NONE) {
+                fprintf(stderr, "[config] %s:%d: unknown edge zone '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+            if (!parse_action(comma + 1, &act, &arg)) {
+                fprintf(stderr, "[config] %s:%d: invalid edge action '%s'\n",
+                        path, lineno, comma + 1);
+                ok = false;
+                break;
+            }
+            add_edge_bind(&next, zone, act, arg);
         } else if (streq_ci(key, "bind")) {
             char *comma = strchr(val, ',');
             if (!comma) {
@@ -293,11 +438,10 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         return false;
     }
 
-    /* Transactional swap: only replace active config after full validation */
     swm_config_free(cfg);
     *cfg = next;
-    fprintf(stderr, "[config] loaded %d keybindings from %s (Mod=%s)\n",
-            cfg->bind_count, cfg->path,
+    fprintf(stderr, "[config] loaded %d binds, %d edge binds from %s (Mod=%s)\n",
+            cfg->bind_count, cfg->edge_bind_count, cfg->path,
             (cfg->mod_mask == SWM_MOD_SUPER) ? "Super" : "Alt");
     return true;
 }
@@ -323,7 +467,7 @@ static bool write_default_user_config(const char *dir, const char *path) {
         fprintf(stderr, "[config] failed to create config dir '%s': %s\n", dir, strerror(errno));
         return false;
     }
-    FILE *f = fopen(path, "wx"); /* O_EXCL: never overwrite existing file */
+    FILE *f = fopen(path, "wx");
     if (!f) {
         return errno == EEXIST;
     }
@@ -339,7 +483,6 @@ static bool write_default_user_config(const char *dir, const char *path) {
 bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
     swm_config_init_defaults(cfg);
 
-    /* 1. CLI --config / -c */
     if (override_path) {
         if (!swm_config_load_file(cfg, override_path)) {
             fprintf(stderr, "[config] failed to load '%s', keeping built-in defaults\n",
@@ -349,7 +492,6 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         return true;
     }
 
-    /* 2. $SCROLLWM_CONFIG environment variable (mirrors NIRI_CONFIG) */
     const char *env_cfg = getenv("SCROLLWM_CONFIG");
     if (env_cfg && env_cfg[0] != '\0') {
         if (!swm_config_load_file(cfg, env_cfg)) {
@@ -360,7 +502,6 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         return true;
     }
 
-    /* 3. XDG Base Directory: $XDG_CONFIG_HOME/scrollwm/config.conf or ~/.config/scrollwm/config.conf */
     char dir[512];
     char path[560];
     const char *xdg = getenv("XDG_CONFIG_HOME");
@@ -377,7 +518,6 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
     if (dir[0] != '\0') {
         snprintf(path, sizeof(path), "%s/config.conf", dir);
         if (access(path, R_OK) != 0) {
-            /* Auto-bootstrap default config on first run (like niri) */
             write_default_user_config(dir, path);
         }
         if (access(path, R_OK) == 0 && swm_config_load_file(cfg, path)) {
@@ -385,7 +525,6 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         }
     }
 
-    /* Do not auto-load ./config.conf from arbitrary CWDs (security); use -c explicitly */
     fprintf(stderr, "[config] no user config available; using built-in defaults (Mod=Alt)\n");
     return true;
 }
@@ -395,6 +534,7 @@ bool swm_config_reload(struct swm_config *cfg) {
         return swm_config_load_auto(cfg, NULL);
     }
     char *saved_path = strdup(cfg->path);
+    if (!saved_path) return false;
     bool ok = swm_config_load_file(cfg, saved_path);
     if (!ok) {
         fprintf(stderr, "[config] reload failed; keeping previous active config\n");
@@ -409,6 +549,16 @@ const struct swm_keybind *swm_config_match_bind(const struct swm_config *cfg,
     for (int i = 0; i < cfg->bind_count; i++) {
         if (cfg->binds[i].mods == mods && cfg->binds[i].sym == norm) {
             return &cfg->binds[i];
+        }
+    }
+    return NULL;
+}
+
+const struct swm_edge_bind *swm_config_match_edge(const struct swm_config *cfg,
+                                                  enum swm_edge_zone zone) {
+    for (int i = 0; i < cfg->edge_bind_count; i++) {
+        if (cfg->edge_binds[i].zone == zone) {
+            return &cfg->edge_binds[i];
         }
     }
     return NULL;

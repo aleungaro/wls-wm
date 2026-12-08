@@ -34,7 +34,132 @@ struct nested_backend {
     uint32_t mods;
 };
 
-/* ---------- Compositor Keybindings ---------- */
+/* ---------- Unified Action Dispatcher & Hot Edges ---------- */
+
+void swm_configure_all_views(struct swm_server *s) {
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &s->layout.workspaces, link) {
+        struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                swm_view_configure(v);
+            }
+        }
+    }
+}
+
+void swm_execute_action(struct swm_server *s, enum swm_action_type action, const char *arg) {
+    switch (action) {
+    case SWM_ACT_SPAWN:
+        fprintf(stderr, "[scrollwm] spawn: %s\n", arg ? arg : "");
+        if (s->layout.overview_active) {
+            swm_layout_set_overview(&s->layout, false);
+        }
+        swm_spawn_cmd(s, arg);
+        break;
+    case SWM_ACT_FOCUS_LEFT:
+        swm_layout_focus_dir(&s->layout, -1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_FOCUS_RIGHT:
+        swm_layout_focus_dir(&s->layout, 1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_FOCUS_UP:
+        swm_layout_focus_vert(&s->layout, -1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_FOCUS_DOWN:
+        swm_layout_focus_vert(&s->layout, 1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_WORKSPACE_UP:
+        swm_layout_switch_workspace(&s->layout, -1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_WORKSPACE_DOWN:
+        swm_layout_switch_workspace(&s->layout, 1);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_MOVE_LEFT:
+        swm_layout_move_column(&s->layout, -1);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_MOVE_RIGHT:
+        swm_layout_move_column(&s->layout, 1);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_MOVE_WS_UP:
+        swm_layout_move_to_workspace(&s->layout, -1);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_MOVE_WS_DOWN:
+        swm_layout_move_to_workspace(&s->layout, 1);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_CONSUME_WINDOW:
+        swm_layout_consume_window(&s->layout);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_EXPEL_WINDOW:
+        swm_layout_expel_window(&s->layout);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_CYCLE_WIDTH:
+        swm_layout_cycle_width(&s->layout);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_CENTER_COLUMN:
+        swm_layout_center_column(&s->layout);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_TOGGLE_OVERVIEW:
+        swm_layout_toggle_overview(&s->layout);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_CLOSE: {
+        struct swm_view *foc = swm_layout_focused_view(&s->layout);
+        if (foc) swm_view_close(foc);
+        break;
+    }
+    case SWM_ACT_SHOW_HOTKEYS:
+        if (s->overlay_dirty) {
+            swm_overlay_rebuild(s);
+        }
+        s->show_hotkeys = true;
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_RELOAD_CONFIG:
+        if (swm_config_reload(&s->config)) {
+            swm_layout_apply_config(&s->layout, &s->config);
+            swm_configure_all_views(s);
+            s->overlay_dirty = true;
+            swm_schedule_redraw(s);
+        }
+        break;
+    case SWM_ACT_QUIT:
+        s->running = false;
+        wl_display_terminate(s->display);
+        break;
+    case SWM_ACT_NONE:
+    default:
+        break;
+    }
+}
 
 static bool is_modifier_sym(xkb_keysym_t sym) {
     switch (sym) {
@@ -67,66 +192,75 @@ void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t stat
     if (pressed) {
         const struct swm_keybind *b = swm_config_match_bind(&s->config, mods, sym);
         if (b) {
-            switch (b->action) {
-            case SWM_ACT_SPAWN:
-                fprintf(stderr, "[scrollwm] spawn: %s\n", b->arg);
-                swm_spawn_cmd(s, b->arg);
-                return;
-            case SWM_ACT_FOCUS_LEFT:
-                swm_layout_focus_dir(&s->layout, -1);
-                swm_seat_set_keyboard_focus(s, s->layout.focused);
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_FOCUS_RIGHT:
-                swm_layout_focus_dir(&s->layout, 1);
-                swm_seat_set_keyboard_focus(s, s->layout.focused);
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_MOVE_LEFT:
-                swm_layout_move_column(&s->layout, -1);
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_MOVE_RIGHT:
-                swm_layout_move_column(&s->layout, 1);
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_CYCLE_WIDTH:
-                swm_layout_cycle_width(&s->layout);
-                if (s->layout.focused) {
-                    swm_view_configure(s->layout.focused);
-                }
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_CLOSE:
-                if (s->layout.focused) {
-                    swm_view_close(s->layout.focused);
-                }
-                return;
-            case SWM_ACT_SHOW_HOTKEYS:
-                if (s->overlay_dirty) {
-                    swm_overlay_rebuild(s);
-                }
-                s->show_hotkeys = true;
-                swm_schedule_redraw(s);
-                return;
-            case SWM_ACT_RELOAD_CONFIG:
-                if (swm_config_reload(&s->config)) {
-                    s->overlay_dirty = true;
-                }
-                return;
-            case SWM_ACT_QUIT:
-                s->running = false;
-                wl_display_terminate(s->display);
-                return;
-            case SWM_ACT_NONE:
-            default:
-                break;
-            }
+            swm_execute_action(s, b->action, b->arg);
+            return;
         }
+
+        /* Scale Windows Overview keyboard navigation (no modifier required) */
+        if (s->layout.overview_active) {
+            xkb_keysym_t low = xkb_keysym_to_lower(sym);
+            if (low == XKB_KEY_Escape || low == XKB_KEY_Return) {
+                swm_layout_set_overview(&s->layout, false);
+                swm_schedule_redraw(s);
+            } else if (low == XKB_KEY_h || low == XKB_KEY_Left) {
+                swm_execute_action(s, SWM_ACT_FOCUS_LEFT, NULL);
+            } else if (low == XKB_KEY_l || low == XKB_KEY_Right) {
+                swm_execute_action(s, SWM_ACT_FOCUS_RIGHT, NULL);
+            } else if (low == XKB_KEY_k || low == XKB_KEY_Up) {
+                swm_execute_action(s, SWM_ACT_FOCUS_UP, NULL);
+            } else if (low == XKB_KEY_j || low == XKB_KEY_Down) {
+                swm_execute_action(s, SWM_ACT_FOCUS_DOWN, NULL);
+            }
+            return;
+        }
+    }
+
+    if (s->layout.overview_active) {
+        return; /* Swallow key releases in Overview mode */
     }
 
     /* Forward non-compositor keys to focused client */
     swm_seat_send_key(s, swm_now_ms(), key, state);
+}
+
+static enum swm_edge_zone detect_edge_zone(const struct swm_layout *l, double x, double y) {
+    const double edge = 6.0;
+    const double corner = 24.0;
+    double w = l->viewport_w;
+    double h = l->viewport_h;
+
+    bool at_l = x <= edge;
+    bool at_r = x >= w - edge;
+    bool at_t = y <= edge;
+    bool at_b = y >= h - edge;
+
+    if ((at_l && y <= corner) || (at_t && x <= corner)) return SWM_EDGE_TOP_LEFT;
+    if ((at_r && y <= corner) || (at_t && x >= w - corner)) return SWM_EDGE_TOP_RIGHT;
+    if ((at_l && y >= h - corner) || (at_b && x <= corner)) return SWM_EDGE_BOTTOM_LEFT;
+    if ((at_r && y >= h - corner) || (at_b && x >= w - corner)) return SWM_EDGE_BOTTOM_RIGHT;
+    if (at_l) return SWM_EDGE_LEFT;
+    if (at_r) return SWM_EDGE_RIGHT;
+    if (at_t) return SWM_EDGE_TOP;
+    if (at_b) return SWM_EDGE_BOTTOM;
+    return SWM_EDGE_NONE;
+}
+
+static void update_hot_edge(struct swm_server *s, double x, double y) {
+    if (!s->edge_timer || s->config.edge_bind_count == 0) return;
+
+    enum swm_edge_zone z = detect_edge_zone(&s->layout, x, y);
+    if (z == s->active_edge) {
+        return;
+    }
+    s->active_edge = z;
+    s->edge_fired = false;
+
+    if (z != SWM_EDGE_NONE && swm_config_match_edge(&s->config, z) != NULL) {
+        int dwell = s->config.edge_dwell_ms > 0 ? s->config.edge_dwell_ms : 220;
+        wl_event_source_timer_update(s->edge_timer, dwell);
+    } else {
+        wl_event_source_timer_update(s->edge_timer, 0);
+    }
 }
 
 /* ---------- Host Keyboard Callbacks ---------- */
@@ -220,21 +354,32 @@ static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
                            struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
     struct nested_backend *nb = data;
     (void)ptr; (void)serial; (void)surface;
-    swm_seat_pointer_motion(nb->base.server, swm_now_ms(),
-                            wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    double x = wl_fixed_to_double(sx);
+    double y = wl_fixed_to_double(sy);
+    update_hot_edge(nb->base.server, x, y);
+    swm_seat_pointer_motion(nb->base.server, swm_now_ms(), x, y);
 }
 
 static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
                            struct wl_surface *surface) {
-    (void)data; (void)ptr; (void)serial; (void)surface;
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)ptr; (void)serial; (void)surface;
+    s->active_edge = SWM_EDGE_NONE;
+    s->edge_fired = false;
+    if (s->edge_timer) {
+        wl_event_source_timer_update(s->edge_timer, 0);
+    }
 }
 
 static void host_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
                             wl_fixed_t sx, wl_fixed_t sy) {
     struct nested_backend *nb = data;
     (void)ptr;
-    swm_seat_pointer_motion(nb->base.server, time,
-                            wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    double x = wl_fixed_to_double(sx);
+    double y = wl_fixed_to_double(sy);
+    update_hot_edge(nb->base.server, x, y);
+    swm_seat_pointer_motion(nb->base.server, time, x, y);
 }
 
 static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
@@ -335,14 +480,7 @@ static void host_xdg_surface_configure(void *data, struct xdg_surface *xs, uint3
         nb->width = nb->pending_w;
         nb->height = nb->pending_h;
         swm_layout_resize_viewport(&s->layout, (double)nb->width, (double)nb->height, s->layout.scale);
-
-        struct swm_column *col;
-        wl_list_for_each(col, &s->layout.columns, link) {
-            struct swm_view *v;
-            wl_list_for_each(v, &col->views, link) {
-                swm_view_configure(v);
-            }
-        }
+        swm_configure_all_views(s);
         if (s->vk) {
             swm_vk_resize(s->vk, (uint32_t)nb->width, (uint32_t)nb->height);
         }

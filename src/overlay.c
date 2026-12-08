@@ -185,16 +185,26 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_SPAWN:
         snprintf(act_buf, act_sz, "spawn %s", b->arg ? b->arg : "");
         break;
-    case SWM_ACT_FOCUS_LEFT:    snprintf(act_buf, act_sz, "focus left column"); break;
-    case SWM_ACT_FOCUS_RIGHT:   snprintf(act_buf, act_sz, "focus right column"); break;
-    case SWM_ACT_MOVE_LEFT:     snprintf(act_buf, act_sz, "move column left"); break;
-    case SWM_ACT_MOVE_RIGHT:    snprintf(act_buf, act_sz, "move column right"); break;
-    case SWM_ACT_CYCLE_WIDTH:   snprintf(act_buf, act_sz, "cycle column width"); break;
-    case SWM_ACT_CLOSE:         snprintf(act_buf, act_sz, "close focused window"); break;
-    case SWM_ACT_SHOW_HOTKEYS:  snprintf(act_buf, act_sz, "show this help overlay"); break;
-    case SWM_ACT_RELOAD_CONFIG: snprintf(act_buf, act_sz, "reload config.conf"); break;
-    case SWM_ACT_QUIT:          snprintf(act_buf, act_sz, "quit scrollwm"); break;
-    default:                    snprintf(act_buf, act_sz, "(none)"); break;
+    case SWM_ACT_FOCUS_LEFT:      snprintf(act_buf, act_sz, "focus left column"); break;
+    case SWM_ACT_FOCUS_RIGHT:     snprintf(act_buf, act_sz, "focus right column"); break;
+    case SWM_ACT_FOCUS_UP:        snprintf(act_buf, act_sz, "focus up / prev workspace"); break;
+    case SWM_ACT_FOCUS_DOWN:      snprintf(act_buf, act_sz, "focus down / next workspace"); break;
+    case SWM_ACT_WORKSPACE_UP:    snprintf(act_buf, act_sz, "switch workspace up"); break;
+    case SWM_ACT_WORKSPACE_DOWN:  snprintf(act_buf, act_sz, "switch workspace down"); break;
+    case SWM_ACT_MOVE_LEFT:       snprintf(act_buf, act_sz, "move column left"); break;
+    case SWM_ACT_MOVE_RIGHT:      snprintf(act_buf, act_sz, "move column right"); break;
+    case SWM_ACT_MOVE_WS_UP:      snprintf(act_buf, act_sz, "throw window workspace up"); break;
+    case SWM_ACT_MOVE_WS_DOWN:    snprintf(act_buf, act_sz, "throw window workspace down"); break;
+    case SWM_ACT_CONSUME_WINDOW:  snprintf(act_buf, act_sz, "stack right window into column"); break;
+    case SWM_ACT_EXPEL_WINDOW:    snprintf(act_buf, act_sz, "expel window to new column"); break;
+    case SWM_ACT_CYCLE_WIDTH:     snprintf(act_buf, act_sz, "cycle column width preset"); break;
+    case SWM_ACT_CENTER_COLUMN:   snprintf(act_buf, act_sz, "center focused column"); break;
+    case SWM_ACT_TOGGLE_OVERVIEW: snprintf(act_buf, act_sz, "toggle Scale Windows overview"); break;
+    case SWM_ACT_CLOSE:           snprintf(act_buf, act_sz, "close focused window"); break;
+    case SWM_ACT_SHOW_HOTKEYS:    snprintf(act_buf, act_sz, "show this help overlay"); break;
+    case SWM_ACT_RELOAD_CONFIG:   snprintf(act_buf, act_sz, "reload config.conf"); break;
+    case SWM_ACT_QUIT:            snprintf(act_buf, act_sz, "quit scrollwm"); break;
+    default:                      snprintf(act_buf, act_sz, "(none)"); break;
     }
 }
 
@@ -203,20 +213,20 @@ void swm_overlay_rebuild(struct swm_server *s) {
 
     const struct swm_config *cfg = &s->config;
     int rows = cfg->bind_count;
-    if (rows > 20) rows = 20;
+    if (rows > 28) rows = 28;
 
     const int scale = 2; /* Crisp 16x16 px glyphs */
     const int char_w = 8 * scale;
     const int pad_x = 28;
     const int pad_y = 24;
-    const int header_h = 56;
-    const int row_h = 28;
-    const int footer_h = 40;
+    const int header_h = 52;
+    const int row_h = 26;
+    const int footer_h = 38;
 
     int max_key_chars = 12;
-    int max_act_chars = 22;
-    char keys[20][48];
-    char acts[20][64];
+    int max_act_chars = 24;
+    char keys[28][48];
+    char acts[28][64];
 
     for (int i = 0; i < rows; i++) {
         swm_overlay_format_bind(&cfg->binds[i], keys[i], sizeof(keys[i]),
@@ -230,7 +240,7 @@ void swm_overlay_rebuild(struct swm_server *s) {
     int key_col_w = max_key_chars * char_w + 20;
     int act_col_w = max_act_chars * char_w;
     int w = pad_x * 2 + key_col_w + 24 + act_col_w;
-    if (w < 540) w = 540;
+    if (w < 600) w = 600;
     int h = pad_y * 2 + header_h + rows * row_h + footer_h;
 
     uint32_t *pixels = malloc((size_t)w * (size_t)h * sizeof(uint32_t));
@@ -254,17 +264,17 @@ void swm_overlay_rebuild(struct swm_server *s) {
     int y = pad_y + header_h;
     for (int i = 0; i < rows; i++) {
         int kw = (int)strlen(keys[i]) * char_w + 14;
-        fill_rect(pixels, w, h, pad_x - 4, y - 4, kw, 24, col_pill);
+        fill_rect(pixels, w, h, pad_x - 4, y - 3, kw, 22, col_pill);
         draw_text(pixels, w, h, pad_x + 3, y, scale, col_key, keys[i]);
         draw_text(pixels, w, h, pad_x + key_col_w + 16, y, scale, col_act, acts[i]);
         y += row_h;
     }
 
     /* Footer hint */
-    int fy = h - pad_y - 20;
+    int fy = h - pad_y - 16;
     fill_rect(pixels, w, h, pad_x, fy - 12, w - pad_x * 2, 1, col_div);
     draw_text(pixels, w, h, pad_x, fy, 1, col_muted,
-              "Press any key or click to close  |  Mod+Scroll pans horizontal strip");
+              "Press any key or click to close  |  Top-Left Corner = Scale Overview  |  Mod+Scroll = Pan");
 
     swm_vk_upload_overlay(s->vk, pixels, (uint32_t)w, (uint32_t)h);
     free(pixels);

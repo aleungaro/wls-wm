@@ -102,8 +102,10 @@ static void toplevel_resource_destroy(struct wl_resource *res) {
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
 
     swm_layout_remove_view(&s->layout, view);
-    if (s->layout.focused && s->keyboard_focus != s->layout.focused) {
-        swm_seat_set_keyboard_focus(s, s->layout.focused);
+    swm_configure_all_views(s);
+    struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
+    if (next_foc && s->keyboard_focus != next_foc) {
+        swm_seat_set_keyboard_focus(s, next_foc);
     }
 
     view->xdg_toplevel = NULL;
@@ -169,8 +171,10 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
     if (view->column) {
         swm_layout_remove_view(&s->layout, view);
-        if (s->layout.focused && s->keyboard_focus != s->layout.focused) {
-            swm_seat_set_keyboard_focus(s, s->layout.focused);
+        swm_configure_all_views(s);
+        struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
+        if (next_foc && s->keyboard_focus != next_foc) {
+            swm_seat_set_keyboard_focus(s, next_foc);
         }
     }
 

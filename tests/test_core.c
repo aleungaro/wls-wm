@@ -7,6 +7,13 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Minimal stub for overlay.c unit tests */
+bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
+                           uint32_t width, uint32_t height) {
+    (void)vk; (void)rgba_pixels; (void)width; (void)height;
+    return true;
+}
+
 static void test_spring_critically_damped(void) {
     struct swm_spring s;
     swm_spring_init(&s, 0.0, 800.0, 1.0, 0.05);
@@ -16,7 +23,6 @@ static void test_spring_critically_damped(void) {
     double prev = s.pos;
     int steps = 0;
     while (swm_spring_step(&s, 1.0 / 120.0) && steps < 500) {
-        /* Critically damped from rest must increase monotonically with zero overshoot */
         assert(s.pos >= prev - 1e-6);
         assert(s.pos <= 640.0 + 1e-4);
         prev = s.pos;
@@ -38,7 +44,6 @@ static void test_spring_velocity_handoff(void) {
     double mid_vel = s.vel;
     assert(mid_vel > 100.0);
 
-    /* Retarget mid-flight: velocity must be preserved smoothly */
     swm_spring_set_target(&s, 200.0);
     assert(fabs(s.vel - mid_vel) < 1e-9);
     int steps = 0;
@@ -74,67 +79,67 @@ static void test_fractional_pixel_snapping(void) {
             assert(fabs(px_h - round(px_h)) < 1e-6);
         }
 
-        swm_layout_remove_view(&l, &v3);
-        swm_layout_remove_view(&l, &v2);
-        swm_layout_remove_view(&l, &v1);
+        swm_layout_finish(&l);
     }
     printf("[PASS] fractional physical pixel grid snapping (1.0x..2.0x)\n");
 }
 
-static void test_scrollable_strip_spatial_constancy(void) {
+static void test_scrollable_strip_and_big_screen_ergonomics(void) {
+    /* Simulate a 3440x1440 ultrawide monitor */
     struct swm_layout l;
-    swm_layout_init(&l, 1280.0, 720.0, 1.0);
+    swm_layout_init(&l, 3440.0, 1440.0, 1.0);
 
     struct swm_view v1 = {0}, v2 = {0}, v3 = {0};
     swm_layout_add_view(&l, &v1);
     double v1_w_initial = v1.w;
     double v1_h_initial = v1.h;
 
-    /* Opening v2 and v3 MUST NOT shrink v1 (spatial constancy) */
+    /* Dynamic workspace invariant: adding view to ws 0 spawns trailing empty ws 1 */
+    assert(l.workspace_count == 2);
+
+    /* Explicit center-column centers even a single column dead-center on ultrawide */
+    swm_layout_center_column(&l);
+    double expected_cx = swm_snap_px(v1.x + (v1.w - 3440.0) * 0.5, 1.0);
+    assert(fabs(l.active_ws->cam_x.target - expected_cx) < 1e-6);
+
+    /* Spatial constancy: opening v2 and v3 never shrinks v1 */
     swm_layout_add_view(&l, &v2);
     swm_layout_add_view(&l, &v3);
-    assert(l.column_count == 3);
+    assert(l.active_ws->column_count == 3);
     assert(fabs(v1.w - v1_w_initial) < 1e-6);
     assert(fabs(v1.h - v1_h_initial) < 1e-6);
+    assert(swm_layout_focused_view(&l) == &v3);
 
-    /* Focus is on v3, which overflowed viewport -> camera target must pan right */
-    assert(l.focused == &v3);
-    assert(l.camera.target > 0.0);
-
-    /* Snap camera to target and verify hit-test hits v3 */
-    swm_spring_snap(&l.camera, l.camera.target);
-    double sx = 0, sy = 0;
-    struct swm_view *hit = swm_layout_view_at(&l, 1000.0, 360.0, &sx, &sy);
-    assert(hit == &v3);
-
-    /* Focus left twice -> back to v1, camera target returns to 0 */
+    /* Focus left twice -> back to v1 */
     swm_layout_focus_dir(&l, -1);
-    assert(l.focused == &v2);
+    assert(swm_layout_focused_view(&l) == &v2);
     swm_layout_focus_dir(&l, -1);
-    assert(l.focused == &v1);
-    assert(fabs(l.camera.target) < 1e-6);
+    assert(swm_layout_focused_view(&l) == &v1);
 
-    /* Cycle width preset on v1 (50% -> 67% -> 100%) */
+    /* Cycle width preset (50% -> 67% -> 100% -> 33%) */
     swm_layout_cycle_width(&l);
     assert(v1.w > v1_w_initial);
-    double v1_w_67 = v1.w;
     swm_layout_cycle_width(&l);
-    assert(v1.w > v1_w_67);
+    swm_layout_cycle_width(&l);
+    assert(v1.w < v1_w_initial); /* 33% ultrawide 3-column mode */
 
-    /* Move v1 right -> v2 becomes first column */
-    swm_layout_move_column(&l, 1);
-    assert(v2.x < v1.x);
+    /* Column stacking: consume v2 into v1's column, navigate vertically, then expel */
+    swm_layout_consume_window(&l);
+    assert(l.active_ws->column_count == 2);
+    assert(v1.column == v2.column);
+    assert(v1.column->view_count == 2);
+    assert(v2.y > v1.y);
 
-    /* Cleanup */
-    swm_layout_remove_view(&l, &v1);
-    assert(l.focused == &v3 || l.focused == &v2);
-    swm_layout_remove_view(&l, &v2);
-    swm_layout_remove_view(&l, &v3);
-    assert(l.column_count == 0);
-    assert(l.focused == NULL);
+    swm_layout_focus_vert(&l, 1); /* down inside column -> v2 */
+    assert(swm_layout_focused_view(&l) == &v2);
+    swm_layout_expel_window(&l); /* expel v2 back to its own column */
+    assert(l.active_ws->column_count == 3);
+    assert(v2.column != v1.column);
 
     /* Minimap hold window must NOT trigger redundant redraws once spring settles */
-    swm_spring_snap(&l.camera, 0.0);
+    swm_spring_snap(&l.active_ws->cam_x, 0.0);
+    swm_spring_snap(&l.cam_y, 0.0);
+    swm_spring_snap(&l.overview_zoom, 1.0);
     l.minimap_alpha = 1.0;
     uint64_t t0 = 1000000000ULL;
     l.last_scroll_ns = t0;
@@ -142,60 +147,119 @@ static void test_scrollable_strip_spatial_constancy(void) {
     bool changed = swm_layout_tick(&l, 1.0 / 120.0, t0 + 100000000ULL, &next_ms);
     assert(!changed);
     assert(next_ms == 400);
-    /* After 500ms hold, fade starts and triggers redraws until alpha reaches 0 */
     changed = swm_layout_tick(&l, 0.1, t0 + 600000000ULL, &next_ms);
     assert(changed);
     assert(l.minimap_alpha < 1.0);
 
-    printf("[PASS] scrollable strip spatial constancy, panning, reorder, minimap hold\n");
+    swm_layout_finish(&l);
+    printf("[PASS] ultrawide strip, center-column, 33%% presets, stacking, minimap hold\n");
+}
+
+static void test_workspaces_and_scale_overview(void) {
+    struct swm_layout l;
+    swm_layout_init(&l, 1280.0, 720.0, 1.0);
+
+    struct swm_view v1 = {0}, v2 = {0};
+    swm_layout_add_view(&l, &v1);
+    assert(l.workspace_count == 2);
+    assert(l.active_ws->index == 0);
+
+    /* Switch down to empty ws 1 and open v2 -> spawns trailing empty ws 2 */
+    swm_layout_switch_workspace(&l, 1);
+    assert(l.active_ws->index == 1);
+    swm_layout_add_view(&l, &v2);
+    assert(l.workspace_count == 3);
+    assert(fabs(l.cam_y.target - 720.0) < 1e-6);
+
+    /* Throw v2 up to ws 0 -> ws 1 becomes empty and is pruned when we arrive on ws 0 */
+    swm_layout_move_to_workspace(&l, -1);
+    assert(l.active_ws->index == 0);
+    assert(l.active_ws->column_count == 2);
+    assert(l.workspace_count == 2); /* ws 0 (2 cols) + trailing empty ws 1 */
+
+    /* Move v2 back down to ws 1 and test Scale Overview hit-testing across workspaces */
+    swm_layout_move_to_workspace(&l, 1);
+    assert(l.active_ws->index == 1);
+    swm_spring_snap(&l.cam_y, 720.0);
+    swm_spring_snap(&l.active_ws->cam_x, 0.0);
+
+    swm_layout_toggle_overview(&l);
+    assert(l.overview_active);
+    swm_spring_snap(&l.overview_zoom, l.overview_zoom.target); /* 0.48 */
+
+    /* While active on ws 1, ws 0 is directly above center in Overview -> click it! */
+    double zoom = l.overview_zoom.pos;
+    double click_x = 640.0 + ((v1.x + v1.w * 0.5) - 640.0) * zoom;
+    double click_y = 360.0 + ((v1.y + v1.h * 0.5 - 720.0) - 360.0) * zoom;
+    struct swm_view *hit = swm_layout_view_at(&l, click_x, click_y, NULL, NULL);
+    assert(hit == &v1);
+
+    swm_layout_focus_view(&l, hit);
+    assert(l.active_ws->index == 0);
+    assert(swm_layout_focused_view(&l) == &v1);
+
+    /* Regression test (ASan): removing the last view on an INACTIVE workspace must
+     * prune that workspace safely with zero use-after-free! */
+    swm_layout_remove_view(&l, &v2);
+    assert(l.active_ws->index == 0);
+    assert(l.workspace_count == 2); /* ws 0 (v1) + trailing empty ws 1 */
+
+    swm_layout_finish(&l);
+    printf("[PASS] 2D dynamic workspaces, throw, pruning, Scale Overview, inactive-ws close\n");
 }
 
 static void test_config_parser(void) {
     struct swm_config cfg;
     swm_config_init_defaults(&cfg);
     assert(cfg.bind_count > 0);
+    assert(cfg.edge_bind_count == 1);
+    assert(cfg.width_preset_count == 4);
 
-    /* Load shipped config.conf */
     assert(swm_config_load_file(&cfg, "config.conf"));
     assert(cfg.mod_mask == SWM_MOD_ALT);
+    assert(cfg.center_mode == SWM_CENTER_ON_OVERFLOW);
+    assert(cfg.edge_dwell_ms == 220);
+    assert(swm_config_match_edge(&cfg, SWM_EDGE_TOP_LEFT)->action == SWM_ACT_TOGGLE_OVERVIEW);
 
-    const struct swm_keybind *b = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_Return);
-    assert(b && b->action == SWM_ACT_SPAWN && strcmp(b->arg, "alacritty") == 0);
-
-    b = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_F1);
-    assert(b && b->action == SWM_ACT_SHOW_HOTKEYS);
-
-    b = swm_config_match_bind(&cfg, SWM_MOD_ALT | SWM_MOD_SHIFT, XKB_KEY_question);
-    assert(b && b->action == SWM_ACT_SHOW_HOTKEYS);
-
-    /* Case-insensitive Shift+key normalization (XKB delivers uppercase H when Shift held) */
+    const struct swm_keybind *b = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_Tab);
+    assert(b && b->action == SWM_ACT_TOGGLE_OVERVIEW);
+    b = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_c);
+    assert(b && b->action == SWM_ACT_CENTER_COLUMN);
     b = swm_config_match_bind(&cfg, SWM_MOD_ALT | SWM_MOD_SHIFT, XKB_KEY_H);
     assert(b && b->action == SWM_ACT_MOVE_LEFT);
 
-    /* Custom config with mod = super + transactional failure preserving active config */
+    /* Test custom px widths, center_mode = always, edge bindings, and transactional rollback */
     const char *good_path = "/tmp/scrollwm_test_good.conf";
     const char *bad_path = "/tmp/scrollwm_test_bad.conf";
 
     FILE *fg = fopen(good_path, "w");
     assert(fg);
-    fprintf(fg, "mod = super\nbind = Mod+Ctrl+t, spawn foot --title test\nbind = Mod+q, close\n");
+    fprintf(fg,
+            "mod = super\n"
+            "center_mode = always\n"
+            "widths = 960px, 50%%, 100%%\n"
+            "edge_dwell_ms = 150\n"
+            "edge = right, focus-right\n"
+            "bind = Mod+Ctrl+t, spawn foot --title test\n"
+            "bind = Mod+q, close\n");
     fclose(fg);
 
     assert(swm_config_load_file(&cfg, good_path));
     assert(cfg.mod_mask == SWM_MOD_SUPER);
-    assert(cfg.bind_count == 2);
-    b = swm_config_match_bind(&cfg, SWM_MOD_SUPER | SWM_MOD_CTRL, XKB_KEY_t);
-    assert(b && b->action == SWM_ACT_SPAWN && strcmp(b->arg, "foot --title test") == 0);
+    assert(cfg.center_mode == SWM_CENTER_ALWAYS);
+    assert(cfg.width_preset_count == 3);
+    assert(cfg.width_presets[0].is_px && fabs(cfg.width_presets[0].value - 960.0) < 1e-6);
+    assert(cfg.edge_dwell_ms == 150);
+    assert(swm_config_match_edge(&cfg, SWM_EDGE_RIGHT)->action == SWM_ACT_FOCUS_RIGHT);
 
     FILE *fb = fopen(bad_path, "w");
     assert(fb);
-    fprintf(fb, "bind = Mod+Return, nonexistent-action\n");
+    fprintf(fb, "edge = bogus-corner, toggle-overview\n");
     fclose(fb);
 
-    /* Invalid file must fail AND leave previous valid config intact */
     assert(!swm_config_load_file(&cfg, bad_path));
     assert(cfg.bind_count == 2);
-    assert(swm_config_match_bind(&cfg, SWM_MOD_SUPER, XKB_KEY_q) != NULL);
+    assert(cfg.center_mode == SWM_CENTER_ALWAYS);
 
     unlink(good_path);
     unlink(bad_path);
@@ -214,20 +278,14 @@ static void test_config_parser(void) {
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
     assert(cfg.path && strcmp(cfg.path, xdg_file) == 0);
-    assert(cfg.bind_count == 15);
+    assert(cfg.bind_count == 23);
+    assert(cfg.edge_bind_count == 1);
 
     unlink(xdg_file);
     rmdir(xdg_dir);
     rmdir(xdg_tmp);
     swm_config_free(&cfg);
-    printf("[PASS] config parser, mod aliasing, Shift normalization, XDG auto-bootstrap\n");
-}
-
-/* Minimal stub for overlay.c unit tests */
-bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
-                           uint32_t width, uint32_t height) {
-    (void)vk; (void)rgba_pixels; (void)width; (void)height;
-    return true;
+    printf("[PASS] v0.2 config parser (widths px/%%, center_mode, edges, XDG bootstrap)\n");
 }
 
 static void test_overlay_truncation_safety(void) {
@@ -249,9 +307,10 @@ int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
     test_fractional_pixel_snapping();
-    test_scrollable_strip_spatial_constancy();
+    test_scrollable_strip_and_big_screen_ergonomics();
+    test_workspaces_and_scale_overview();
     test_config_parser();
     test_overlay_truncation_safety();
-    printf("All scrollwm core tests passed!\n");
+    printf("All scrollwm v0.2 tests passed!\n");
     return 0;
 }

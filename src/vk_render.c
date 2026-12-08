@@ -1136,81 +1136,169 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
 
     const struct swm_layout *l = &s->layout;
     float scale = (float)l->scale;
-    float cam_x = (float)l->camera.pos;
     float vw = (float)vk->swap_extent.width;
     float vh = (float)vk->swap_extent.height;
+    float zoom = (float)(l->overview_zoom.pos > 0.05 ? l->overview_zoom.pos : 1.0);
+    float cx = vw * 0.5f;
+    float cy = vh * 0.5f;
+    double half_lw = l->viewport_w * 0.5;
+    double half_lh = l->viewport_h * 0.5;
+    struct swm_view *focused_view = swm_layout_focused_view(l);
 
-    /* 1. Draw visible columns & windows (with CPU frustum culling) */
-    struct swm_column *col;
-    wl_list_for_each(col, &l->columns, link) {
-        if (!swm_layout_is_column_visible(l, col)) {
+    /* 1. Draw visible workspaces & columns on the 2D canvas (single pass, zero FBOs) */
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        double ws_y = (double)ws->index * l->viewport_h - l->cam_y.pos;
+        double half_vis_h = half_lh / (double)zoom;
+        if (ws_y + l->viewport_h < half_lh - half_vis_h - 32.0 ||
+            ws_y > half_lh + half_vis_h + 32.0) {
             continue;
         }
-        struct swm_view *v;
-        wl_list_for_each(v, &col->views, link) {
-            if (!v->mapped || !v->surface) continue;
 
-            float sx = (float)((v->x - cam_x) * scale);
-            float sy = (float)(v->y * scale);
-            float sw = (float)(v->w * scale);
-            float sh = (float)(v->h * scale);
-            float r = (float)(l->corner_radius * scale);
+        /* In Scale Overview (or mid-zoom), draw subtle workspace lane frame */
+        if (zoom < 0.995f && vk->dummy_tex) {
+            float ov_fade = (1.0f - zoom) / 0.52f;
+            if (ov_fade > 1.0f) ov_fade = 1.0f;
+            float lane_x = cx + (float)((0.0 - half_lw) * l->scale * zoom);
+            float lane_y = cy + (float)((ws_y - half_lh) * l->scale * zoom);
+            float lane_w = (float)(l->viewport_w * l->scale * zoom);
+            float lane_h = (float)(l->viewport_h * l->scale * zoom);
+            bool is_active_ws = (ws == l->active_ws);
 
-            if (v->surface->vk_tex) {
-                struct swm_push_constants pc = {
-                    .rect = { sx, sy, sw, sh },
-                    .viewport = { vw, vh },
-                    .radius_bw = { r, 0.0f },
-                    .color = { 1.0f, 1.0f, 1.0f, 1.0f },
-                    .mode = 0,
-                    .opaque = v->surface->is_opaque ? 1u : 0u,
-                };
-                draw_quad(cmd, vk, v->surface->vk_tex->desc_set, &pc);
+            struct swm_push_constants lane = {
+                .rect = { lane_x, lane_y, lane_w, lane_h },
+                .viewport = { vw, vh },
+                .radius_bw = { 12.0f * scale * zoom, 0.0f },
+                .mode = 1,
+            };
+            if (is_active_ws) {
+                lane.color[0] = 0.11f; lane.color[1] = 0.13f;
+                lane.color[2] = 0.18f; lane.color[3] = 0.85f * ov_fade;
+            } else {
+                lane.color[0] = 0.08f; lane.color[1] = 0.10f;
+                lane.color[2] = 0.13f; lane.color[3] = 0.70f * ov_fade;
             }
+            draw_quad(cmd, vk, vk->dummy_tex->desc_set, &lane);
 
-            /* Analytical SDF focus ring around active window */
-            if (v == l->focused && vk->dummy_tex) {
-                float bw = (float)(l->focus_ring_w * scale);
-                struct swm_push_constants ring = {
-                    .rect = { sx - bw, sy - bw, sw + 2.0f * bw, sh + 2.0f * bw },
+            if (is_active_ws) {
+                float lbw = 2.0f * scale;
+                struct swm_push_constants lring = {
+                    .rect = { lane_x - lbw, lane_y - lbw, lane_w + 2.0f * lbw, lane_h + 2.0f * lbw },
                     .viewport = { vw, vh },
-                    .radius_bw = { r + bw, bw },
-                    .color = { 0.498f, 0.784f, 1.0f, 0.95f }, /* Crisp sky-cyan focus ring */
+                    .radius_bw = { 12.0f * scale * zoom + lbw, lbw },
+                    .color = { 0.498f, 0.784f, 1.0f, 0.45f * ov_fade },
                     .mode = 1,
                 };
-                draw_quad(cmd, vk, vk->dummy_tex->desc_set, &ring);
+                draw_quad(cmd, vk, vk->dummy_tex->desc_set, &lring);
+            }
+        }
+
+        struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            if (!swm_layout_is_column_visible(l, col)) {
+                continue;
+            }
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (!v->mapped || !v->surface) continue;
+
+                double lx = v->x - ws->cam_x.pos;
+                double ly = v->y + ws_y;
+                float sx = cx + (float)((lx - half_lw) * l->scale * zoom);
+                float sy = cy + (float)((ly - half_lh) * l->scale * zoom);
+                float sw = (float)(v->w * l->scale * zoom);
+                float sh = (float)(v->h * l->scale * zoom);
+                float r = (float)(l->corner_radius * l->scale * zoom);
+
+                if (v->surface->vk_tex) {
+                    struct swm_push_constants pc = {
+                        .rect = { sx, sy, sw, sh },
+                        .viewport = { vw, vh },
+                        .radius_bw = { r, 0.0f },
+                        .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+                        .mode = 0,
+                        .opaque = v->surface->is_opaque ? 1u : 0u,
+                    };
+                    draw_quad(cmd, vk, v->surface->vk_tex->desc_set, &pc);
+                }
+
+                /* Analytical SDF focus ring around active window */
+                if (v == focused_view && vk->dummy_tex) {
+                    float bw = (float)(l->focus_ring_w * scale);
+                    struct swm_push_constants ring = {
+                        .rect = { sx - bw, sy - bw, sw + 2.0f * bw, sh + 2.0f * bw },
+                        .viewport = { vw, vh },
+                        .radius_bw = { r + bw, bw },
+                        .color = { 0.498f, 0.784f, 1.0f, 0.95f },
+                        .mode = 1,
+                    };
+                    draw_quad(cmd, vk, vk->dummy_tex->desc_set, &ring);
+                }
             }
         }
     }
 
-    /* 2. Ephemeral strip minimap pill bar (fades in during scroll, fades out at rest) */
-    if (l->column_count > 1 && l->minimap_alpha > 0.01 && vk->dummy_tex) {
-        float pill_w = 24.0f * scale;
-        float pill_h = 5.0f * scale;
-        float pill_gap = 6.0f * scale;
-        float total_w = (float)l->column_count * pill_w + (float)(l->column_count - 1) * pill_gap;
-        float start_x = (vw - total_w) * 0.5f;
-        float y = vh - 10.0f * scale;
+    /* 2. Ephemeral 2D spatial minimap (horizontal column pills + vertical workspace pills) */
+    if (l->minimap_alpha > 0.01 && vk->dummy_tex) {
         float alpha = (float)l->minimap_alpha;
+        if (l->active_ws && l->active_ws->column_count > 1) {
+            int cc = l->active_ws->column_count;
+            float pill_w = 24.0f * scale;
+            float pill_h = 5.0f * scale;
+            float pill_gap = 6.0f * scale;
+            float total_w = (float)cc * pill_w + (float)(cc - 1) * pill_gap;
+            float start_x = (vw - total_w) * 0.5f;
+            float y = vh - 10.0f * scale;
 
-        int i = 0;
-        wl_list_for_each(col, &l->columns, link) {
-            bool is_foc = (l->focused && l->focused->column == col);
-            struct swm_push_constants pill = {
-                .rect = { start_x + (float)i * (pill_w + pill_gap), y, pill_w, pill_h },
-                .viewport = { vw, vh },
-                .radius_bw = { pill_h * 0.5f, 0.0f },
-                .mode = 1,
-            };
-            if (is_foc) {
-                pill.color[0] = 0.498f; pill.color[1] = 0.784f;
-                pill.color[2] = 1.0f;   pill.color[3] = 0.95f * alpha;
-            } else {
-                pill.color[0] = 0.65f;  pill.color[1] = 0.68f;
-                pill.color[2] = 0.74f;  pill.color[3] = 0.45f * alpha;
+            int i = 0;
+            struct swm_column *col;
+            wl_list_for_each(col, &l->active_ws->columns, link) {
+                bool is_foc = (focused_view && focused_view->column == col);
+                struct swm_push_constants pill = {
+                    .rect = { start_x + (float)i * (pill_w + pill_gap), y, pill_w, pill_h },
+                    .viewport = { vw, vh },
+                    .radius_bw = { pill_h * 0.5f, 0.0f },
+                    .mode = 1,
+                };
+                if (is_foc) {
+                    pill.color[0] = 0.498f; pill.color[1] = 0.784f;
+                    pill.color[2] = 1.0f;   pill.color[3] = 0.95f * alpha;
+                } else {
+                    pill.color[0] = 0.65f;  pill.color[1] = 0.68f;
+                    pill.color[2] = 0.74f;  pill.color[3] = 0.45f * alpha;
+                }
+                draw_quad(cmd, vk, vk->dummy_tex->desc_set, &pill);
+                i++;
             }
-            draw_quad(cmd, vk, vk->dummy_tex->desc_set, &pill);
-            i++;
+        }
+        if (l->workspace_count > 1) {
+            float dot_w = 5.0f * scale;
+            float dot_h = 20.0f * scale;
+            float dot_gap = 6.0f * scale;
+            float total_h = (float)l->workspace_count * dot_h +
+                            (float)(l->workspace_count - 1) * dot_gap;
+            float x = vw - 10.0f * scale;
+            float start_y = (vh - total_h) * 0.5f;
+
+            int i = 0;
+            wl_list_for_each(ws, &l->workspaces, link) {
+                bool is_act = (ws == l->active_ws);
+                struct swm_push_constants dot = {
+                    .rect = { x, start_y + (float)i * (dot_h + dot_gap), dot_w, dot_h },
+                    .viewport = { vw, vh },
+                    .radius_bw = { dot_w * 0.5f, 0.0f },
+                    .mode = 1,
+                };
+                if (is_act) {
+                    dot.color[0] = 0.498f; dot.color[1] = 0.784f;
+                    dot.color[2] = 1.0f;   dot.color[3] = 0.95f * alpha;
+                } else {
+                    dot.color[0] = 0.65f;  dot.color[1] = 0.68f;
+                    dot.color[2] = 0.74f;  dot.color[3] = 0.40f * alpha;
+                }
+                draw_quad(cmd, vk, vk->dummy_tex->desc_set, &dot);
+                i++;
+            }
         }
     }
 
