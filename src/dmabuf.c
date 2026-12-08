@@ -205,6 +205,7 @@ static void send_format_mod(struct wl_resource *res, uint32_t ver,
 }
 
 static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct swm_server *s = data;
     uint32_t v = version < 3 ? version : 3;
     struct wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, (int)v, id);
     if (!res) {
@@ -213,8 +214,10 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
     }
     wl_resource_set_implementation(res, &dmabuf_impl, data, NULL);
 
-    /* Advertise standard 32-bit RGBA/XRGB formats with explicit linear modifier
-     * so Mesa/Vulkan clients allocate buffers guaranteed to import cleanly */
+    /* Default to DRM_FORMAT_MOD_LINEAR for glitch-free cross-API sampling (no
+     * foreign-queue DCC/CCS cache hazards); set SWM_DMABUF_TILED=1 to opt into
+     * GPU-native tiled modifiers. */
+    bool allow_tiled = getenv("SWM_DMABUF_TILED") != NULL;
     const uint32_t formats[] = {
         DRM_FORMAT_ARGB8888,
         DRM_FORMAT_XRGB8888,
@@ -222,7 +225,17 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
         DRM_FORMAT_XBGR8888,
     };
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
-        send_format_mod(res, v, formats[i], DRM_FORMAT_MOD_LINEAR);
+        uint64_t mods[32];
+        int n = (allow_tiled && s && s->vk)
+            ? swm_vk_get_dmabuf_modifiers(s->vk, formats[i], mods, 32)
+            : 0;
+        if (n <= 0) {
+            send_format_mod(res, v, formats[i], DRM_FORMAT_MOD_LINEAR);
+        } else {
+            for (int j = 0; j < n; j++) {
+                send_format_mod(res, v, formats[i], mods[j]);
+            }
+        }
     }
 }
 

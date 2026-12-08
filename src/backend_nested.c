@@ -23,6 +23,7 @@ struct nested_backend {
     struct wl_surface *host_surface;
     struct xdg_surface *host_xdg_surface;
     struct xdg_toplevel *host_toplevel;
+    struct wl_callback *host_frame_cb;
 
     struct wl_event_source *host_event_src;
 
@@ -46,6 +47,10 @@ void swm_configure_all_views(struct swm_server *s) {
                 swm_view_configure(v);
             }
         }
+    }
+    struct swm_view *fv;
+    wl_list_for_each(fv, &s->layout.floating_views, link) {
+        swm_view_configure(fv);
     }
 }
 
@@ -123,11 +128,45 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_configure_all_views(s);
         swm_schedule_redraw(s);
         break;
+    case SWM_ACT_MAXIMIZE_COLUMN:
+        swm_layout_maximize_column(&s->layout);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_TOGGLE_FULLSCREEN:
+        swm_layout_toggle_fullscreen(&s->layout);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_RESIZE_GROW:
+        swm_layout_resize_focused(&s->layout, 80.0, 60.0);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_RESIZE_SHRINK:
+        swm_layout_resize_focused(&s->layout, -80.0, -60.0);
+        swm_configure_all_views(s);
+        swm_schedule_redraw(s);
+        break;
     case SWM_ACT_CENTER_COLUMN:
         swm_layout_center_column(&s->layout);
         swm_schedule_redraw(s);
         break;
+    case SWM_ACT_TOGGLE_FLOATING:
+        swm_layout_toggle_floating(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_TOGGLE_STICKY:
+        swm_layout_toggle_sticky(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
     case SWM_ACT_TOGGLE_OVERVIEW:
+        s->drag_view = NULL;
+        s->drag_mode = SWM_DRAG_NONE;
         swm_layout_toggle_overview(&s->layout);
         swm_schedule_redraw(s);
         break;
@@ -146,6 +185,8 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     case SWM_ACT_RELOAD_CONFIG:
         if (swm_config_reload(&s->config)) {
             swm_layout_apply_config(&s->layout, &s->config);
+            swm_fractional_scale_notify_all(s);
+            swm_layer_arrange(s);
             swm_configure_all_views(s);
             s->overlay_dirty = true;
             swm_schedule_redraw(s);
@@ -353,11 +394,13 @@ static const struct wl_keyboard_listener host_kbd_listener = {
 static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
                            struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
     struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
     (void)ptr; (void)serial; (void)surface;
-    double x = wl_fixed_to_double(sx);
-    double y = wl_fixed_to_double(sy);
-    update_hot_edge(nb->base.server, x, y);
-    swm_seat_pointer_motion(nb->base.server, swm_now_ms(), x, y);
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double x = wl_fixed_to_double(sx) / sc;
+    double y = wl_fixed_to_double(sy) / sc;
+    update_hot_edge(s, x, y);
+    swm_seat_pointer_motion(s, swm_now_ms(), x, y);
 }
 
 static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
@@ -375,11 +418,13 @@ static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
 static void host_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
                             wl_fixed_t sx, wl_fixed_t sy) {
     struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
     (void)ptr;
-    double x = wl_fixed_to_double(sx);
-    double y = wl_fixed_to_double(sy);
-    update_hot_edge(nb->base.server, x, y);
-    swm_seat_pointer_motion(nb->base.server, time, x, y);
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double x = wl_fixed_to_double(sx) / sc;
+    double y = wl_fixed_to_double(sy) / sc;
+    update_hot_edge(s, x, y);
+    swm_seat_pointer_motion(s, time, x, y);
 }
 
 static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
@@ -392,6 +437,36 @@ static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
             s->show_hotkeys = false;
             swm_schedule_redraw(s);
         }
+        return;
+    }
+    /* Mod+Left-Drag interactively repositions floating & sticky PiP windows */
+    if (button == 0x110u /* BTN_LEFT */ &&
+        state == WL_POINTER_BUTTON_STATE_PRESSED &&
+        (nb->mods & s->config.mod_mask) &&
+        s->pointer_focus && s->pointer_focus->floating && !s->pointer_focus->fullscreen &&
+        !s->layout.overview_active) {
+        swm_layout_focus_view(&s->layout, s->pointer_focus);
+        swm_seat_set_keyboard_focus(s, s->pointer_focus);
+        s->drag_view = s->pointer_focus;
+        s->drag_mode = SWM_DRAG_MOVE;
+        s->drag_off_x = s->pointer_x - s->pointer_focus->x;
+        s->drag_off_y = s->pointer_y - s->pointer_focus->y;
+        return;
+    }
+    /* Mod+Right-Drag interactively resizes tiled columns (width) and floating windows (W x H) */
+    if (button == 0x111u /* BTN_RIGHT */ &&
+        state == WL_POINTER_BUTTON_STATE_PRESSED &&
+        (nb->mods & s->config.mod_mask) &&
+        s->pointer_focus && !s->pointer_focus->fullscreen &&
+        !s->layout.overview_active) {
+        swm_layout_focus_view(&s->layout, s->pointer_focus);
+        swm_seat_set_keyboard_focus(s, s->pointer_focus);
+        s->drag_view = s->pointer_focus;
+        s->drag_mode = SWM_DRAG_RESIZE;
+        s->drag_start_x = s->pointer_x;
+        s->drag_start_y = s->pointer_y;
+        s->drag_start_w = s->pointer_focus->w;
+        s->drag_start_h = s->pointer_focus->h;
         return;
     }
     swm_seat_pointer_button(s, time, button, state);
@@ -479,7 +554,9 @@ static void host_xdg_surface_configure(void *data, struct xdg_surface *xs, uint3
         (nb->pending_w != nb->width || nb->pending_h != nb->height)) {
         nb->width = nb->pending_w;
         nb->height = nb->pending_h;
-        swm_layout_resize_viewport(&s->layout, (double)nb->width, (double)nb->height, s->layout.scale);
+        double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+        swm_layout_resize_viewport(&s->layout, (double)nb->width / sc, (double)nb->height / sc, sc);
+        swm_layer_arrange(s);
         swm_configure_all_views(s);
         if (s->vk) {
             swm_vk_resize(s->vk, (uint32_t)nb->width, (uint32_t)nb->height);
@@ -570,6 +647,36 @@ static void *nested_get_wl_surface(struct swm_backend *b) {
     return nb->host_surface;
 }
 
+static void nested_get_size(struct swm_backend *b, int *out_w, int *out_h) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    if (out_w) *out_w = nb->width;
+    if (out_h) *out_h = nb->height;
+}
+
+static void on_host_frame_cb(void *data, struct wl_callback *cb, uint32_t time) {
+    struct nested_backend *nb = data;
+    (void)time;
+    wl_callback_destroy(cb);
+    if (nb->host_frame_cb == cb) {
+        nb->host_frame_cb = NULL;
+    }
+    swm_on_host_frame_done(nb->base.server);
+}
+
+static const struct wl_callback_listener host_frame_listener = {
+    .done = on_host_frame_cb,
+};
+
+static void nested_prepare_frame(struct swm_backend *b) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    /* Must attach wl_surface_frame BEFORE vkQueuePresentKHR commits host_surface */
+    if (!nb->host_frame_cb && nb->host_surface) {
+        nb->host_frame_cb = wl_surface_frame(nb->host_surface);
+        wl_callback_add_listener(nb->host_frame_cb, &host_frame_listener, nb);
+        nb->base.server->host_frame_pending = true;
+    }
+}
+
 static void nested_request_frame(struct swm_backend *b) {
     struct nested_backend *nb = (struct nested_backend *)b;
     wl_display_flush(nb->host_display);
@@ -577,6 +684,7 @@ static void nested_request_frame(struct swm_backend *b) {
 
 static void nested_destroy(struct swm_backend *b) {
     struct nested_backend *nb = (struct nested_backend *)b;
+    if (nb->host_frame_cb) wl_callback_destroy(nb->host_frame_cb);
     if (nb->host_event_src) wl_event_source_remove(nb->host_event_src);
     if (nb->host_toplevel) xdg_toplevel_destroy(nb->host_toplevel);
     if (nb->host_xdg_surface) xdg_surface_destroy(nb->host_xdg_surface);
@@ -595,6 +703,8 @@ static const struct swm_backend_ops nested_ops = {
     .destroy = nested_destroy,
     .get_wl_display = nested_get_wl_display,
     .get_wl_surface = nested_get_wl_surface,
+    .get_size = nested_get_size,
+    .prepare_frame = nested_prepare_frame,
     .request_frame = nested_request_frame,
 };
 

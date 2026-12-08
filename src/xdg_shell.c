@@ -47,16 +47,26 @@ void swm_view_configure(struct swm_view *view) {
     int32_t w = view->w > 0.0 ? (int32_t)view->w : 640;
     int32_t h = view->h > 0.0 ? (int32_t)view->h : 480;
     bool active = (view->server->keyboard_focus == view);
+    bool is_fs = view->fullscreen;
+    bool is_max = !is_fs && (view->floating
+        ? view->float_maximized
+        : (view->column && view->column->maximized));
+    bool is_float = view->floating;
 
-    /* Skip no-op configure broadcasts when geometry & activation state haven't changed */
+    /* Skip no-op configure broadcasts when geometry & states haven't changed */
     if (view->has_sent_cfg && view->last_cfg_w == w &&
-        view->last_cfg_h == h && view->last_cfg_active == active) {
+        view->last_cfg_h == h && view->last_cfg_active == active &&
+        view->last_cfg_fullscreen == is_fs && view->last_cfg_maximized == is_max &&
+        view->last_cfg_floating == is_float) {
         return;
     }
     view->has_sent_cfg = true;
     view->last_cfg_w = w;
     view->last_cfg_h = h;
     view->last_cfg_active = active;
+    view->last_cfg_fullscreen = is_fs;
+    view->last_cfg_maximized = is_max;
+    view->last_cfg_floating = is_float;
 
     struct wl_array states;
     wl_array_init(&states);
@@ -66,7 +76,15 @@ void swm_view_configure(struct swm_view *view) {
         st = wl_array_add(&states, sizeof(uint32_t));
         if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
     }
-    if (wl_resource_get_version(view->xdg_toplevel) >= 2) {
+    if (is_fs) {
+        st = wl_array_add(&states, sizeof(uint32_t));
+        if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+    }
+    if (is_max) {
+        st = wl_array_add(&states, sizeof(uint32_t));
+        if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    }
+    if (!is_float && !is_fs && wl_resource_get_version(view->xdg_toplevel) >= 2) {
         const uint32_t tiled[4] = {
             XDG_TOPLEVEL_STATE_TILED_LEFT,
             XDG_TOPLEVEL_STATE_TILED_RIGHT,
@@ -100,6 +118,10 @@ static void toplevel_resource_destroy(struct wl_resource *res) {
     struct swm_server *s = view->server;
     if (s->pointer_focus == view) s->pointer_focus = NULL;
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
+    if (s->drag_view == view) {
+        s->drag_view = NULL;
+        s->drag_mode = SWM_DRAG_NONE;
+    }
 
     swm_layout_remove_view(&s->layout, view);
     swm_configure_all_views(s);
@@ -136,11 +158,39 @@ static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
                             struct wl_resource *seat, uint32_t serial, uint32_t edges) {}
 static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
 static void toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
-static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {}
-static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r) {}
+static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
+    struct swm_view *view = wl_resource_get_user_data(r);
+    (void)c;
+    if (!view || !view->server) return;
+    swm_layout_set_view_maximized(&view->server->layout, view, true);
+    swm_configure_all_views(view->server);
+    swm_schedule_redraw(view->server);
+}
+static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r) {
+    struct swm_view *view = wl_resource_get_user_data(r);
+    (void)c;
+    if (!view || !view->server) return;
+    swm_layout_set_view_maximized(&view->server->layout, view, false);
+    swm_configure_all_views(view->server);
+    swm_schedule_redraw(view->server);
+}
 static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
-                                    struct wl_resource *output) {}
-static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {}
+                                    struct wl_resource *output) {
+    struct swm_view *view = wl_resource_get_user_data(r);
+    (void)c; (void)output;
+    if (!view || !view->server) return;
+    swm_layout_set_fullscreen(&view->server->layout, view, true);
+    swm_configure_all_views(view->server);
+    swm_schedule_redraw(view->server);
+}
+static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
+    struct swm_view *view = wl_resource_get_user_data(r);
+    (void)c;
+    if (!view || !view->server) return;
+    swm_layout_set_fullscreen(&view->server->layout, view, false);
+    swm_configure_all_views(view->server);
+    swm_schedule_redraw(view->server);
+}
 static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {}
 
 static const struct xdg_toplevel_interface toplevel_impl = {
@@ -169,7 +219,11 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
     struct swm_server *s = view->server;
     if (s->pointer_focus == view) s->pointer_focus = NULL;
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
-    if (view->column) {
+    if (s->drag_view == view) {
+        s->drag_view = NULL;
+        s->drag_mode = SWM_DRAG_NONE;
+    }
+    if (view->column || view->floating) {
         swm_layout_remove_view(&s->layout, view);
         swm_configure_all_views(s);
         struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
@@ -273,9 +327,9 @@ static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource
                                     uint32_t id, struct wl_resource *surface_res) {
     struct swm_server *s = wl_resource_get_user_data(res);
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
-    if (!surf || surf->view) {
+    if (!surf || surf->view || surf->layer_surface) {
         wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
-                               "wl_surface already has an xdg_surface role");
+                               "wl_surface already has a role");
         return;
     }
 

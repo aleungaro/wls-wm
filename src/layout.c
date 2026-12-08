@@ -23,6 +23,15 @@ static struct swm_workspace *create_workspace(struct swm_layout *l) {
     return ws;
 }
 
+static bool workspace_has_views(const struct swm_layout *l, const struct swm_workspace *ws) {
+    if (ws->column_count > 0) return true;
+    struct swm_view *v;
+    wl_list_for_each(v, &l->floating_views, link) {
+        if (!v->sticky && v->float_ws == ws) return true;
+    }
+    return false;
+}
+
 static void reindex_workspaces(struct swm_layout *l) {
     int idx = 0;
     struct swm_workspace *ws;
@@ -36,23 +45,21 @@ static void reindex_workspaces(struct swm_layout *l) {
 }
 
 static void maintain_dynamic_workspaces(struct swm_layout *l) {
-    /* 1. Prune empty intermediate workspaces (keep active_ws and the final trailing empty ws) */
     struct swm_workspace *ws, *tmp;
     wl_list_for_each_safe(ws, tmp, &l->workspaces, link) {
         bool is_last = (ws->link.next == &l->workspaces);
-        if (ws->column_count == 0 && ws != l->active_ws && !is_last) {
+        if (!workspace_has_views(l, ws) && ws != l->active_ws && !is_last) {
             wl_list_remove(&ws->link);
             free(ws);
             l->workspace_count--;
         }
     }
 
-    /* 2. Always keep one empty workspace at the bottom (niri dynamic workspace invariant) */
     if (wl_list_empty(&l->workspaces)) {
         l->active_ws = create_workspace(l);
     } else {
         struct swm_workspace *last = wl_container_of(l->workspaces.prev, last, link);
-        if (last->column_count > 0) {
+        if (workspace_has_views(l, last)) {
             create_workspace(l);
         }
     }
@@ -62,8 +69,15 @@ static void maintain_dynamic_workspaces(struct swm_layout *l) {
 
 void swm_layout_init(struct swm_layout *l, double vw, double vh, double scale) {
     wl_list_init(&l->workspaces);
+    wl_list_init(&l->floating_views);
     l->workspace_count = 0;
     l->active_ws = NULL;
+    l->focused_floating = NULL;
+
+    l->strut_top = 0.0;
+    l->strut_bottom = 0.0;
+    l->strut_left = 0.0;
+    l->strut_right = 0.0;
 
     l->center_mode = SWM_CENTER_ON_OVERFLOW;
     l->width_preset_count = 4;
@@ -93,6 +107,16 @@ void swm_layout_init(struct swm_layout *l, double vw, double vh, double scale) {
 }
 
 void swm_layout_finish(struct swm_layout *l) {
+    struct swm_view *fv, *fv_tmp;
+    wl_list_for_each_safe(fv, fv_tmp, &l->floating_views, link) {
+        wl_list_remove(&fv->link);
+        wl_list_init(&fv->link);
+        fv->floating = false;
+        fv->sticky = false;
+        fv->float_ws = NULL;
+    }
+    l->focused_floating = NULL;
+
     struct swm_workspace *ws, *ws_tmp;
     wl_list_for_each_safe(ws, ws_tmp, &l->workspaces, link) {
         struct swm_column *col, *col_tmp;
@@ -116,6 +140,14 @@ void swm_layout_finish(struct swm_layout *l) {
 void swm_layout_apply_config(struct swm_layout *l, const struct swm_config *cfg) {
     if (!l || !cfg) return;
     l->center_mode = cfg->center_mode;
+    if (cfg->output_scale >= 0.5 && cfg->output_scale <= 4.0 &&
+        fabs(cfg->output_scale - l->scale) > 1e-4) {
+        double phys_w = l->viewport_w * l->scale;
+        double phys_h = l->viewport_h * l->scale;
+        l->scale = cfg->output_scale;
+        l->viewport_w = phys_w / l->scale;
+        l->viewport_h = phys_h / l->scale;
+    }
     if (cfg->width_preset_count > 0) {
         l->width_preset_count = cfg->width_preset_count;
         for (int i = 0; i < cfg->width_preset_count; i++) {
@@ -127,7 +159,11 @@ void swm_layout_apply_config(struct swm_layout *l, const struct swm_config *cfg)
 }
 
 struct swm_view *swm_layout_focused_view(const struct swm_layout *l) {
-    return (l && l->active_ws) ? l->active_ws->focused : NULL;
+    if (!l) return NULL;
+    if (l->focused_floating && swm_layout_is_view_visible(l, l->focused_floating)) {
+        return l->focused_floating;
+    }
+    return l->active_ws ? l->active_ws->focused : NULL;
 }
 
 void swm_layout_resize_viewport(struct swm_layout *l, double vw, double vh, double scale) {
@@ -150,12 +186,14 @@ static void recompute_workspace(struct swm_layout *l, struct swm_workspace *ws) 
     double s = l->scale;
     double gap = swm_snap_px(l->gap, s);
     double margin = swm_snap_px(l->outer_margin, s);
-    double usable_w = swm_snap_px(l->viewport_w - 2.0 * margin, s);
-    double usable_h = swm_snap_px(l->viewport_h - 2.0 * margin, s);
+    double area_x = swm_snap_px(l->strut_left + margin, s);
+    double area_y = swm_snap_px(l->strut_top + margin, s);
+    double usable_w = swm_snap_px(l->viewport_w - l->strut_left - l->strut_right - 2.0 * margin, s);
+    double usable_h = swm_snap_px(l->viewport_h - l->strut_top - l->strut_bottom - 2.0 * margin, s);
     if (usable_w < 100.0) usable_w = 100.0;
     if (usable_h < 100.0) usable_h = 100.0;
 
-    double cursor_x = margin;
+    double cursor_x = area_x;
     struct swm_column *col;
     wl_list_for_each(col, &ws->columns, link) {
         double raw_w = col->width_spec.is_px
@@ -171,19 +209,27 @@ static void recompute_workspace(struct swm_layout *l, struct swm_workspace *ws) 
         int n = col->view_count > 0 ? col->view_count : 1;
         double total_vgap = gap * (double)(n - 1);
         double each_h = swm_snap_px((usable_h - total_vgap) / (double)n, s);
-        double cursor_y = margin;
+        double cursor_y = area_y;
 
         int idx = 0;
         struct swm_view *v;
         wl_list_for_each(v, &col->views, link) {
             double vh_i = (idx == n - 1)
-                ? swm_snap_px(margin + usable_h - cursor_y, s)
+                ? swm_snap_px(area_y + usable_h - cursor_y, s)
                 : each_h;
-            v->x = col->x;
-            v->y = swm_snap_px(cursor_y, s);
-            v->w = col->w;
-            v->h = vh_i > 64.0 ? vh_i : 64.0;
-            cursor_y += v->h + gap;
+            if (vh_i < 64.0) vh_i = 64.0;
+            if (v->fullscreen) {
+                v->x = 0.0;
+                v->y = 0.0;
+                v->w = l->viewport_w;
+                v->h = l->viewport_h;
+            } else {
+                v->x = col->x;
+                v->y = swm_snap_px(cursor_y, s);
+                v->w = col->w;
+                v->h = vh_i;
+            }
+            cursor_y += vh_i + gap;
             idx++;
         }
 
@@ -196,6 +242,40 @@ void swm_layout_recompute(struct swm_layout *l) {
     wl_list_for_each(ws, &l->workspaces, link) {
         recompute_workspace(l, ws);
     }
+
+    /* Keep floating/sticky windows inside viewport bounds after resizes/strut changes */
+    double s = l->scale;
+    double margin = swm_snap_px(l->outer_margin, s);
+    double area_x = swm_snap_px(l->strut_left + margin, s);
+    double area_y = swm_snap_px(l->strut_top + margin, s);
+    double usable_w = swm_snap_px(l->viewport_w - l->strut_left - l->strut_right - 2.0 * margin, s);
+    double usable_h = swm_snap_px(l->viewport_h - l->strut_top - l->strut_bottom - 2.0 * margin, s);
+    if (usable_w < 160.0) usable_w = 160.0;
+    if (usable_h < 120.0) usable_h = 120.0;
+
+    struct swm_view *v;
+    wl_list_for_each(v, &l->floating_views, link) {
+        if (v->fullscreen) {
+            v->x = 0.0;
+            v->y = 0.0;
+            v->w = l->viewport_w;
+            v->h = l->viewport_h;
+            continue;
+        }
+        if (v->float_maximized) {
+            v->x = area_x;
+            v->y = area_y;
+            v->w = usable_w;
+            v->h = usable_h;
+            continue;
+        }
+        if (v->w > l->viewport_w - 24.0) v->w = swm_snap_px(l->viewport_w - 24.0, s);
+        if (v->h > l->viewport_h - 24.0) v->h = swm_snap_px(l->viewport_h - 24.0, s);
+        if (v->x + v->w > l->viewport_w) v->x = swm_snap_px(l->viewport_w - v->w - 12.0, s);
+        if (v->y + v->h > l->viewport_h) v->y = swm_snap_px(l->viewport_h - v->h - 12.0, s);
+        if (v->x < 0.0) v->x = 12.0;
+        if (v->y < 0.0) v->y = 12.0;
+    }
 }
 
 static double clamp_camera_x(const struct swm_layout *l, const struct swm_workspace *ws,
@@ -205,7 +285,7 @@ static double clamp_camera_x(const struct swm_layout *l, const struct swm_worksp
     }
     struct swm_column *last = wl_container_of(ws->columns.prev, last, link);
     double margin = swm_snap_px(l->outer_margin, l->scale);
-    double strip_end = last->x + last->w + margin;
+    double strip_end = last->x + last->w + margin + l->strut_right;
     double max_cam = strip_end - l->viewport_w;
     if (max_cam < 0.0) {
         return 0.0;
@@ -231,11 +311,10 @@ static void ensure_ws_focused_visible(struct swm_layout *l, struct swm_workspace
     double target = cur;
 
     if (l->center_mode == SWM_CENTER_ALWAYS) {
-        /* Allow true dead-center positioning even on ultrawides with 1 column */
         target = col->x + (col->w - l->viewport_w) * 0.5;
     } else {
-        double col_left = col->x - margin;
-        double col_right = col->x + col->w + margin;
+        double col_left = col->x - margin - l->strut_left;
+        double col_right = col->x + col->w + margin + l->strut_right;
         bool off_left = col_left < cur;
         bool off_right = col_right > cur + l->viewport_w;
 
@@ -281,7 +360,6 @@ static struct swm_column *create_column_in_ws(struct swm_layout *l, struct swm_w
     if (!col) return NULL;
     col->ws = ws;
     wl_list_init(&col->views);
-    /* Start new columns at preset index 1 (50%) if 4 presets exist, else index 0 */
     int def_idx = (l->width_preset_count >= 2 && !l->width_presets[0].is_px &&
                    l->width_presets[0].value < 0.4) ? 1 : 0;
     col->width_preset_idx = def_idx;
@@ -306,18 +384,79 @@ void swm_layout_add_view(struct swm_layout *l, struct swm_view *view) {
     struct swm_column *col = create_column_in_ws(l, ws, after);
     if (!col) return;
 
+    view->floating = false;
+    view->sticky = false;
+    view->float_ws = NULL;
     view->column = col;
     wl_list_insert(&col->views, &view->link);
     col->view_count = 1;
     ws->focused = view;
+    l->focused_floating = NULL;
 
     maintain_dynamic_workspaces(l);
     recompute_workspace(l, ws);
     ensure_ws_focused_visible(l, ws);
 }
 
+void swm_layout_add_floating(struct swm_layout *l, struct swm_view *view,
+                             double w, double h, bool sticky) {
+    if (!l || !view) return;
+    double s = l->scale;
+    double usable_w = l->viewport_w - l->strut_left - l->strut_right - 24.0;
+    double usable_h = l->viewport_h - l->strut_top - l->strut_bottom - 24.0;
+    if (w < 160.0) w = usable_w * 0.50;
+    if (h < 120.0) h = usable_h * 0.55;
+    if (w > usable_w) w = usable_w;
+    if (h > usable_h) h = usable_h;
+
+    view->column = NULL;
+    view->floating = true;
+    view->sticky = sticky;
+    view->float_ws = sticky ? NULL : l->active_ws;
+    view->w = swm_snap_px(w, s);
+    view->h = swm_snap_px(h, s);
+
+    if (sticky) {
+        /* Place sticky PiP cleanly in the bottom-right corner */
+        view->x = swm_snap_px(l->viewport_w - l->strut_right - view->w - 24.0, s);
+        view->y = swm_snap_px(l->viewport_h - l->strut_bottom - view->h - 24.0, s);
+    } else {
+        /* Center normal floating windows */
+        view->x = swm_snap_px((l->viewport_w - view->w) * 0.5, s);
+        view->y = swm_snap_px((l->viewport_h - view->h) * 0.5, s);
+    }
+
+    wl_list_insert(&l->floating_views, &view->link);
+    l->focused_floating = view;
+    maintain_dynamic_workspaces(l);
+}
+
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
-    if (!view || !view->column || !view->column->ws) {
+    if (!l || !view) return;
+    view->fullscreen = false;
+    view->float_maximized = false;
+
+    if (view->floating) {
+        wl_list_remove(&view->link);
+        wl_list_init(&view->link);
+        view->floating = false;
+        view->sticky = false;
+        view->float_ws = NULL;
+        if (l->focused_floating == view) {
+            l->focused_floating = NULL;
+            struct swm_view *fv;
+            wl_list_for_each(fv, &l->floating_views, link) {
+                if (swm_layout_is_view_visible(l, fv)) {
+                    l->focused_floating = fv;
+                    break;
+                }
+            }
+        }
+        maintain_dynamic_workspaces(l);
+        return;
+    }
+
+    if (!view->column || !view->column->ws) {
         return;
     }
     struct swm_column *col = view->column;
@@ -355,7 +494,6 @@ void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
         ws->focused = next_focus;
     }
 
-    /* Recompute BEFORE maintain_dynamic_workspaces, which may free empty inactive ws */
     bool ws_is_active = (ws == l->active_ws);
     if (ws->column_count > 0) {
         recompute_workspace(l, ws);
@@ -366,8 +504,118 @@ void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
     }
 }
 
+void swm_layout_toggle_floating(struct swm_layout *l) {
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v) return;
+    if (v->fullscreen) {
+        swm_layout_set_fullscreen(l, v, false);
+    }
+
+    if (v->floating) {
+        swm_layout_remove_view(l, v);
+        swm_layout_add_view(l, v);
+    } else {
+        double w = v->w > 160.0 ? v->w * 0.85 : l->viewport_w * 0.5;
+        double h = v->h > 120.0 ? v->h * 0.75 : l->viewport_h * 0.55;
+        swm_layout_remove_view(l, v);
+        swm_layout_add_floating(l, v, w, h, false);
+    }
+}
+
+void swm_layout_toggle_sticky(struct swm_layout *l) {
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v) return;
+    if (v->fullscreen) {
+        swm_layout_set_fullscreen(l, v, false);
+    }
+
+    if (v->floating) {
+        v->sticky = !v->sticky;
+        v->float_ws = v->sticky ? NULL : l->active_ws;
+        maintain_dynamic_workspaces(l);
+    } else {
+        /* Promote tiled window to compact bottom-right sticky PiP */
+        double w = l->viewport_w * 0.32;
+        if (w < 420.0) w = 420.0;
+        double h = w * (9.0 / 16.0);
+        swm_layout_remove_view(l, v);
+        swm_layout_add_floating(l, v, w, h, true);
+    }
+}
+
+static struct swm_workspace *get_or_create_ws_index(struct swm_layout *l, int target_idx) {
+    if (target_idx < 0) target_idx = 0;
+    if (target_idx > 16) target_idx = 16;
+    while (l->workspace_count <= target_idx) {
+        if (!create_workspace(l)) break;
+    }
+    reindex_workspaces(l);
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        if (ws->index == target_idx) return ws;
+    }
+    return l->active_ws;
+}
+
+void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *cfg,
+                                 struct swm_view *view) {
+    if (!l || !cfg || !view || view->rules_applied) return;
+    const struct swm_window_rule *r = swm_config_match_rule(cfg, view->app_id, view->title);
+    if (!r) return;
+    view->rules_applied = true;
+
+    double usable_w = l->viewport_w - l->strut_left - l->strut_right - 2.0 * l->outer_margin;
+    double usable_h = l->viewport_h - l->strut_top - l->strut_bottom - 2.0 * l->outer_margin;
+
+    if (r->has_workspace && !r->sticky) {
+        struct swm_workspace *dst = get_or_create_ws_index(l, r->workspace);
+        if (dst && dst != l->active_ws && view->column) {
+            swm_layout_remove_view(l, view);
+            l->active_ws = dst;
+            swm_layout_add_view(l, view);
+        }
+    }
+
+    bool want_float = (r->has_floating && r->floating) || (r->has_sticky && r->sticky);
+    if (want_float) {
+        double fw = r->has_width
+            ? (r->width.is_px ? r->width.value : usable_w * r->width.value)
+            : (r->sticky ? 560.0 : usable_w * 0.5);
+        double fh = r->has_height
+            ? (r->height.is_px ? r->height.value : usable_h * r->height.value)
+            : (r->sticky ? 315.0 : usable_h * 0.55);
+        if (view->column || view->floating) {
+            swm_layout_remove_view(l, view);
+        }
+        swm_layout_add_floating(l, view, fw, fh, r->has_sticky && r->sticky);
+        return;
+    }
+
+    if (view->column && r->has_width) {
+        view->column->width_spec = r->width;
+        recompute_workspace(l, view->column->ws);
+        ensure_ws_focused_visible(l, view->column->ws);
+    }
+    if (view->column && r->has_center && r->center) {
+        swm_layout_center_column(l);
+    }
+}
+
 void swm_layout_focus_view(struct swm_layout *l, struct swm_view *view) {
-    if (!l || !view || !view->column || !view->column->ws) return;
+    if (!l || !view) return;
+    if (view->floating) {
+        /* Raise to top of floating z-order */
+        wl_list_remove(&view->link);
+        wl_list_insert(&l->floating_views, &view->link);
+        if (!view->sticky && view->float_ws && l->active_ws != view->float_ws) {
+            l->active_ws = view->float_ws;
+            maintain_dynamic_workspaces(l);
+        }
+        l->focused_floating = view;
+        return;
+    }
+    if (!view->column || !view->column->ws) return;
+    l->focused_floating = NULL;
     struct swm_workspace *target_ws = view->column->ws;
     if (l->active_ws != target_ws) {
         l->active_ws = target_ws;
@@ -379,15 +627,14 @@ void swm_layout_focus_view(struct swm_layout *l, struct swm_view *view) {
 
 void swm_layout_focus_dir(struct swm_layout *l, int dir) {
     if (!l || !l->active_ws) return;
+    l->focused_floating = NULL;
     struct swm_workspace *ws = l->active_ws;
     if (!ws->focused || !ws->focused->column || ws->column_count < 2) {
         return;
     }
     struct swm_column *cur = ws->focused->column;
     struct wl_list *target_link = (dir > 0) ? cur->link.next : cur->link.prev;
-    if (target_link == &ws->columns) {
-        return;
-    }
+    if (target_link == &ws->columns) return;
     struct swm_column *next_col = wl_container_of(target_link, next_col, link);
     if (!wl_list_empty(&next_col->views)) {
         struct swm_view *v = wl_container_of(next_col->views.next, v, link);
@@ -401,11 +648,12 @@ void swm_layout_switch_workspace(struct swm_layout *l, int dir) {
     struct wl_list *target_link = (dir > 0)
         ? l->active_ws->link.next
         : l->active_ws->link.prev;
-    if (target_link == &l->workspaces) {
-        return;
+    if (target_link == &l->workspaces) return;
+    l->active_ws = wl_container_of(target_link, l->active_ws, link);
+    if (l->focused_floating && !l->focused_floating->sticky &&
+        l->focused_floating->float_ws != l->active_ws) {
+        l->focused_floating = NULL;
     }
-    struct swm_workspace *next_ws = wl_container_of(target_link, next_ws, link);
-    l->active_ws = next_ws;
     maintain_dynamic_workspaces(l);
     trigger_minimap(l);
     ensure_ws_focused_visible(l, l->active_ws);
@@ -413,6 +661,7 @@ void swm_layout_switch_workspace(struct swm_layout *l, int dir) {
 
 void swm_layout_focus_vert(struct swm_layout *l, int dir) {
     if (!l || !l->active_ws || dir == 0) return;
+    l->focused_floating = NULL;
     struct swm_workspace *ws = l->active_ws;
     if (ws->focused && ws->focused->column && ws->focused->column->view_count > 1) {
         struct swm_column *col = ws->focused->column;
@@ -423,16 +672,13 @@ void swm_layout_focus_vert(struct swm_layout *l, int dir) {
             return;
         }
     }
-    /* At top/bottom of column (or empty workspace): glide smoothly to adjacent workspace */
     swm_layout_switch_workspace(l, dir);
 }
 
 void swm_layout_move_column(struct swm_layout *l, int dir) {
-    if (!l || !l->active_ws) return;
+    if (!l || !l->active_ws || l->focused_floating) return;
     struct swm_workspace *ws = l->active_ws;
-    if (!ws->focused || !ws->focused->column || ws->column_count < 2) {
-        return;
-    }
+    if (!ws->focused || !ws->focused->column || ws->column_count < 2) return;
     struct swm_column *col = ws->focused->column;
     if (dir > 0) {
         if (col->link.next == &ws->columns) return;
@@ -450,34 +696,36 @@ void swm_layout_move_column(struct swm_layout *l, int dir) {
 }
 
 void swm_layout_move_to_workspace(struct swm_layout *l, int dir) {
-    if (!l || !l->active_ws || !l->active_ws->focused || dir == 0) return;
+    if (!l || !l->active_ws || dir == 0) return;
+    struct swm_view *view = swm_layout_focused_view(l);
+    if (!view || view->sticky) return;
+
     struct swm_workspace *src_ws = l->active_ws;
     struct wl_list *dst_link = (dir > 0) ? src_ws->link.next : src_ws->link.prev;
-    if (dst_link == &l->workspaces) {
+    if (dst_link == &l->workspaces) return;
+    struct swm_workspace *dst_ws = wl_container_of(dst_link, dst_ws, link);
+
+    if (view->floating) {
+        view->float_ws = dst_ws;
+        l->active_ws = dst_ws;
+        maintain_dynamic_workspaces(l);
+        trigger_minimap(l);
         return;
     }
-    struct swm_workspace *dst_ws = wl_container_of(dst_link, dst_ws, link);
-    struct swm_view *view = src_ws->focused;
 
-    /* Remove from source workspace */
     swm_layout_remove_view(l, view);
-
-    /* Switch active workspace and insert into destination */
     l->active_ws = dst_ws;
     swm_layout_add_view(l, view);
     trigger_minimap(l);
 }
 
 void swm_layout_consume_window(struct swm_layout *l) {
-    if (!l || !l->active_ws) return;
+    if (!l || !l->active_ws || l->focused_floating) return;
     struct swm_workspace *ws = l->active_ws;
-    if (!ws->focused || !ws->focused->column || ws->column_count < 2) {
-        return;
-    }
+    if (!ws->focused || !ws->focused->column || ws->column_count < 2) return;
     struct swm_column *dst_col = ws->focused->column;
     struct wl_list *src_link = (dst_col->link.next != &ws->columns)
-        ? dst_col->link.next
-        : dst_col->link.prev;
+        ? dst_col->link.next : dst_col->link.prev;
     if (src_link == &ws->columns) return;
 
     struct swm_column *src_col = wl_container_of(src_link, src_col, link);
@@ -502,11 +750,9 @@ void swm_layout_consume_window(struct swm_layout *l) {
 }
 
 void swm_layout_expel_window(struct swm_layout *l) {
-    if (!l || !l->active_ws) return;
+    if (!l || !l->active_ws || l->focused_floating) return;
     struct swm_workspace *ws = l->active_ws;
-    if (!ws->focused || !ws->focused->column || ws->focused->column->view_count < 2) {
-        return;
-    }
+    if (!ws->focused || !ws->focused->column || ws->focused->column->view_count < 2) return;
     struct swm_view *view = ws->focused;
     struct swm_column *old_col = view->column;
 
@@ -526,17 +772,185 @@ void swm_layout_expel_window(struct swm_layout *l) {
 }
 
 void swm_layout_cycle_width(struct swm_layout *l) {
-    if (!l || !l->active_ws || !l->active_ws->focused || !l->active_ws->focused->column) {
+    if (!l || !l->active_ws || l->focused_floating ||
+        !l->active_ws->focused || !l->active_ws->focused->column) {
         return;
     }
     if (l->width_preset_count <= 0) return;
 
     struct swm_workspace *ws = l->active_ws;
     struct swm_column *col = ws->focused->column;
+    col->maximized = false;
     col->width_preset_idx = (col->width_preset_idx + 1) % l->width_preset_count;
     col->width_spec = l->width_presets[col->width_preset_idx];
     recompute_workspace(l, ws);
     ensure_ws_focused_visible(l, ws);
+}
+
+struct swm_view *swm_layout_fullscreen_view(const struct swm_layout *l) {
+    if (!l) return NULL;
+    struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (fv->fullscreen && (fv->sticky || fv->float_ws == l->active_ws)) {
+            return fv;
+        }
+    }
+    if (l->active_ws) {
+        struct swm_column *col;
+        wl_list_for_each(col, &l->active_ws->columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (v->fullscreen) return v;
+            }
+        }
+    }
+    return NULL;
+}
+
+void swm_layout_set_fullscreen(struct swm_layout *l, struct swm_view *view, bool fullscreen) {
+    if (!l || !view || view->fullscreen == fullscreen) return;
+
+    if (fullscreen) {
+        struct swm_workspace *target_ws = view->floating
+            ? (view->sticky ? l->active_ws : view->float_ws)
+            : (view->column ? view->column->ws : l->active_ws);
+
+        struct swm_view *fv;
+        wl_list_for_each(fv, &l->floating_views, link) {
+            if (fv != view && fv->fullscreen &&
+                (fv->sticky || fv->float_ws == target_ws)) {
+                fv->fullscreen = false;
+            }
+        }
+        if (target_ws) {
+            struct swm_column *col;
+            wl_list_for_each(col, &target_ws->columns, link) {
+                struct swm_view *v;
+                wl_list_for_each(v, &col->views, link) {
+                    if (v != view && v->fullscreen) {
+                        v->fullscreen = false;
+                    }
+                }
+            }
+        }
+        view->fullscreen = true;
+        if (l->overview_active) {
+            swm_layout_set_overview(l, false);
+        }
+    } else {
+        view->fullscreen = false;
+    }
+
+    swm_layout_recompute(l);
+    swm_layout_ensure_focused_visible(l);
+}
+
+void swm_layout_toggle_fullscreen(struct swm_layout *l) {
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v) return;
+    swm_layout_set_fullscreen(l, v, !v->fullscreen);
+}
+
+void swm_layout_set_view_maximized(struct swm_layout *l, struct swm_view *view, bool maximized) {
+    if (!l || !view) return;
+    if (view->fullscreen) {
+        swm_layout_set_fullscreen(l, view, false);
+    }
+
+    if (view->floating) {
+        if (view->float_maximized == maximized) return;
+        if (maximized) {
+            view->saved_float_x = view->x;
+            view->saved_float_y = view->y;
+            view->saved_float_w = view->w;
+            view->saved_float_h = view->h;
+            view->float_maximized = true;
+        } else {
+            view->float_maximized = false;
+            if (view->saved_float_w >= 160.0 && view->saved_float_h >= 120.0) {
+                view->x = view->saved_float_x;
+                view->y = view->saved_float_y;
+                view->w = view->saved_float_w;
+                view->h = view->saved_float_h;
+            }
+        }
+        swm_layout_recompute(l);
+        return;
+    }
+
+    if (!view->column || !view->column->ws) return;
+    struct swm_column *col = view->column;
+    if (col->maximized == maximized) return;
+
+    if (maximized) {
+        col->saved_width_spec = col->width_spec;
+        col->maximized = true;
+        col->width_spec = (struct swm_width_preset){ 1.0, false };
+    } else {
+        col->maximized = false;
+        col->width_spec = col->saved_width_spec.value > 0.0
+            ? col->saved_width_spec
+            : (struct swm_width_preset){ 0.5, false };
+    }
+    recompute_workspace(l, col->ws);
+    ensure_ws_focused_visible(l, col->ws);
+}
+
+void swm_layout_maximize_column(struct swm_layout *l) {
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v) return;
+    bool is_max = v->floating ? v->float_maximized : (v->column && v->column->maximized);
+    swm_layout_set_view_maximized(l, v, !is_max);
+}
+
+void swm_layout_resize_view(struct swm_layout *l, struct swm_view *view,
+                            double new_w, double new_h) {
+    if (!l || !view || view->fullscreen) return;
+    double s = l->scale;
+    double margin = swm_snap_px(l->outer_margin, s);
+    double usable_w = swm_snap_px(l->viewport_w - l->strut_left - l->strut_right - 2.0 * margin, s);
+    if (usable_w < 160.0) usable_w = 160.0;
+
+    if (view->floating) {
+        double max_w = l->viewport_w - 24.0;
+        double max_h = l->viewport_h - 24.0;
+        if (max_w < 160.0) max_w = 160.0;
+        if (max_h < 120.0) max_h = 120.0;
+        if (new_w < 160.0) new_w = 160.0;
+        if (new_w > max_w) new_w = max_w;
+        if (new_h < 120.0) new_h = 120.0;
+        if (new_h > max_h) new_h = max_h;
+
+        view->float_maximized = false;
+        view->w = swm_snap_px(new_w, s);
+        view->h = swm_snap_px(new_h, s);
+        if (view->x + view->w > l->viewport_w) {
+            view->x = swm_snap_px(l->viewport_w - view->w, s);
+            if (view->x < 0.0) view->x = 0.0;
+        }
+        if (view->y + view->h > l->viewport_h) {
+            view->y = swm_snap_px(l->viewport_h - view->h, s);
+            if (view->y < 0.0) view->y = 0.0;
+        }
+        return;
+    }
+
+    if (!view->column || !view->column->ws) return;
+    if (new_w < 160.0) new_w = 160.0;
+    if (new_w > usable_w) new_w = usable_w;
+
+    struct swm_column *col = view->column;
+    col->maximized = false;
+    col->width_spec.value = swm_snap_px(new_w, s);
+    col->width_spec.is_px = true;
+    recompute_workspace(l, col->ws);
+    ensure_ws_focused_visible(l, col->ws);
+}
+
+void swm_layout_resize_focused(struct swm_layout *l, double dw, double dh) {
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v || v->fullscreen) return;
+    swm_layout_resize_view(l, v, v->w + dw, v->h + dh);
 }
 
 void swm_layout_set_overview(struct swm_layout *l, bool active) {
@@ -558,12 +972,44 @@ void swm_layout_scroll_delta(struct swm_layout *l, double dx) {
     swm_spring_set_target(&ws->cam_x, swm_snap_px(target, l->scale));
 }
 
+bool swm_layout_is_view_visible(const struct swm_layout *l, const struct swm_view *v) {
+    if (!l || !v) return false;
+    if (v->floating) {
+        return v->sticky || (v->float_ws == l->active_ws);
+    }
+    return v->column && swm_layout_is_column_visible(l, v->column);
+}
+
 struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, double screen_y,
                                     double *out_sx, double *out_sy) {
     if (!l || !l->active_ws) return NULL;
-    double zoom = l->overview_zoom.pos > 0.05 ? l->overview_zoom.pos : 1.0;
 
-    /* Inverse center-anchored zoom transform from screen space -> active-viewport logical space */
+    /* 0. Active fullscreen view covers the entire output when not in Overview */
+    if (!l->overview_active && l->overview_zoom.pos > 0.95) {
+        struct swm_view *fs = swm_layout_fullscreen_view(l);
+        if (fs) {
+            if (out_sx) *out_sx = screen_x;
+            if (out_sy) *out_sy = screen_y;
+            return fs;
+        }
+    }
+
+    /* 1. Check floating & sticky views front-to-back first when not in Overview */
+    if (!l->overview_active && l->overview_zoom.pos > 0.95) {
+        struct swm_view *fv;
+        wl_list_for_each(fv, &l->floating_views, link) {
+            if (!swm_layout_is_view_visible(l, fv)) continue;
+            if (screen_x >= fv->x && screen_x <= fv->x + fv->w &&
+                screen_y >= fv->y && screen_y <= fv->y + fv->h) {
+                if (out_sx) *out_sx = screen_x - fv->x;
+                if (out_sy) *out_sy = screen_y - fv->y;
+                return fv;
+            }
+        }
+    }
+
+    /* 2. Tiled columns via inverse center-anchored zoom transform across all workspaces */
+    double zoom = l->overview_zoom.pos > 0.05 ? l->overview_zoom.pos : 1.0;
     double cx = l->viewport_w * 0.5;
     double cy = l->viewport_h * 0.5;
     double vp_x = cx + (screen_x - cx) / zoom;
@@ -574,15 +1020,12 @@ struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, doubl
     wl_list_for_each(ws, &l->workspaces, link) {
         double ws_top = (double)ws->index * l->viewport_h;
         double local_y = world_y - ws_top;
-        if (local_y < 0.0 || local_y > l->viewport_h) {
-            continue;
-        }
+        if (local_y < 0.0 || local_y > l->viewport_h) continue;
+
         double world_x = vp_x + ws->cam_x.pos;
         struct swm_column *col;
         wl_list_for_each(col, &ws->columns, link) {
-            if (world_x < col->x || world_x > col->x + col->w) {
-                continue;
-            }
+            if (world_x < col->x || world_x > col->x + col->w) continue;
             struct swm_view *v;
             wl_list_for_each(v, &col->views, link) {
                 if (local_y >= v->y && local_y <= v->y + v->h) {
@@ -600,17 +1043,13 @@ bool swm_layout_is_column_visible(const struct swm_layout *l, const struct swm_c
     if (!l || !col || !col->ws) return false;
     double zoom = l->overview_zoom.pos > 0.05 ? l->overview_zoom.pos : 1.0;
 
-    /* Vertical visibility check */
     double half_vh = (l->viewport_h * 0.5) / zoom;
     double view_top = l->cam_y.pos + l->viewport_h * 0.5 - half_vh - 32.0;
     double view_bot = l->cam_y.pos + l->viewport_h * 0.5 + half_vh + 32.0;
     double ws_top = (double)col->ws->index * l->viewport_h;
     double ws_bot = ws_top + l->viewport_h;
-    if (ws_bot < view_top || ws_top > view_bot) {
-        return false;
-    }
+    if (ws_bot < view_top || ws_top > view_bot) return false;
 
-    /* Horizontal visibility check */
     double half_vw = (l->viewport_w * 0.5) / zoom;
     double view_l = col->ws->cam_x.pos + l->viewport_w * 0.5 - half_vw - 32.0;
     double view_r = col->ws->cam_x.pos + l->viewport_w * 0.5 + half_vw + 32.0;
@@ -636,9 +1075,7 @@ bool swm_layout_tick(struct swm_layout *l, double dt_sec, uint64_t now_ns, int *
             ? (now_ns - l->last_scroll_ns) / 1000000ULL : 0;
         if (elapsed_ms >= 500) {
             l->minimap_alpha -= dt_sec * 3.5;
-            if (l->minimap_alpha <= 0.0) {
-                l->minimap_alpha = 0.0;
-            }
+            if (l->minimap_alpha <= 0.0) l->minimap_alpha = 0.0;
             visual_change = true;
             next_ms = (l->minimap_alpha > 0.0) ? 8 : 0;
         } else {
@@ -647,8 +1084,6 @@ bool swm_layout_tick(struct swm_layout *l, double dt_sec, uint64_t now_ns, int *
         }
     }
 
-    if (out_next_ms) {
-        *out_next_ms = next_ms;
-    }
+    if (out_next_ms) *out_next_ms = next_ms;
     return visual_change;
 }

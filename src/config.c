@@ -5,21 +5,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 static const char *DEFAULT_CONFIG_TEXT =
-    "# scrollwm configuration (v0.2 — Enlightenment x Niri big-screen edition)\n"
+    "# scrollwm configuration (v0.3 — Enlightenment x Niri big-screen edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $SCROLLWM_CONFIG\n"
     "#   3. $XDG_CONFIG_HOME/scrollwm/config.conf (default: ~/.config/scrollwm/config.conf)\n"
     "#\n"
-    "# Layout options:\n"
+    "# Output & layout options:\n"
+    "#   resolution    = 1280x720             (or 1920x1080, 2560x1440@144; CLI overrides)\n"
+    "#   scale         = 1.0                  (fractional HiDPI supported, e.g. 1.25, 1.5)\n"
     "#   mod           = alt | super\n"
     "#   center_mode   = on-overflow | always | never\n"
-    "#   widths        = 33%, 50%, 66%, 100%   (supports % and px, e.g. 960px)\n"
-    "#   edge_dwell_ms = 220                   (Enlightenment hot-edge dwell delay)\n"
+    "#   widths        = 33%, 50%, 66%, 100%  (supports % and px, e.g. 960px)\n"
+    "#   edge_dwell_ms = 220                  (Enlightenment hot-edge dwell delay)\n"
+    "#\n"
+    "# Enlightenment Remember window rules:\n"
+    "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
+    "#   rule = title:Picture-in-Picture, floating=true, sticky=true\n"
     "#\n"
     "# Modifiers: Mod, Alt, Super, Shift, Ctrl\n"
     "# Edges: top-left, top-right, bottom-left, bottom-right, left, right, top, bottom\n"
@@ -27,13 +34,20 @@ static const char *DEFAULT_CONFIG_TEXT =
     "#   spawn <cmd...> | focus-left | focus-right | focus-up | focus-down\n"
     "#   workspace-up | workspace-down | move-left | move-right\n"
     "#   move-workspace-up | move-workspace-down | consume-window | expel-window\n"
-    "#   cycle-width | center-column | toggle-overview | close | show-hotkeys\n"
-    "#   reload-config | quit\n"
+    "#   cycle-width | maximize-column | toggle-fullscreen | resize-grow | resize-shrink\n"
+    "#   center-column | toggle-floating | toggle-sticky\n"
+    "#   toggle-overview | close | show-hotkeys | reload-config | quit\n"
     "\n"
+    "resolution    = 1280x720\n"
+    "scale         = 1.0\n"
     "mod           = alt\n"
     "center_mode   = on-overflow\n"
     "widths        = 33%, 50%, 66%, 100%\n"
     "edge_dwell_ms = 220\n"
+    "\n"
+    "# Enlightenment-style Remember window rules\n"
+    "rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
+    "rule = title:Picture-in-Picture, floating=true, sticky=true, width=560px, height=315px\n"
     "\n"
     "# Enlightenment-style hot corner / edge bindings\n"
     "edge = top-left, toggle-overview\n"
@@ -56,7 +70,13 @@ static const char *DEFAULT_CONFIG_TEXT =
     "bind = Mod+bracketleft,    consume-window\n"
     "bind = Mod+bracketright,   expel-window\n"
     "bind = Mod+r,              cycle-width\n"
+    "bind = Mod+f,              maximize-column\n"
+    "bind = Mod+Shift+f,        toggle-fullscreen\n"
+    "bind = Mod+equal,          resize-grow\n"
+    "bind = Mod+minus,          resize-shrink\n"
     "bind = Mod+c,              center-column\n"
+    "bind = Mod+v,              toggle-floating\n"
+    "bind = Mod+s,              toggle-sticky\n"
     "bind = Mod+q,              close\n"
     "bind = Mod+F1,             show-hotkeys\n"
     "bind = Mod+Shift+question, show-hotkeys\n"
@@ -83,6 +103,20 @@ static bool streq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+static bool contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
 static void set_default_widths(struct swm_config *cfg) {
     cfg->width_preset_count = 4;
     cfg->width_presets[0] = (struct swm_width_preset){ 0.3333333333, false };
@@ -93,9 +127,7 @@ static void set_default_widths(struct swm_config *cfg) {
 
 static void add_bind(struct swm_config *cfg, uint32_t mods, xkb_keysym_t sym,
                      enum swm_action_type action, const char *arg) {
-    if (cfg->bind_count >= SWM_MAX_BINDS) {
-        return;
-    }
+    if (cfg->bind_count >= SWM_MAX_BINDS) return;
     struct swm_keybind *b = &cfg->binds[cfg->bind_count++];
     b->mods = mods;
     b->sym = xkb_keysym_to_lower(sym);
@@ -105,9 +137,7 @@ static void add_bind(struct swm_config *cfg, uint32_t mods, xkb_keysym_t sym,
 
 static void add_edge_bind(struct swm_config *cfg, enum swm_edge_zone zone,
                           enum swm_action_type action, const char *arg) {
-    if (cfg->edge_bind_count >= SWM_MAX_EDGE_BINDS || zone == SWM_EDGE_NONE) {
-        return;
-    }
+    if (cfg->edge_bind_count >= SWM_MAX_EDGE_BINDS || zone == SWM_EDGE_NONE) return;
     struct swm_edge_bind *eb = &cfg->edge_binds[cfg->edge_bind_count++];
     eb->zone = zone;
     eb->action = action;
@@ -126,6 +156,13 @@ void swm_config_free(struct swm_config *cfg) {
         cfg->edge_binds[i].arg = NULL;
     }
     cfg->edge_bind_count = 0;
+    for (int i = 0; i < cfg->rule_count; i++) {
+        free(cfg->rules[i].match_app_id);
+        free(cfg->rules[i].match_title);
+        cfg->rules[i].match_app_id = NULL;
+        cfg->rules[i].match_title = NULL;
+    }
+    cfg->rule_count = 0;
     free(cfg->path);
     cfg->path = NULL;
 }
@@ -133,6 +170,10 @@ void swm_config_free(struct swm_config *cfg) {
 void swm_config_init_defaults(struct swm_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mod_mask = SWM_MOD_ALT;
+    cfg->output_w = 1280;
+    cfg->output_h = 720;
+    cfg->output_hz = 60;
+    cfg->output_scale = 1.0;
     cfg->center_mode = SWM_CENTER_ON_OVERFLOW;
     cfg->edge_dwell_ms = 220;
     set_default_widths(cfg);
@@ -156,13 +197,140 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_j,            SWM_ACT_MOVE_WS_DOWN,    NULL);
     add_bind(cfg, m,                 XKB_KEY_bracketleft,  SWM_ACT_CONSUME_WINDOW,  NULL);
     add_bind(cfg, m,                 XKB_KEY_bracketright, SWM_ACT_EXPEL_WINDOW,    NULL);
-    add_bind(cfg, m,                 XKB_KEY_r,            SWM_ACT_CYCLE_WIDTH,     NULL);
-    add_bind(cfg, m,                 XKB_KEY_c,            SWM_ACT_CENTER_COLUMN,   NULL);
+    add_bind(cfg, m,                 XKB_KEY_r,            SWM_ACT_CYCLE_WIDTH,       NULL);
+    add_bind(cfg, m,                 XKB_KEY_f,            SWM_ACT_MAXIMIZE_COLUMN,   NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_f,            SWM_ACT_TOGGLE_FULLSCREEN, NULL);
+    add_bind(cfg, m,                 XKB_KEY_equal,        SWM_ACT_RESIZE_GROW,       NULL);
+    add_bind(cfg, m,                 XKB_KEY_minus,        SWM_ACT_RESIZE_SHRINK,     NULL);
+    add_bind(cfg, m,                 XKB_KEY_c,            SWM_ACT_CENTER_COLUMN,     NULL);
+    add_bind(cfg, m,                 XKB_KEY_v,            SWM_ACT_TOGGLE_FLOATING, NULL);
+    add_bind(cfg, m,                 XKB_KEY_s,            SWM_ACT_TOGGLE_STICKY,   NULL);
     add_bind(cfg, m,                 XKB_KEY_q,            SWM_ACT_CLOSE,           NULL);
     add_bind(cfg, m,                 XKB_KEY_F1,           SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question,     SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,            SWM_ACT_RELOAD_CONFIG,   NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_e,            SWM_ACT_QUIT,            NULL);
+}
+
+static bool parse_dimension_spec(const char *str, struct swm_width_preset *out) {
+    char *end = NULL;
+    double v = strtod(str, &end);
+    if (end == str || v <= 0.0) return false;
+    while (*end && isspace((unsigned char)*end)) end++;
+
+    if (strcmp(end, "%") == 0) {
+        if (v < 10.0 || v > 100.0) return false;
+        out->value = v / 100.0;
+        out->is_px = false;
+        return true;
+    } else if (streq_ci(end, "px")) {
+        if (v < 120.0 || v > 7680.0) return false;
+        out->value = v;
+        out->is_px = true;
+        return true;
+    } else if (*end == '\0' && v > 0.05 && v <= 1.0) {
+        out->value = v;
+        out->is_px = false;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_resolution(const char *val, int *out_w, int *out_h, int *out_hz) {
+    int w = 0, h = 0, hz = 60;
+    char extra = '\0';
+    int n = sscanf(val, "%dx%d@%d%c", &w, &h, &hz, &extra);
+    if (n != 3) {
+        hz = 60;
+        n = sscanf(val, "%dx%d%c", &w, &h, &extra);
+        if (n != 2) return false;
+    }
+    if (w < 320 || w > 7680 || h < 240 || h > 4320 || hz < 24 || hz > 500) {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
+    *out_hz = hz;
+    return true;
+}
+
+static bool parse_bool(const char *val, bool *out) {
+    if (streq_ci(val, "true") || streq_ci(val, "yes") || strcmp(val, "1") == 0) {
+        *out = true;
+        return true;
+    }
+    if (streq_ci(val, "false") || streq_ci(val, "no") || strcmp(val, "0") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_rule(struct swm_config *cfg, char *val) {
+    if (cfg->rule_count >= SWM_MAX_RULES) return true;
+    struct swm_window_rule r;
+    memset(&r, 0, sizeof(r));
+
+    char *tok = val;
+    while (tok && *tok) {
+        char *comma = strchr(tok, ',');
+        if (comma) *comma = '\0';
+        char *item = trim(tok);
+        tok = comma ? (comma + 1) : NULL;
+        if (*item == '\0') continue;
+
+        if (strncasecmp(item, "app_id:", 7) == 0) {
+            char *pat = trim(item + 7);
+            if (*pat == '\0') goto fail;
+            free(r.match_app_id);
+            r.match_app_id = strdup(pat);
+        } else if (strncasecmp(item, "title:", 6) == 0) {
+            char *pat = trim(item + 6);
+            if (*pat == '\0') goto fail;
+            free(r.match_title);
+            r.match_title = strdup(pat);
+        } else {
+            char *eq = strchr(item, '=');
+            if (!eq) goto fail;
+            *eq = '\0';
+            char *k = trim(item);
+            char *v = trim(eq + 1);
+
+            if (streq_ci(k, "width")) {
+                if (!parse_dimension_spec(v, &r.width)) goto fail;
+                r.has_width = true;
+            } else if (streq_ci(k, "height")) {
+                if (!parse_dimension_spec(v, &r.height)) goto fail;
+                r.has_height = true;
+            } else if (streq_ci(k, "floating")) {
+                if (!parse_bool(v, &r.floating)) goto fail;
+                r.has_floating = true;
+            } else if (streq_ci(k, "sticky")) {
+                if (!parse_bool(v, &r.sticky)) goto fail;
+                r.has_sticky = true;
+            } else if (streq_ci(k, "center")) {
+                if (!parse_bool(v, &r.center)) goto fail;
+                r.has_center = true;
+            } else if (streq_ci(k, "workspace")) {
+                char *end = NULL;
+                long ws = strtol(v, &end, 10);
+                if (end == v || ws < 0 || ws > 16) goto fail;
+                r.workspace = (int)ws;
+                r.has_workspace = true;
+            } else {
+                goto fail;
+            }
+        }
+    }
+
+    if (!r.match_app_id && !r.match_title) goto fail;
+    cfg->rules[cfg->rule_count++] = r;
+    return true;
+
+fail:
+    free(r.match_app_id);
+    free(r.match_title);
+    return false;
 }
 
 static bool parse_combo(const struct swm_config *cfg, char *combo,
@@ -190,19 +358,13 @@ static bool parse_combo(const struct swm_config *cfg, char *combo,
         } else if (streq_ci(part, "Ctrl") || streq_ci(part, "Control")) {
             mods |= SWM_MOD_CTRL;
         } else {
-            if (sym != XKB_KEY_NoSymbol) {
-                return false;
-            }
+            if (sym != XKB_KEY_NoSymbol) return false;
             sym = xkb_keysym_from_name(part, XKB_KEYSYM_CASE_INSENSITIVE);
-            if (sym == XKB_KEY_NoSymbol) {
-                return false;
-            }
+            if (sym == XKB_KEY_NoSymbol) return false;
         }
     }
 
-    if (sym == XKB_KEY_NoSymbol) {
-        return false;
-    }
+    if (sym == XKB_KEY_NoSymbol) return false;
     *out_mods = mods;
     *out_sym = xkb_keysym_to_lower(sym);
     return true;
@@ -230,26 +392,8 @@ static bool parse_widths(struct swm_config *cfg, char *val) {
         tok = comma ? (comma + 1) : NULL;
         if (*item == '\0') continue;
 
-        char *end = NULL;
-        double v = strtod(item, &end);
-        if (end == item || v <= 0.0) return false;
-        end = trim(end);
-
         struct swm_width_preset p;
-        if (strcmp(end, "%") == 0) {
-            if (v < 10.0 || v > 100.0) return false;
-            p.value = v / 100.0;
-            p.is_px = false;
-        } else if (streq_ci(end, "px")) {
-            if (v < 160.0 || v > 7680.0) return false;
-            p.value = v;
-            p.is_px = true;
-        } else if (*end == '\0' && v > 0.05 && v <= 1.0) {
-            p.value = v;
-            p.is_px = false;
-        } else {
-            return false;
-        }
+        if (!parse_dimension_spec(item, &p)) return false;
         cfg->width_presets[cfg->width_preset_count++] = p;
     }
     return cfg->width_preset_count > 0;
@@ -287,7 +431,15 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
     else if (streq_ci(s, "consume-window"))        { *out_act = SWM_ACT_CONSUME_WINDOW; return true; }
     else if (streq_ci(s, "expel-window"))          { *out_act = SWM_ACT_EXPEL_WINDOW; return true; }
     else if (streq_ci(s, "cycle-width"))           { *out_act = SWM_ACT_CYCLE_WIDTH; return true; }
+    else if (streq_ci(s, "maximize-column") ||
+             streq_ci(s, "toggle-maximize"))       { *out_act = SWM_ACT_MAXIMIZE_COLUMN; return true; }
+    else if (streq_ci(s, "toggle-fullscreen") ||
+             streq_ci(s, "fullscreen"))            { *out_act = SWM_ACT_TOGGLE_FULLSCREEN; return true; }
+    else if (streq_ci(s, "resize-grow"))           { *out_act = SWM_ACT_RESIZE_GROW; return true; }
+    else if (streq_ci(s, "resize-shrink"))         { *out_act = SWM_ACT_RESIZE_SHRINK; return true; }
     else if (streq_ci(s, "center-column"))         { *out_act = SWM_ACT_CENTER_COLUMN; return true; }
+    else if (streq_ci(s, "toggle-floating"))       { *out_act = SWM_ACT_TOGGLE_FLOATING; return true; }
+    else if (streq_ci(s, "toggle-sticky"))         { *out_act = SWM_ACT_TOGGLE_STICKY; return true; }
     else if (streq_ci(s, "toggle-overview"))       { *out_act = SWM_ACT_TOGGLE_OVERVIEW; return true; }
     else if (streq_ci(s, "close"))                 { *out_act = SWM_ACT_CLOSE; return true; }
     else if (streq_ci(s, "show-hotkeys"))          { *out_act = SWM_ACT_SHOW_HOTKEYS; return true; }
@@ -305,6 +457,10 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     struct swm_config next;
     memset(&next, 0, sizeof(next));
     next.mod_mask = SWM_MOD_ALT;
+    next.output_w = 1280;
+    next.output_h = 720;
+    next.output_hz = 60;
+    next.output_scale = 1.0;
     next.center_mode = SWM_CENTER_ON_OVERFLOW;
     next.edge_dwell_ms = 220;
     set_default_widths(&next);
@@ -332,7 +488,24 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         char *key = trim(s);
         char *val = trim(eq + 1);
 
-        if (streq_ci(key, "mod")) {
+        if (streq_ci(key, "resolution")) {
+            if (!parse_resolution(val, &next.output_w, &next.output_h, &next.output_hz)) {
+                fprintf(stderr, "[config] %s:%d: invalid resolution '%s' (use WxH or WxH@Hz)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "scale")) {
+            char *end = NULL;
+            double sc = strtod(val, &end);
+            if (end == val || sc < 0.5 || sc > 4.0) {
+                fprintf(stderr, "[config] %s:%d: invalid scale '%s' (use 0.5..4.0)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+            next.output_scale = sc;
+        } else if (streq_ci(key, "mod")) {
             if (streq_ci(val, "alt") || streq_ci(val, "mod1")) {
                 next.mod_mask = SWM_MOD_ALT;
             } else if (streq_ci(val, "super") || streq_ci(val, "logo") || streq_ci(val, "mod4")) {
@@ -344,13 +517,10 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
         } else if (streq_ci(key, "center_mode")) {
-            if (streq_ci(val, "never")) {
-                next.center_mode = SWM_CENTER_NEVER;
-            } else if (streq_ci(val, "on-overflow")) {
-                next.center_mode = SWM_CENTER_ON_OVERFLOW;
-            } else if (streq_ci(val, "always")) {
-                next.center_mode = SWM_CENTER_ALWAYS;
-            } else {
+            if (streq_ci(val, "never"))            next.center_mode = SWM_CENTER_NEVER;
+            else if (streq_ci(val, "on-overflow")) next.center_mode = SWM_CENTER_ON_OVERFLOW;
+            else if (streq_ci(val, "always"))      next.center_mode = SWM_CENTER_ALWAYS;
+            else {
                 fprintf(stderr, "[config] %s:%d: invalid center_mode '%s'\n", path, lineno, val);
                 ok = false;
                 break;
@@ -370,6 +540,12 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
             next.edge_dwell_ms = (int)ms;
+        } else if (streq_ci(key, "rule")) {
+            if (!parse_rule(&next, val)) {
+                fprintf(stderr, "[config] %s:%d: invalid rule syntax\n", path, lineno);
+                ok = false;
+                break;
+            }
         } else if (streq_ci(key, "edge")) {
             char *comma = strchr(val, ',');
             if (!comma) {
@@ -440,9 +616,9 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
 
     swm_config_free(cfg);
     *cfg = next;
-    fprintf(stderr, "[config] loaded %d binds, %d edge binds from %s (Mod=%s)\n",
-            cfg->bind_count, cfg->edge_bind_count, cfg->path,
-            (cfg->mod_mask == SWM_MOD_SUPER) ? "Super" : "Alt");
+    fprintf(stderr, "[config] loaded %d binds, %d edges, %d rules from %s (%dx%d@%d scale=%.2f)\n",
+            cfg->bind_count, cfg->edge_bind_count, cfg->rule_count, cfg->path,
+            cfg->output_w, cfg->output_h, cfg->output_hz, cfg->output_scale);
     return true;
 }
 
@@ -560,6 +736,19 @@ const struct swm_edge_bind *swm_config_match_edge(const struct swm_config *cfg,
         if (cfg->edge_binds[i].zone == zone) {
             return &cfg->edge_binds[i];
         }
+    }
+    return NULL;
+}
+
+const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg,
+                                                    const char *app_id, const char *title) {
+    if (!cfg) return NULL;
+    for (int i = 0; i < cfg->rule_count; i++) {
+        const struct swm_window_rule *r = &cfg->rules[i];
+        bool ok = true;
+        if (r->match_app_id && !contains_ci(app_id, r->match_app_id)) ok = false;
+        if (r->match_title  && !contains_ci(title, r->match_title))   ok = false;
+        if (ok) return r;
     }
     return NULL;
 }

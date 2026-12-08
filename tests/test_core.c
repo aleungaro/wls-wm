@@ -235,29 +235,40 @@ static void test_config_parser(void) {
     FILE *fg = fopen(good_path, "w");
     assert(fg);
     fprintf(fg,
+            "resolution = 2560x1440@144\n"
+            "scale = 1.5\n"
             "mod = super\n"
             "center_mode = always\n"
             "widths = 960px, 50%%, 100%%\n"
             "edge_dwell_ms = 150\n"
             "edge = right, focus-right\n"
+            "rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
+            "rule = app_id:alacritty, width=960px, center=true\n"
             "bind = Mod+Ctrl+t, spawn foot --title test\n"
             "bind = Mod+q, close\n");
     fclose(fg);
 
     assert(swm_config_load_file(&cfg, good_path));
+    assert(cfg.output_w == 2560 && cfg.output_h == 1440 && cfg.output_hz == 144);
+    assert(fabs(cfg.output_scale - 1.5) < 1e-6);
     assert(cfg.mod_mask == SWM_MOD_SUPER);
     assert(cfg.center_mode == SWM_CENTER_ALWAYS);
     assert(cfg.width_preset_count == 3);
     assert(cfg.width_presets[0].is_px && fabs(cfg.width_presets[0].value - 960.0) < 1e-6);
     assert(cfg.edge_dwell_ms == 150);
+    assert(cfg.rule_count == 2);
     assert(swm_config_match_edge(&cfg, SWM_EDGE_RIGHT)->action == SWM_ACT_FOCUS_RIGHT);
+
+    const struct swm_window_rule *r_mpv = swm_config_match_rule(&cfg, "mpv", "video.mkv");
+    assert(r_mpv && r_mpv->floating && r_mpv->sticky && r_mpv->has_width && r_mpv->width.is_px);
 
     FILE *fb = fopen(bad_path, "w");
     assert(fb);
-    fprintf(fb, "edge = bogus-corner, toggle-overview\n");
+    fprintf(fb, "resolution = 100x50\n");
     fclose(fb);
 
     assert(!swm_config_load_file(&cfg, bad_path));
+    assert(cfg.output_w == 2560);
     assert(cfg.bind_count == 2);
     assert(cfg.center_mode == SWM_CENTER_ALWAYS);
 
@@ -278,14 +289,116 @@ static void test_config_parser(void) {
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
     assert(cfg.path && strcmp(cfg.path, xdg_file) == 0);
-    assert(cfg.bind_count == 23);
+    assert(cfg.bind_count == 29);
     assert(cfg.edge_bind_count == 1);
+    assert(cfg.rule_count == 2);
 
     unlink(xdg_file);
     rmdir(xdg_dir);
     rmdir(xdg_tmp);
     swm_config_free(&cfg);
-    printf("[PASS] v0.2 config parser (widths px/%%, center_mode, edges, XDG bootstrap)\n");
+    printf("[PASS] v0.3 config parser (resolution@Hz, scale, Remember rules, edges, XDG)\n");
+}
+
+static void test_floating_sticky_rules_and_struts(void) {
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(swm_config_load_file(&cfg, "config.conf"));
+
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+    swm_layout_apply_config(&l, &cfg);
+
+    /* Simulate a 32px top wlr-layer-shell bar (Waybar shelf) */
+    l.strut_top = 32.0;
+
+    struct swm_view v_term = { .app_id = "alacritty", .title = "shell" };
+    swm_layout_add_view(&l, &v_term);
+    swm_layout_apply_view_rules(&l, &cfg, &v_term);
+    assert(!v_term.floating);
+    /* Tiled view must sit cleanly below top strut + outer_margin */
+    assert(fabs(v_term.y - (32.0 + l.outer_margin)) < 1e-6);
+
+    /* Open mpv: Remember rule automatically floats & pins it as sticky PiP */
+    struct swm_view v_mpv = { .app_id = "mpv", .title = "demo.mp4" };
+    swm_layout_add_view(&l, &v_mpv);
+    swm_layout_apply_view_rules(&l, &cfg, &v_mpv);
+    assert(v_mpv.floating && v_mpv.sticky);
+    assert(fabs(v_mpv.w - 640.0) < 1e-6 && fabs(v_mpv.h - 360.0) < 1e-6);
+
+    /* Hit-test over PiP hits mpv even over tiled column */
+    struct swm_view *hit = swm_layout_view_at(&l, v_mpv.x + 20.0, v_mpv.y + 20.0, NULL, NULL);
+    assert(hit == &v_mpv);
+
+    /* Switch to workspace 1: sticky mpv MUST remain visible! */
+    swm_layout_switch_workspace(&l, 1);
+    assert(l.active_ws->index == 1);
+    assert(swm_layout_is_view_visible(&l, &v_mpv));
+
+    /* Toggle floating back to tiled on workspace 1 */
+    swm_layout_focus_view(&l, &v_mpv);
+    swm_layout_toggle_floating(&l);
+    assert(!v_mpv.floating && !v_mpv.sticky && v_mpv.column != NULL);
+    assert(l.active_ws->column_count == 1);
+
+    swm_layout_finish(&l);
+    swm_config_free(&cfg);
+    printf("[PASS] Remember rules, floating/sticky PiP, z-order hit-test, shelf struts\n");
+}
+
+static void test_maximize_fullscreen_and_resize(void) {
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+
+    struct swm_view v1 = { .app_id = "alacritty" };
+    struct swm_view v2 = { .app_id = "foot" };
+    swm_layout_add_view(&l, &v1);
+    swm_layout_add_view(&l, &v2);
+
+    double usable_w = 1920.0 - 2.0 * l.outer_margin;
+    double orig_w = v2.w;
+    assert(orig_w < usable_w - 10.0);
+
+    /* Maximize tiled column to 100% usable width, then restore exact prior width */
+    swm_layout_maximize_column(&l);
+    assert(v2.column->maximized);
+    assert(fabs(v2.w - usable_w) < 1e-6);
+
+    swm_layout_maximize_column(&l);
+    assert(!v2.column->maximized);
+    assert(fabs(v2.w - orig_w) < 1e-6);
+
+    /* Incremental resize grow & shrink on tiled column */
+    swm_layout_resize_focused(&l, 100.0, 0.0);
+    assert(fabs(v2.w - (orig_w + 100.0)) < 1e-6);
+    swm_layout_resize_focused(&l, -200.0, 0.0);
+    assert(fabs(v2.w - (orig_w - 100.0)) < 1e-6);
+
+    /* Fullscreen covers entire output (0,0,1920,1080) and captures hit-testing */
+    swm_layout_toggle_fullscreen(&l);
+    assert(v2.fullscreen);
+    assert(swm_layout_fullscreen_view(&l) == &v2);
+    assert(fabs(v2.x) < 1e-6 && fabs(v2.y) < 1e-6 &&
+           fabs(v2.w - 1920.0) < 1e-6 && fabs(v2.h - 1080.0) < 1e-6);
+    assert(swm_layout_view_at(&l, 5.0, 5.0, NULL, NULL) == &v2);
+
+    swm_layout_toggle_fullscreen(&l);
+    assert(!v2.fullscreen && swm_layout_fullscreen_view(&l) == NULL);
+
+    /* Floating window maximize/restore and 2D resize */
+    swm_layout_toggle_floating(&l);
+    assert(v2.floating);
+    double fw0 = v2.w, fh0 = v2.h;
+    swm_layout_maximize_column(&l);
+    assert(v2.float_maximized && fabs(v2.w - usable_w) < 1e-6);
+    swm_layout_maximize_column(&l);
+    assert(!v2.float_maximized && fabs(v2.w - fw0) < 1e-6 && fabs(v2.h - fh0) < 1e-6);
+
+    swm_layout_resize_focused(&l, 80.0, 60.0);
+    assert(fabs(v2.w - (fw0 + 80.0)) < 1e-6 && fabs(v2.h - (fh0 + 60.0)) < 1e-6);
+
+    swm_layout_finish(&l);
+    printf("[PASS] maximize, fullscreen, incremental & floating 2D resize\n");
 }
 
 static void test_overlay_truncation_safety(void) {
@@ -310,7 +423,9 @@ int main(void) {
     test_scrollable_strip_and_big_screen_ergonomics();
     test_workspaces_and_scale_overview();
     test_config_parser();
+    test_floating_sticky_rules_and_struts();
+    test_maximize_fullscreen_and_resize();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.2 tests passed!\n");
+    printf("All scrollwm v0.3 tests passed!\n");
     return 0;
 }

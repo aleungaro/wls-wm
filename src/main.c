@@ -27,10 +27,9 @@ static int on_signal(int sig, void *data) {
     return 0;
 }
 
-static int on_frame_timer(void *data) {
-    struct swm_server *s = data;
+static void render_and_pace(struct swm_server *s) {
     if (!s->running) {
-        return 0;
+        return;
     }
 
     uint64_t now = swm_now_ns();
@@ -44,8 +43,16 @@ static int on_frame_timer(void *data) {
 
     if (s->needs_redraw || animating) {
         s->needs_redraw = false;
+        if (s->backend && s->backend->ops->prepare_frame) {
+            s->backend->ops->prepare_frame(s->backend);
+        }
+        bool presented = true;
         if (s->vk) {
-            swm_vk_render_frame(s->vk, s);
+            presented = swm_vk_render_frame(s->vk, s);
+        }
+        if (!presented) {
+            s->host_frame_pending = false;
+            s->needs_redraw = true;
         }
         if (s->backend && s->backend->ops->request_frame) {
             s->backend->ops->request_frame(s->backend);
@@ -56,8 +63,8 @@ static int on_frame_timer(void *data) {
         struct swm_surface *surf;
         wl_list_for_each(surf, &s->surfaces, link) {
             bool visible = true;
-            if (surf->view && surf->view->column) {
-                visible = swm_layout_is_column_visible(&s->layout, surf->view->column);
+            if (surf->view) {
+                visible = swm_layout_is_view_visible(&s->layout, surf->view);
             }
             if (visible || (now - surf->last_frame_done_ns) >= 500000000ULL) {
                 surf->last_frame_done_ns = now;
@@ -66,25 +73,48 @@ static int on_frame_timer(void *data) {
         }
     }
 
-    /* Zero idle wakeups: only re-arm timer if animation, hold-timer, or redraw is pending */
+    /*
+     * Host VBlank-aligned pacing:
+     * - If animating & host frame callback is pending, let host VBlank wake us cleanly
+     *   (plus a generous 32ms fallback only if host minimizes/occludes our nested window).
+     * - If holding minimap (next_ms > 16), sleep exact hold duration (0 GPU frames!).
+     * - When completely idle, disarm timer completely (0 CPU wakeups!).
+     */
     if (s->needs_redraw) {
-        wl_event_source_timer_update(s->frame_timer, 1);
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+    } else if (animating) {
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : next_ms);
     } else if (next_ms > 0) {
         wl_event_source_timer_update(s->frame_timer, next_ms);
-        if (!animating) {
-            s->last_frame_ns = 0; /* Reset dt across long hold sleep */
-        }
+        s->last_frame_ns = 0;
     } else {
+        wl_event_source_timer_update(s->frame_timer, 0);
         s->last_frame_ns = 0;
     }
+}
+
+static int on_frame_timer(void *data) {
+    render_and_pace(data);
     return 0;
+}
+
+void swm_on_host_frame_done(struct swm_server *s) {
+    if (!s || !s->running) return;
+    s->host_frame_pending = false;
+    bool anim_pending = s->layout.cam_y.active || s->layout.overview_zoom.active ||
+                        (s->layout.active_ws && s->layout.active_ws->cam_x.active) ||
+                        s->layout.minimap_alpha > 0.0;
+    if (s->needs_redraw || anim_pending) {
+        render_and_pace(s);
+    }
 }
 
 void swm_schedule_redraw(struct swm_server *s) {
     if (!s || !s->frame_timer) return;
     if (!s->needs_redraw) {
         s->needs_redraw = true;
-        wl_event_source_timer_update(s->frame_timer, 1);
+        /* If waiting for host VBlank, arm a 32ms fallback so redraws can never stall */
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
     }
 }
 
@@ -110,16 +140,16 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
 }
 
 int main(int argc, char **argv) {
-    int width = 1280;
-    int height = 720;
+    int cli_w = 0;
+    int cli_h = 0;
     const char *config_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             config_path = argv[++i];
         } else if (i + 1 < argc && atoi(argv[i]) >= 320 && atoi(argv[i + 1]) >= 240) {
-            width = atoi(argv[i]);
-            height = atoi(argv[i + 1]);
+            cli_w = atoi(argv[i]);
+            cli_h = atoi(argv[i + 1]);
             i++;
         }
     }
@@ -134,6 +164,10 @@ int main(int argc, char **argv) {
 
     swm_config_load_auto(&server.config, config_path);
 
+    int width  = cli_w > 0 ? cli_w : server.config.output_w;
+    int height = cli_h > 0 ? cli_h : server.config.output_h;
+    double scale = server.config.output_scale > 0.0 ? server.config.output_scale : 1.0;
+
     server.display = wl_display_create();
     if (!server.display) {
         fprintf(stderr, "[scrollwm] failed to create wl_display\n");
@@ -141,11 +175,13 @@ int main(int argc, char **argv) {
     }
     server.loop = wl_display_get_event_loop(server.display);
 
-    swm_layout_init(&server.layout, (double)width, (double)height, 1.0);
+    swm_layout_init(&server.layout, (double)width / scale, (double)height / scale, scale);
     swm_layout_apply_config(&server.layout, &server.config);
 
     if (!swm_wl_core_init(&server) ||
         !swm_xdg_shell_init(&server) ||
+        !swm_layer_shell_init(&server) ||
+        !swm_protocols_ext_init(&server) ||
         !swm_dmabuf_init(&server)) {
         fprintf(stderr, "[scrollwm] failed to initialize Wayland globals\n");
         return 1;
@@ -155,6 +191,12 @@ int main(int argc, char **argv) {
     if (!server.backend) {
         return 1;
     }
+
+    /* Host compositor (e.g. niri) may have configured a different window size during startup */
+    if (server.backend->ops->get_size) {
+        server.backend->ops->get_size(server.backend, &width, &height);
+    }
+    swm_layout_resize_viewport(&server.layout, (double)width / scale, (double)height / scale, scale);
 
     server.vk = swm_vk_create_wayland(
         server.backend->ops->get_wl_display(server.backend),

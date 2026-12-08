@@ -17,13 +17,19 @@ LDFLAGS  := $(shell pkg-config --libs $(PKG_DEPS)) -lm
 PROTO_SRCS := \
 	$(BUILD)/xdg-shell-protocol.c \
 	$(BUILD)/linux-dmabuf-v1-protocol.c \
-	$(BUILD)/xdg-decoration-unstable-v1-protocol.c
+	$(BUILD)/xdg-decoration-unstable-v1-protocol.c \
+	$(BUILD)/wlr-layer-shell-unstable-v1-protocol.c \
+	$(BUILD)/fractional-scale-v1-protocol.c \
+	$(BUILD)/viewporter-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
 	$(BUILD)/xdg-shell-client-protocol.h \
 	$(BUILD)/linux-dmabuf-v1-server-protocol.h \
-	$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h
+	$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h \
+	$(BUILD)/wlr-layer-shell-unstable-v1-server-protocol.h \
+	$(BUILD)/fractional-scale-v1-server-protocol.h \
+	$(BUILD)/viewporter-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -37,6 +43,8 @@ CORE_SRCS := \
 	$(SRC)/layout.c \
 	$(SRC)/wl_core.c \
 	$(SRC)/xdg_shell.c \
+	$(SRC)/layer_shell.c \
+	$(SRC)/protocols_ext.c \
 	$(SRC)/dmabuf.c \
 	$(SRC)/backend_nested.c
 
@@ -75,6 +83,24 @@ $(BUILD)/xdg-decoration-unstable-v1-server-protocol.h: $(PROTO)/xdg-decoration-u
 	$(SCANNER) server-header $< $@
 
 $(BUILD)/xdg-decoration-unstable-v1-protocol.c: $(PROTO)/xdg-decoration-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/wlr-layer-shell-unstable-v1-server-protocol.h: $(PROTO)/wlr-layer-shell-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/wlr-layer-shell-unstable-v1-protocol.c: $(PROTO)/wlr-layer-shell-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/fractional-scale-v1-server-protocol.h: $(PROTO)/fractional-scale-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/fractional-scale-v1-protocol.c: $(PROTO)/fractional-scale-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/viewporter-server-protocol.h: $(PROTO)/viewporter.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/viewporter-protocol.c: $(PROTO)/viewporter.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
 # --- GLSL -> SPIR-V -> embedded C header ---

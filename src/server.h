@@ -12,6 +12,7 @@ struct swm_server;
 struct swm_config;
 struct swm_surface;
 struct swm_view;
+struct swm_layer_surface;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -105,8 +106,16 @@ struct swm_surface {
     struct swm_vk_texture *vk_tex;
     bool vk_tex_owned;
 
-    /* Optional role back-pointer */
+    /* Fractional scale & viewporter extensions */
+    struct wl_resource *fractional_scale_res;
+    struct wl_resource *viewport_res;
+    int32_t vp_dst_w;
+    int32_t vp_dst_h;
+    bool has_vp_dst;
+
+    /* Optional role back-pointers (mutually exclusive: view OR layer_surface) */
     struct swm_view *view;
+    struct swm_layer_surface *layer_surface;
 };
 
 /* ---------- Scrollable Tiling Layout (2D Canvas: Workspaces x Columns) ---------- */
@@ -134,28 +143,64 @@ struct swm_view {
     struct wl_resource *xdg_decoration;
 
     struct swm_column *column;
-    struct wl_list link; /* swm_column.views */
+    struct swm_workspace *float_ws; /* Owning workspace if floating && !sticky */
+    struct wl_list link;            /* swm_column.views OR swm_layout.floating_views */
 
     char *title;
     char *app_id;
 
     bool mapped;
     bool configured;
+    bool rules_applied;
+    bool floating;
+    bool sticky;
+    bool fullscreen;
+    bool float_maximized;
+    double saved_float_x, saved_float_y, saved_float_w, saved_float_h;
     uint32_t last_configure_serial;
     int32_t last_cfg_w;
     int32_t last_cfg_h;
     bool last_cfg_active;
+    bool last_cfg_fullscreen;
+    bool last_cfg_maximized;
+    bool last_cfg_floating;
     bool has_sent_cfg;
 
     /* Client-reported window geometry offset (CSD shadows, if any) */
     int32_t geom_x, geom_y, geom_w, geom_h;
     bool has_geom;
 
-    /* Computed logical coordinates in workspace-local strip space (snapped to physical grid) */
+    /* Computed logical coordinates (strip space if tiled, viewport space if floating/sticky) */
     double x;
     double y;
     double w;
     double h;
+};
+
+/* ---------- Layer Shell Surfaces (External Shelves: Waybar, Fuzzel, Eww) ---------- */
+
+struct swm_layer_surface {
+    struct swm_server *server;
+    struct swm_surface *surface;
+    struct wl_resource *resource;
+    struct wl_list link; /* swm_server.layer_surfaces */
+
+    uint32_t layer;  /* 0=bg, 1=bottom, 2=top, 3=overlay */
+    uint32_t anchor; /* bitmask: 1=top, 2=bottom, 4=left, 8=right */
+    uint32_t req_w;
+    uint32_t req_h;
+    int32_t exclusive_zone;
+    int32_t margin_top, margin_right, margin_bottom, margin_left;
+    uint32_t kb_interactivity; /* 0=none, 1=exclusive, 2=on_demand */
+    char *namespace;
+
+    bool configured;
+    bool mapped;
+    uint32_t last_cfg_w;
+    uint32_t last_cfg_h;
+
+    /* Computed logical screen geometry */
+    double x, y, w, h;
 };
 
 struct swm_column {
@@ -165,7 +210,9 @@ struct swm_column {
     int view_count;
 
     struct swm_width_preset width_spec;
+    struct swm_width_preset saved_width_spec;
     int width_preset_idx;
+    bool maximized;
 
     /* Computed logical x & width in strip space */
     double x;
@@ -185,6 +232,16 @@ struct swm_layout {
     struct wl_list workspaces;
     int workspace_count;
     struct swm_workspace *active_ws;
+
+    /* Floating & sticky PiP windows (z-ordered front-to-back, head = topmost) */
+    struct wl_list floating_views;
+    struct swm_view *focused_floating;
+
+    /* Exclusive struts reserved by wlr-layer-shell shelves */
+    double strut_top;
+    double strut_bottom;
+    double strut_left;
+    double strut_right;
 
     struct swm_spring cam_y;         /* Vertical workspace camera (logical px) */
     struct swm_spring overview_zoom; /* 1.0 = normal, ~0.48 = Scale Windows overview */
@@ -215,7 +272,13 @@ double swm_snap_px(double logical, double scale);
 struct swm_view *swm_layout_focused_view(const struct swm_layout *l);
 void swm_layout_recompute(struct swm_layout *l);
 void swm_layout_add_view(struct swm_layout *l, struct swm_view *view);
+void swm_layout_add_floating(struct swm_layout *l, struct swm_view *view,
+                             double w, double h, bool sticky);
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view);
+void swm_layout_toggle_floating(struct swm_layout *l);
+void swm_layout_toggle_sticky(struct swm_layout *l);
+void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *cfg,
+                                 struct swm_view *view);
 void swm_layout_focus_dir(struct swm_layout *l, int dir);
 void swm_layout_focus_vert(struct swm_layout *l, int dir);
 void swm_layout_switch_workspace(struct swm_layout *l, int dir);
@@ -224,6 +287,13 @@ void swm_layout_move_to_workspace(struct swm_layout *l, int dir);
 void swm_layout_consume_window(struct swm_layout *l);
 void swm_layout_expel_window(struct swm_layout *l);
 void swm_layout_cycle_width(struct swm_layout *l);
+void swm_layout_maximize_column(struct swm_layout *l);
+void swm_layout_set_view_maximized(struct swm_layout *l, struct swm_view *view, bool maximized);
+void swm_layout_toggle_fullscreen(struct swm_layout *l);
+void swm_layout_set_fullscreen(struct swm_layout *l, struct swm_view *view, bool fullscreen);
+struct swm_view *swm_layout_fullscreen_view(const struct swm_layout *l);
+void swm_layout_resize_focused(struct swm_layout *l, double dw, double dh);
+void swm_layout_resize_view(struct swm_layout *l, struct swm_view *view, double new_w, double new_h);
 void swm_layout_center_column(struct swm_layout *l);
 void swm_layout_toggle_overview(struct swm_layout *l);
 void swm_layout_set_overview(struct swm_layout *l, bool active);
@@ -232,6 +302,7 @@ void swm_layout_ensure_focused_visible(struct swm_layout *l);
 void swm_layout_focus_view(struct swm_layout *l, struct swm_view *view);
 struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, double screen_y,
                                     double *out_sx, double *out_sy);
+bool swm_layout_is_view_visible(const struct swm_layout *l, const struct swm_view *v);
 bool swm_layout_is_column_visible(const struct swm_layout *l, const struct swm_column *col);
 bool swm_layout_tick(struct swm_layout *l, double dt_sec, uint64_t now_ns, int *out_next_ms);
 
@@ -250,6 +321,8 @@ struct swm_backend_ops {
     void (*destroy)(struct swm_backend *backend);
     void *(*get_wl_display)(struct swm_backend *backend);
     void *(*get_wl_surface)(struct swm_backend *backend);
+    void (*get_size)(struct swm_backend *backend, int *out_w, int *out_h);
+    void (*prepare_frame)(struct swm_backend *backend);
     void (*request_frame)(struct swm_backend *backend);
 };
 
@@ -283,7 +356,13 @@ enum swm_action_type {
     SWM_ACT_CONSUME_WINDOW,
     SWM_ACT_EXPEL_WINDOW,
     SWM_ACT_CYCLE_WIDTH,
+    SWM_ACT_MAXIMIZE_COLUMN,
+    SWM_ACT_TOGGLE_FULLSCREEN,
+    SWM_ACT_RESIZE_GROW,
+    SWM_ACT_RESIZE_SHRINK,
     SWM_ACT_CENTER_COLUMN,
+    SWM_ACT_TOGGLE_FLOATING,
+    SWM_ACT_TOGGLE_STICKY,
     SWM_ACT_TOGGLE_OVERVIEW,
     SWM_ACT_CLOSE,
     SWM_ACT_SHOW_HOTKEYS,
@@ -305,6 +384,25 @@ enum swm_edge_zone {
 
 #define SWM_MAX_BINDS      128
 #define SWM_MAX_EDGE_BINDS 16
+#define SWM_MAX_RULES      64
+
+struct swm_window_rule {
+    char *match_app_id; /* Substring match (case-insensitive) */
+    char *match_title;  /* Substring match (case-insensitive) */
+
+    bool has_width;
+    struct swm_width_preset width;
+    bool has_height;
+    struct swm_width_preset height;
+    bool has_floating;
+    bool floating;
+    bool has_sticky;
+    bool sticky;
+    bool has_center;
+    bool center;
+    bool has_workspace;
+    int workspace;
+};
 
 struct swm_keybind {
     uint32_t mods;
@@ -321,6 +419,11 @@ struct swm_edge_bind {
 
 struct swm_config {
     uint32_t mod_mask; /* Default modifier represented by "Mod" (Alt in nested, Super on TTY) */
+    int output_w;      /* Startup resolution width (default 1280) */
+    int output_h;      /* Startup resolution height (default 720) */
+    int output_hz;     /* Preferred refresh rate in Hz (default 60; used on DRM/KMS) */
+    double output_scale; /* Output scale factor (supports fractional e.g. 1.25, 1.5) */
+
     enum swm_center_mode center_mode;
     struct swm_width_preset width_presets[SWM_MAX_WIDTH_PRESETS];
     int width_preset_count;
@@ -330,6 +433,8 @@ struct swm_config {
     int bind_count;
     struct swm_edge_bind edge_binds[SWM_MAX_EDGE_BINDS];
     int edge_bind_count;
+    struct swm_window_rule rules[SWM_MAX_RULES];
+    int rule_count;
     char *path;
 };
 
@@ -342,6 +447,8 @@ const struct swm_keybind *swm_config_match_bind(const struct swm_config *cfg,
                                                 uint32_t mods, xkb_keysym_t sym);
 const struct swm_edge_bind *swm_config_match_edge(const struct swm_config *cfg,
                                                   enum swm_edge_zone zone);
+const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg,
+                                                    const char *app_id, const char *title);
 
 /* ---------- Seat & Input ---------- */
 
@@ -350,6 +457,12 @@ struct swm_seat_client {
     struct wl_resource *keyboard;
     struct wl_resource *pointer;
     struct wl_list link;
+};
+
+enum swm_drag_mode {
+    SWM_DRAG_NONE = 0,
+    SWM_DRAG_MOVE = 1,
+    SWM_DRAG_RESIZE = 2,
 };
 
 struct swm_server {
@@ -365,10 +478,14 @@ struct swm_server {
     struct wl_global *seat_global;
     struct wl_global *xdg_wm_base_global;
     struct wl_global *xdg_decoration_global;
+    struct wl_global *layer_shell_global;
+    struct wl_global *fractional_scale_global;
+    struct wl_global *viewporter_global;
     struct wl_global *dmabuf_global;
 
     /* Active objects */
     struct wl_list surfaces;
+    struct wl_list layer_surfaces;
     struct wl_list seat_clients;
     struct wl_list outputs;
 
@@ -383,11 +500,23 @@ struct swm_server {
     uint32_t mods_locked;
     uint32_t mods_group;
 
-    /* Pointer state */
+    /* Pointer & focus state */
     double pointer_x;
     double pointer_y;
     struct swm_view *pointer_focus;
     struct swm_view *keyboard_focus;
+    struct swm_layer_surface *layer_kb_focus;
+    struct swm_layer_surface *layer_ptr_focus;
+
+    /* Interactive Mod+Left-Drag (move) and Mod+Right-Drag (resize) */
+    struct swm_view *drag_view;
+    enum swm_drag_mode drag_mode;
+    double drag_off_x;
+    double drag_off_y;
+    double drag_start_x;
+    double drag_start_y;
+    double drag_start_w;
+    double drag_start_h;
 
     /* Core subsystems */
     struct swm_config config;
@@ -395,9 +524,10 @@ struct swm_server {
     struct swm_backend *backend;
     struct swm_vk *vk;
 
-    /* Frame pacing / redraw scheduling */
+    /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
     bool needs_redraw;
+    bool host_frame_pending;
     uint64_t last_frame_ns;
 
     /* Hotkey help overlay */
@@ -420,6 +550,7 @@ void swm_configure_all_views(struct swm_server *s);
 bool swm_wl_core_init(struct swm_server *s);
 void swm_wl_core_finish(struct swm_server *s);
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view);
+void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls);
 void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
 void swm_seat_send_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
@@ -431,6 +562,17 @@ void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 bool swm_xdg_shell_init(struct swm_server *s);
 void swm_view_configure(struct swm_view *view);
 void swm_view_close(struct swm_view *view);
+
+/* layer_shell.c */
+bool swm_layer_shell_init(struct swm_server *s);
+void swm_layer_arrange(struct swm_server *s);
+void swm_layer_surface_commit(struct swm_layer_surface *ls);
+struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, double y,
+                                               double *out_sx, double *out_sy);
+
+/* protocols_ext.c */
+bool swm_protocols_ext_init(struct swm_server *s);
+void swm_fractional_scale_notify_all(struct swm_server *s);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);
@@ -448,6 +590,8 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
+int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
+                                uint64_t *out_mods, int max_mods);
 bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
                        const void *pixels, uint32_t width, uint32_t height,
                        uint32_t stride, uint32_t shm_format);
@@ -464,6 +608,7 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
 
 /* main.c */
 void swm_schedule_redraw(struct swm_server *s);
+void swm_on_host_frame_done(struct swm_server *s);
 void swm_spawn_cmd(struct swm_server *s, const char *cmd);
 
 #endif /* SCROLLWM_SERVER_H */

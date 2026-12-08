@@ -1,0 +1,316 @@
+#include "server.h"
+#include "wlr-layer-shell-unstable-v1-server-protocol.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void layer_surface_configure(struct swm_layer_surface *ls, uint32_t w, uint32_t h) {
+    if (!ls || !ls->resource) return;
+    if (ls->configured && ls->last_cfg_w == w && ls->last_cfg_h == h) {
+        return;
+    }
+    ls->configured = true;
+    ls->last_cfg_w = w;
+    ls->last_cfg_h = h;
+    uint32_t serial = wl_display_next_serial(ls->server->display);
+    zwlr_layer_surface_v1_send_configure(ls->resource, serial, w, h);
+}
+
+void swm_layer_arrange(struct swm_server *s) {
+    if (!s) return;
+    struct swm_layout *l = &s->layout;
+    double vw = l->viewport_w;
+    double vh = l->viewport_h;
+
+    double left = 0.0, right = 0.0, top = 0.0, bottom = 0.0;
+
+    /* Arrange in 4 layers (top/bottom exclusive zones shrink usable work area) */
+    for (uint32_t layer = 0; layer <= 3; layer++) {
+        struct swm_layer_surface *ls;
+        wl_list_for_each(ls, &s->layer_surfaces, link) {
+            if (ls->layer != layer) continue;
+
+            double bx = (ls->exclusive_zone == -1) ? 0.0 : left;
+            double by = (ls->exclusive_zone == -1) ? 0.0 : top;
+            double bw = (ls->exclusive_zone == -1) ? vw : (vw - left - right);
+            double bh = (ls->exclusive_zone == -1) ? vh : (vh - top - bottom);
+            if (bw < 1.0) bw = 1.0;
+            if (bh < 1.0) bh = 1.0;
+
+            uint32_t a = ls->anchor;
+            bool a_l = (a & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) != 0;
+            bool a_r = (a & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT) != 0;
+            bool a_t = (a & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) != 0;
+            bool a_b = (a & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) != 0;
+
+            double w = (ls->req_w > 0) ? (double)ls->req_w : ((a_l && a_r) ? (bw - ls->margin_left - ls->margin_right) : bw * 0.5);
+            double h = (ls->req_h > 0) ? (double)ls->req_h : ((a_t && a_b) ? (bh - ls->margin_top - ls->margin_bottom) : bh * 0.5);
+            if (w < 1.0) w = 1.0;
+            if (h < 1.0) h = 1.0;
+            if (w > (double)SWM_MAX_BUFFER_DIM) w = (double)SWM_MAX_BUFFER_DIM;
+            if (h > (double)SWM_MAX_BUFFER_DIM) h = (double)SWM_MAX_BUFFER_DIM;
+
+            double x = bx + (bw - w) * 0.5;
+            if (a_l && !a_r) x = bx + ls->margin_left;
+            else if (a_r && !a_l) x = bx + bw - w - ls->margin_right;
+            else if (a_l && a_r) x = bx + ls->margin_left;
+
+            double y = by + (bh - h) * 0.5;
+            if (a_t && !a_b) y = by + ls->margin_top;
+            else if (a_b && !a_t) y = by + bh - h - ls->margin_bottom;
+            else if (a_t && a_b) y = by + ls->margin_top;
+
+            ls->x = swm_snap_px(x, l->scale);
+            ls->y = swm_snap_px(y, l->scale);
+            ls->w = swm_snap_px(w, l->scale);
+            ls->h = swm_snap_px(h, l->scale);
+
+            /* Reserve exclusive zone (clamped so a buggy/malicious shelf cannot starve workspace) */
+            if (ls->exclusive_zone > 0) {
+                double ez = (double)ls->exclusive_zone;
+                double max_v = vh * 0.4;
+                double max_h = vw * 0.4;
+                if (a_t && !a_b && (!a_l || a_r)) {
+                    top += ez + (ls->margin_top > 0 ? ls->margin_top : 0);
+                    if (top > max_v) top = max_v;
+                } else if (a_b && !a_t && (!a_l || a_r)) {
+                    bottom += ez + (ls->margin_bottom > 0 ? ls->margin_bottom : 0);
+                    if (bottom > max_v) bottom = max_v;
+                } else if (a_l && !a_r && (!a_t || a_b)) {
+                    left += ez + (ls->margin_left > 0 ? ls->margin_left : 0);
+                    if (left > max_h) left = max_h;
+                } else if (a_r && !a_l && (!a_t || a_b)) {
+                    right += ez + (ls->margin_right > 0 ? ls->margin_right : 0);
+                    if (right > max_h) right = max_h;
+                }
+            }
+
+            layer_surface_configure(ls, (uint32_t)round(ls->w), (uint32_t)round(ls->h));
+        }
+    }
+
+    bool struts_changed = (fabs(l->strut_top - top) > 0.5 ||
+                           fabs(l->strut_bottom - bottom) > 0.5 ||
+                           fabs(l->strut_left - left) > 0.5 ||
+                           fabs(l->strut_right - right) > 0.5);
+    l->strut_top = top;
+    l->strut_bottom = bottom;
+    l->strut_left = left;
+    l->strut_right = right;
+
+    if (struts_changed) {
+        swm_layout_recompute(l);
+        swm_configure_all_views(s);
+    }
+}
+
+void swm_layer_surface_commit(struct swm_layer_surface *ls) {
+    if (!ls || !ls->surface) return;
+    struct swm_server *s = ls->server;
+
+    if (!ls->configured) {
+        swm_layer_arrange(s);
+    }
+
+    if (ls->surface->current_buffer && !ls->mapped) {
+        ls->mapped = true;
+        swm_layer_arrange(s);
+        if (ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+            swm_seat_set_layer_keyboard_focus(s, ls);
+        }
+    } else if (!ls->surface->current_buffer && ls->mapped) {
+        ls->mapped = false;
+        if (s->layer_kb_focus == ls) {
+            swm_seat_set_layer_keyboard_focus(s, NULL);
+        }
+        swm_layer_arrange(s);
+    }
+}
+
+struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, double y,
+                                               double *out_sx, double *out_sy) {
+    /* Search top-to-bottom layers: OVERLAY (3), TOP (2) above windows, then BOTTOM (1), BG (0) */
+    const uint32_t order[4] = { 3, 2, 1, 0 };
+    for (int i = 0; i < 4; i++) {
+        struct swm_layer_surface *ls;
+        wl_list_for_each(ls, &s->layer_surfaces, link) {
+            if (!ls->mapped || ls->layer != order[i]) continue;
+            if (x >= ls->x && x <= ls->x + ls->w && y >= ls->y && y <= ls->y + ls->h) {
+                if (out_sx) *out_sx = x - ls->x;
+                if (out_sy) *out_sy = y - ls->y;
+                return ls;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* ---------- zwlr_layer_surface_v1 requests ---------- */
+
+static void ls_resource_destroy(struct wl_resource *res) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(res);
+    if (!ls) return;
+    struct swm_server *s = ls->server;
+    if (s->layer_kb_focus == ls) {
+        swm_seat_set_layer_keyboard_focus(s, NULL);
+    }
+    if (s->layer_ptr_focus == ls) {
+        s->layer_ptr_focus = NULL;
+    }
+    if (ls->surface) {
+        ls->surface->layer_surface = NULL;
+    }
+    wl_list_remove(&ls->link);
+    free(ls->namespace);
+    free(ls);
+    swm_layer_arrange(s);
+    swm_schedule_redraw(s);
+}
+
+static void ls_set_size(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    ls->req_w = w;
+    ls->req_h = h;
+    if (ls->configured) swm_layer_arrange(ls->server);
+}
+
+static void ls_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t anchor) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    if (anchor > 15u) {
+        wl_resource_post_error(r, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, "invalid anchor");
+        return;
+    }
+    ls->anchor = anchor;
+    if (ls->configured) swm_layer_arrange(ls->server);
+}
+
+static void ls_set_exclusive_zone(struct wl_client *c, struct wl_resource *r, int32_t zone) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    ls->exclusive_zone = zone;
+    if (ls->configured) swm_layer_arrange(ls->server);
+}
+
+static void ls_set_margin(struct wl_client *c, struct wl_resource *r,
+                          int32_t top, int32_t right, int32_t bottom, int32_t left) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    ls->margin_top = top;
+    ls->margin_right = right;
+    ls->margin_bottom = bottom;
+    ls->margin_left = left;
+    if (ls->configured) swm_layer_arrange(ls->server);
+}
+
+static void ls_set_kb_interactivity(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    ls->kb_interactivity = mode;
+    if (ls->mapped && mode == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+        swm_seat_set_layer_keyboard_focus(ls->server, ls);
+    } else if (mode == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE &&
+               ls->server->layer_kb_focus == ls) {
+        swm_seat_set_layer_keyboard_focus(ls->server, NULL);
+    }
+}
+
+static void ls_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *popup) {}
+static void ls_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
+static void ls_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+
+static void ls_set_layer(struct wl_client *c, struct wl_resource *r, uint32_t layer) {
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls) return;
+    if (layer > ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
+        wl_resource_post_error(r, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_LAYER, "invalid layer");
+        return;
+    }
+    ls->layer = layer;
+    if (ls->configured) swm_layer_arrange(ls->server);
+}
+
+static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
+    .set_size = ls_set_size,
+    .set_anchor = ls_set_anchor,
+    .set_exclusive_zone = ls_set_exclusive_zone,
+    .set_margin = ls_set_margin,
+    .set_keyboard_interactivity = ls_set_kb_interactivity,
+    .get_popup = ls_get_popup,
+    .ack_configure = ls_ack_configure,
+    .destroy = ls_destroy,
+    .set_layer = ls_set_layer,
+};
+
+/* ---------- zwlr_layer_shell_v1 ---------- */
+
+static void shell_get_layer_surface(struct wl_client *client, struct wl_resource *res,
+                                    uint32_t id, struct wl_resource *surface_res,
+                                    struct wl_resource *output_res, uint32_t layer,
+                                    const char *namespace) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct swm_surface *surf = wl_resource_get_user_data(surface_res);
+    (void)output_res;
+
+    if (!surf || surf->view || surf->layer_surface) {
+        wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ROLE,
+                               "wl_surface already has a role");
+        return;
+    }
+    if (layer > ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
+        wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER,
+                               "invalid layer %u", layer);
+        return;
+    }
+
+    struct swm_layer_surface *ls = calloc(1, sizeof(*ls));
+    if (!ls) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct wl_resource *ls_res = wl_resource_create(client, &zwlr_layer_surface_v1_interface,
+                                                    wl_resource_get_version(res), id);
+    if (!ls_res) {
+        free(ls);
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    ls->server = s;
+    ls->surface = surf;
+    ls->resource = ls_res;
+    ls->layer = layer;
+    ls->namespace = namespace ? strdup(namespace) : NULL;
+    surf->layer_surface = ls;
+    wl_list_insert(s->layer_surfaces.prev, &ls->link);
+
+    wl_resource_set_implementation(ls_res, &layer_surface_impl, ls, ls_resource_destroy);
+}
+
+static void shell_destroy(struct wl_client *c, struct wl_resource *r) {
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_layer_shell_v1_interface layer_shell_impl = {
+    .get_layer_surface = shell_get_layer_surface,
+    .destroy = shell_destroy,
+};
+
+static void bind_layer_shell(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    uint32_t v = version < 4 ? version : 4;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_layer_shell_v1_interface, (int)v, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &layer_shell_impl, data, NULL);
+}
+
+bool swm_layer_shell_init(struct swm_server *s) {
+    wl_list_init(&s->layer_surfaces);
+    s->layer_shell_global = wl_global_create(s->display, &zwlr_layer_shell_v1_interface, 4,
+                                             s, bind_layer_shell);
+    return s->layer_shell_global != NULL;
+}

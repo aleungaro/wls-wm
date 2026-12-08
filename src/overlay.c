@@ -197,8 +197,14 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_MOVE_WS_DOWN:    snprintf(act_buf, act_sz, "throw window workspace down"); break;
     case SWM_ACT_CONSUME_WINDOW:  snprintf(act_buf, act_sz, "stack right window into column"); break;
     case SWM_ACT_EXPEL_WINDOW:    snprintf(act_buf, act_sz, "expel window to new column"); break;
-    case SWM_ACT_CYCLE_WIDTH:     snprintf(act_buf, act_sz, "cycle column width preset"); break;
-    case SWM_ACT_CENTER_COLUMN:   snprintf(act_buf, act_sz, "center focused column"); break;
+    case SWM_ACT_CYCLE_WIDTH:       snprintf(act_buf, act_sz, "cycle column width preset"); break;
+    case SWM_ACT_MAXIMIZE_COLUMN:   snprintf(act_buf, act_sz, "maximize / restore window"); break;
+    case SWM_ACT_TOGGLE_FULLSCREEN: snprintf(act_buf, act_sz, "toggle fullscreen"); break;
+    case SWM_ACT_RESIZE_GROW:       snprintf(act_buf, act_sz, "grow window size"); break;
+    case SWM_ACT_RESIZE_SHRINK:     snprintf(act_buf, act_sz, "shrink window size"); break;
+    case SWM_ACT_CENTER_COLUMN:     snprintf(act_buf, act_sz, "center focused column"); break;
+    case SWM_ACT_TOGGLE_FLOATING: snprintf(act_buf, act_sz, "toggle floating window"); break;
+    case SWM_ACT_TOGGLE_STICKY:   snprintf(act_buf, act_sz, "toggle sticky PiP window"); break;
     case SWM_ACT_TOGGLE_OVERVIEW: snprintf(act_buf, act_sz, "toggle Scale Windows overview"); break;
     case SWM_ACT_CLOSE:           snprintf(act_buf, act_sz, "close focused window"); break;
     case SWM_ACT_SHOW_HOTKEYS:    snprintf(act_buf, act_sz, "show this help overlay"); break;
@@ -213,7 +219,7 @@ void swm_overlay_rebuild(struct swm_server *s) {
 
     const struct swm_config *cfg = &s->config;
     int rows = cfg->bind_count;
-    if (rows > 28) rows = 28;
+    if (rows > 32) rows = 32;
 
     const int scale = 2; /* Crisp 16x16 px glyphs */
     const int char_w = 8 * scale;
@@ -225,8 +231,8 @@ void swm_overlay_rebuild(struct swm_server *s) {
 
     int max_key_chars = 12;
     int max_act_chars = 24;
-    char keys[28][48];
-    char acts[28][64];
+    char keys[32][48];
+    char acts[32][64];
 
     for (int i = 0; i < rows; i++) {
         swm_overlay_format_bind(&cfg->binds[i], keys[i], sizeof(keys[i]),
@@ -274,7 +280,7 @@ void swm_overlay_rebuild(struct swm_server *s) {
     int fy = h - pad_y - 16;
     fill_rect(pixels, w, h, pad_x, fy - 12, w - pad_x * 2, 1, col_div);
     draw_text(pixels, w, h, pad_x, fy, 1, col_muted,
-              "Press any key or click to close  |  Top-Left Corner = Scale Overview  |  Mod+Scroll = Pan");
+              "Any key/click closes  |  Mod+Left-Drag = Move Float  |  Mod+Right-Drag = Resize  |  Mod+Scroll = Pan");
 
     swm_vk_upload_overlay(s->vk, pixels, (uint32_t)w, (uint32_t)h);
     free(pixels);

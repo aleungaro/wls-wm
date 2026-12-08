@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <libdrm/drm_fourcc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,7 @@ struct swm_vk {
 
     bool has_dmabuf_ext;
     bool has_drm_mod_ext;
+    PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props;
 
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
@@ -702,6 +704,84 @@ static VkFormat drm_to_vk_format(uint32_t fourcc) {
     }
 }
 
+int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
+                                uint64_t *out_mods, int max_mods) {
+    if (!vk || !out_mods || max_mods <= 0) return 0;
+    if (!vk->has_drm_mod_ext) {
+        out_mods[0] = DRM_FORMAT_MOD_LINEAR;
+        return 1;
+    }
+    VkFormat fmt = drm_to_vk_format(fourcc);
+    if (fmt == VK_FORMAT_UNDEFINED) return 0;
+
+    VkDrmFormatModifierPropertiesListEXT list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 fp2 = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(vk->phys_dev, fmt, &fp2);
+    if (list.drmFormatModifierCount == 0) {
+        out_mods[0] = DRM_FORMAT_MOD_LINEAR;
+        return 1;
+    }
+
+    VkDrmFormatModifierPropertiesEXT *props = calloc(list.drmFormatModifierCount, sizeof(*props));
+    if (!props) {
+        out_mods[0] = DRM_FORMAT_MOD_LINEAR;
+        return 1;
+    }
+    list.pDrmFormatModifierProperties = props;
+    vkGetPhysicalDeviceFormatProperties2(vk->phys_dev, fmt, &fp2);
+
+    int count = 0;
+    for (uint32_t i = 0; i < list.drmFormatModifierCount && count < max_mods; i++) {
+        /* Only advertise 1-plane sampleable modifiers confirmed DMA-BUF importable by driver */
+        if (props[i].drmFormatModifierPlaneCount != 1 ||
+            !(props[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+            continue;
+        }
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_q = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+            .drmFormatModifier = props[i].drmFormatModifier,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VkPhysicalDeviceExternalImageFormatInfo ext_q = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .pNext = &mod_q,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkPhysicalDeviceImageFormatInfo2 info_q = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &ext_q,
+            .format = fmt,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+        };
+        VkExternalImageFormatProperties ext_p = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+        };
+        VkImageFormatProperties2 prop_q = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            .pNext = &ext_p,
+        };
+        if (vkGetPhysicalDeviceImageFormatProperties2(vk->phys_dev, &info_q, &prop_q) == VK_SUCCESS &&
+            (ext_p.externalMemoryProperties.externalMemoryFeatures &
+             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
+            out_mods[count++] = props[i].drmFormatModifier;
+        }
+    }
+    free(props);
+
+    if (count == 0) {
+        out_mods[0] = DRM_FORMAT_MOD_LINEAR;
+        return 1;
+    }
+    return count;
+}
+
 bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
                           struct swm_dmabuf *dma) {
     if (!vk || !surf || !vk->has_dmabuf_ext || !dma || dma->n_planes < 1 || dma->fds[0] < 0) {
@@ -781,7 +861,17 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
 
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(vk->device, tex->image, &mr);
-    uint32_t mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits, 0);
+    uint32_t valid_bits = mr.memoryTypeBits;
+    if (vk->get_mem_fd_props) {
+        VkMemoryFdPropertiesKHR fdp = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+        };
+        if (vk->get_mem_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                 dup_fd, &fdp) == VK_SUCCESS) {
+            valid_bits &= fdp.memoryTypeBits;
+        }
+    }
+    uint32_t mtype = find_mem_type(vk->phys_dev, valid_bits, 0);
     if (mtype == UINT32_MAX) {
         close(dup_fd);
         destroy_texture_now(vk, tex);
@@ -806,6 +896,8 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
     };
 
     if (vkAllocateMemory(vk->device, &mai, NULL, &tex->memory) != VK_SUCCESS) {
+        fprintf(stderr, "[vk] dmabuf vkAllocateMemory failed (fmt=0x%x mod=0x%llx)\n",
+                dma->format, (unsigned long long)dma->modifier);
         close(dup_fd);
         destroy_texture_now(vk, tex);
         return false;
@@ -974,6 +1066,10 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         return NULL;
     }
     vkGetDeviceQueue(vk->device, vk->gfx_family, 0, &vk->gfx_queue);
+    if (vk->has_dmabuf_ext) {
+        vk->get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)
+            vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
+    }
 
     VkCommandPoolCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1079,6 +1175,29 @@ static void draw_quad(VkCommandBuffer cmd, struct swm_vk *vk,
     vkCmdDraw(cmd, 6, 1, 0, 0);
 }
 
+static void draw_layer_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
+                                struct swm_server *s, uint32_t min_layer, uint32_t max_layer,
+                                float vw, float vh, float scale) {
+    for (uint32_t layer = min_layer; layer <= max_layer; layer++) {
+        struct swm_layer_surface *ls;
+        wl_list_for_each(ls, &s->layer_surfaces, link) {
+            if (!ls->mapped || ls->layer != layer || !ls->surface || !ls->surface->vk_tex) {
+                continue;
+            }
+            struct swm_push_constants pc = {
+                .rect = { (float)(ls->x * scale), (float)(ls->y * scale),
+                          (float)(ls->w * scale), (float)(ls->h * scale) },
+                .viewport = { vw, vh },
+                .radius_bw = { 0.0f, 0.0f },
+                .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+                .mode = 0,
+                .opaque = ls->surface->is_opaque ? 1u : 0u,
+            };
+            draw_quad(cmd, vk, ls->surface->vk_tex->desc_set, &pc);
+        }
+    }
+}
+
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     if (!vk || !vk->device) return false;
 
@@ -1112,6 +1231,17 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cmd, &bi);
 
+    /* Invalidate GPU texture caches before sampling cached client DMA-BUFs */
+    VkMemoryBarrier dmabuf_barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &dmabuf_barrier, 0, NULL, 0, NULL);
+
     /* Sleek dark slate background (#111318) */
     VkClearValue clear = { .color = { { 0.067f, 0.075f, 0.094f, 1.0f } } };
     VkRenderPassBeginInfo rpbi = {
@@ -1134,6 +1264,17 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
+    /* Keep layout logical viewport strictly synced with actual Vulkan swapchain extent */
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double expected_lw = (double)vk->swap_extent.width / sc;
+    double expected_lh = (double)vk->swap_extent.height / sc;
+    if (fabs(s->layout.viewport_w - expected_lw) > 1.0 ||
+        fabs(s->layout.viewport_h - expected_lh) > 1.0) {
+        swm_layout_resize_viewport(&s->layout, expected_lw, expected_lh, sc);
+        swm_layer_arrange(s);
+        swm_configure_all_views(s);
+    }
+
     const struct swm_layout *l = &s->layout;
     float scale = (float)l->scale;
     float vw = (float)vk->swap_extent.width;
@@ -1144,6 +1285,25 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     double half_lw = l->viewport_w * 0.5;
     double half_lh = l->viewport_h * 0.5;
     struct swm_view *focused_view = swm_layout_focused_view(l);
+    struct swm_view *fs_view = (!l->overview_active && zoom > 0.98f)
+        ? swm_layout_fullscreen_view(l) : NULL;
+
+    if (fs_view && fs_view->mapped && fs_view->surface && fs_view->surface->vk_tex) {
+        /* Dedicated fullscreen fast path: full output, zero gaps, zero wasted draws */
+        struct swm_push_constants pc = {
+            .rect = { 0.0f, 0.0f, vw, vh },
+            .viewport = { vw, vh },
+            .radius_bw = { 0.0f, 0.0f },
+            .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .mode = 0,
+            .opaque = fs_view->surface->is_opaque ? 1u : 0u,
+        };
+        draw_quad(cmd, vk, fs_view->surface->vk_tex->desc_set, &pc);
+        goto draw_overlay;
+    }
+
+    /* 0. wlr-layer-shell BACKGROUND (0) and BOTTOM (1) shelves/wallpapers */
+    draw_layer_surfaces(cmd, vk, s, 0, 1, vw, vh, scale);
 
     /* 1. Draw visible workspaces & columns on the 2D canvas (single pass, zero FBOs) */
     struct swm_workspace *ws;
@@ -1238,6 +1398,55 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         }
     }
 
+    /* 1b. Draw floating & sticky PiP windows (back-to-front so head of list is topmost) */
+    if (!l->overview_active && zoom > 0.90f) {
+        struct swm_view *fv;
+        wl_list_for_each_reverse(fv, &l->floating_views, link) {
+            if (!fv->mapped || !fv->surface || !swm_layout_is_view_visible(l, fv)) {
+                continue;
+            }
+            float sx = (float)(fv->x * scale);
+            float sy = (float)(fv->y * scale);
+            float sw = (float)(fv->w * scale);
+            float sh = (float)(fv->h * scale);
+            float r = (float)(l->corner_radius * scale);
+
+            if (fv->surface->vk_tex) {
+                struct swm_push_constants pc = {
+                    .rect = { sx, sy, sw, sh },
+                    .viewport = { vw, vh },
+                    .radius_bw = { r, 0.0f },
+                    .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+                    .mode = 0,
+                    .opaque = fv->surface->is_opaque ? 1u : 0u,
+                };
+                draw_quad(cmd, vk, fv->surface->vk_tex->desc_set, &pc);
+            }
+
+            if (vk->dummy_tex && (fv == focused_view || fv->sticky)) {
+                float bw = (float)(l->focus_ring_w * scale);
+                struct swm_push_constants ring = {
+                    .rect = { sx - bw, sy - bw, sw + 2.0f * bw, sh + 2.0f * bw },
+                    .viewport = { vw, vh },
+                    .radius_bw = { r + bw, bw },
+                    .mode = 1,
+                };
+                if (fv->sticky) {
+                    /* Warm amber ring signals pinned sticky PiP window */
+                    ring.color[0] = 1.0f;   ring.color[1] = 0.76f;
+                    ring.color[2] = 0.35f;  ring.color[3] = (fv == focused_view) ? 0.95f : 0.65f;
+                } else {
+                    ring.color[0] = 0.498f; ring.color[1] = 0.784f;
+                    ring.color[2] = 1.0f;   ring.color[3] = 0.95f;
+                }
+                draw_quad(cmd, vk, vk->dummy_tex->desc_set, &ring);
+            }
+        }
+    }
+
+    /* 1c. wlr-layer-shell TOP (2) and OVERLAY (3) shelves, bars, and launchers */
+    draw_layer_surfaces(cmd, vk, s, 2, 3, vw, vh, scale);
+
     /* 2. Ephemeral 2D spatial minimap (horizontal column pills + vertical workspace pills) */
     if (l->minimap_alpha > 0.01 && vk->dummy_tex) {
         float alpha = (float)l->minimap_alpha;
@@ -1302,6 +1511,7 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         }
     }
 
+draw_overlay:
     /* 3. Centered hotkey help overlay modal (closes on any key or click) */
     if (s->show_hotkeys && vk->overlay_tex && vk->dummy_tex) {
         /* Subtle translucent dark backdrop scrim */
