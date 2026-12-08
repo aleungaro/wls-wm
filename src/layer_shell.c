@@ -5,6 +5,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int32_t clamp_margin(int32_t m) {
+    if (m < -SWM_MAX_BUFFER_DIM) return -SWM_MAX_BUFFER_DIM;
+    if (m > SWM_MAX_BUFFER_DIM) return SWM_MAX_BUFFER_DIM;
+    return m;
+}
+
+static bool layer_allows_exclusive_kb(uint32_t layer) {
+    /* Per wlr-layer-shell spec, EXCLUSIVE keyboard focus is only valid on TOP & OVERLAY */
+    return layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP ||
+           layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+}
+
 static void layer_surface_configure(struct swm_layer_surface *ls, uint32_t w, uint32_t h) {
     if (!ls || !ls->resource) return;
     if (ls->configured && ls->last_cfg_w == w && ls->last_cfg_h == h) {
@@ -66,8 +78,8 @@ void swm_layer_arrange(struct swm_server *s) {
             ls->w = swm_snap_px(w, l->scale);
             ls->h = swm_snap_px(h, l->scale);
 
-            /* Reserve exclusive zone (clamped so a buggy/malicious shelf cannot starve workspace) */
-            if (ls->exclusive_zone > 0) {
+            /* Reserve exclusive zone ONLY for mapped shelves (clamped <= 40% viewport) */
+            if (ls->mapped && ls->exclusive_zone > 0) {
                 double ez = (double)ls->exclusive_zone;
                 double max_v = vh * 0.4;
                 double max_h = vw * 0.4;
@@ -109,22 +121,51 @@ void swm_layer_surface_commit(struct swm_layer_surface *ls) {
     if (!ls || !ls->surface) return;
     struct swm_server *s = ls->server;
 
+    bool state_changed = ls->pending_dirty;
+    if (ls->pending_dirty) {
+        ls->layer = ls->pending_layer;
+        ls->anchor = ls->pending_anchor;
+        ls->req_w = ls->pending_req_w;
+        ls->req_h = ls->pending_req_h;
+        ls->exclusive_zone = ls->pending_exclusive_zone;
+        ls->margin_top = ls->pending_margin_top;
+        ls->margin_right = ls->pending_margin_right;
+        ls->margin_bottom = ls->pending_margin_bottom;
+        ls->margin_left = ls->pending_margin_left;
+        ls->kb_interactivity = ls->pending_kb_interactivity;
+        ls->pending_dirty = false;
+    }
+
     if (!ls->configured) {
         swm_layer_arrange(s);
     }
 
+    bool mapped_changed = false;
     if (ls->surface->current_buffer && !ls->mapped) {
         ls->mapped = true;
-        swm_layer_arrange(s);
-        if (ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
-            swm_seat_set_layer_keyboard_focus(s, ls);
-        }
+        mapped_changed = true;
     } else if (!ls->surface->current_buffer && ls->mapped) {
         ls->mapped = false;
+        mapped_changed = true;
         if (s->layer_kb_focus == ls) {
             swm_seat_set_layer_keyboard_focus(s, NULL);
         }
+    }
+
+    if (state_changed || mapped_changed) {
         swm_layer_arrange(s);
+    }
+
+    if (ls->mapped &&
+        ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
+        layer_allows_exclusive_kb(ls->layer)) {
+        swm_seat_set_layer_keyboard_focus(s, ls);
+    } else if (s->layer_kb_focus == ls &&
+               (!ls->mapped ||
+                ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE ||
+                (ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
+                 !layer_allows_exclusive_kb(ls->layer)))) {
+        swm_seat_set_layer_keyboard_focus(s, NULL);
     }
 }
 
@@ -171,9 +212,9 @@ static void ls_resource_destroy(struct wl_resource *res) {
 static void ls_set_size(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h) {
     struct swm_layer_surface *ls = wl_resource_get_user_data(r);
     if (!ls) return;
-    ls->req_w = w;
-    ls->req_h = h;
-    if (ls->configured) swm_layer_arrange(ls->server);
+    ls->pending_req_w = w > (uint32_t)SWM_MAX_BUFFER_DIM ? (uint32_t)SWM_MAX_BUFFER_DIM : w;
+    ls->pending_req_h = h > (uint32_t)SWM_MAX_BUFFER_DIM ? (uint32_t)SWM_MAX_BUFFER_DIM : h;
+    ls->pending_dirty = true;
 }
 
 static void ls_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t anchor) {
@@ -183,38 +224,38 @@ static void ls_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a
         wl_resource_post_error(r, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, "invalid anchor");
         return;
     }
-    ls->anchor = anchor;
-    if (ls->configured) swm_layer_arrange(ls->server);
+    ls->pending_anchor = anchor;
+    ls->pending_dirty = true;
 }
 
 static void ls_set_exclusive_zone(struct wl_client *c, struct wl_resource *r, int32_t zone) {
     struct swm_layer_surface *ls = wl_resource_get_user_data(r);
     if (!ls) return;
-    ls->exclusive_zone = zone;
-    if (ls->configured) swm_layer_arrange(ls->server);
+    ls->pending_exclusive_zone = zone > SWM_MAX_BUFFER_DIM ? SWM_MAX_BUFFER_DIM : zone;
+    ls->pending_dirty = true;
 }
 
 static void ls_set_margin(struct wl_client *c, struct wl_resource *r,
                           int32_t top, int32_t right, int32_t bottom, int32_t left) {
     struct swm_layer_surface *ls = wl_resource_get_user_data(r);
     if (!ls) return;
-    ls->margin_top = top;
-    ls->margin_right = right;
-    ls->margin_bottom = bottom;
-    ls->margin_left = left;
-    if (ls->configured) swm_layer_arrange(ls->server);
+    ls->pending_margin_top = clamp_margin(top);
+    ls->pending_margin_right = clamp_margin(right);
+    ls->pending_margin_bottom = clamp_margin(bottom);
+    ls->pending_margin_left = clamp_margin(left);
+    ls->pending_dirty = true;
 }
 
 static void ls_set_kb_interactivity(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
     struct swm_layer_surface *ls = wl_resource_get_user_data(r);
     if (!ls) return;
-    ls->kb_interactivity = mode;
-    if (ls->mapped && mode == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
-        swm_seat_set_layer_keyboard_focus(ls->server, ls);
-    } else if (mode == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE &&
-               ls->server->layer_kb_focus == ls) {
-        swm_seat_set_layer_keyboard_focus(ls->server, NULL);
+    if (mode > ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+        wl_resource_post_error(r, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
+                               "invalid keyboard interactivity %u", mode);
+        return;
     }
+    ls->pending_kb_interactivity = mode;
+    ls->pending_dirty = true;
 }
 
 static void ls_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *popup) {}
@@ -228,8 +269,8 @@ static void ls_set_layer(struct wl_client *c, struct wl_resource *r, uint32_t la
         wl_resource_post_error(r, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_LAYER, "invalid layer");
         return;
     }
-    ls->layer = layer;
-    if (ls->configured) swm_layer_arrange(ls->server);
+    ls->pending_layer = layer;
+    ls->pending_dirty = true;
 }
 
 static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
@@ -282,6 +323,7 @@ static void shell_get_layer_surface(struct wl_client *client, struct wl_resource
     ls->surface = surf;
     ls->resource = ls_res;
     ls->layer = layer;
+    ls->pending_layer = layer;
     ls->namespace = namespace ? strdup(namespace) : NULL;
     surf->layer_surface = ls;
     wl_list_insert(s->layer_surfaces.prev, &ls->link);

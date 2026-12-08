@@ -709,12 +709,12 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
     s->pointer_x = x;
     s->pointer_y = y;
 
-    /* Interactive Mod+Right-Drag resize (tiled column width or floating W x H) */
+    /* Interactive Mod+Right-Drag resize (coalesced to VBlank via configure_pending) */
     if (s->drag_view && s->drag_mode == SWM_DRAG_RESIZE) {
         double nw = s->drag_start_w + (x - s->drag_start_x);
         double nh = s->drag_start_h + (y - s->drag_start_y);
         swm_layout_resize_view(&s->layout, s->drag_view, nw, nh);
-        swm_configure_all_views(s);
+        s->configure_pending = true;
         swm_schedule_redraw(s);
         return;
     }
@@ -785,8 +785,14 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
                              uint32_t button, uint32_t state) {
     if (state == WL_POINTER_BUTTON_STATE_RELEASED && s->drag_view) {
+        bool was_resize = (s->drag_mode == SWM_DRAG_RESIZE);
         s->drag_view = NULL;
         s->drag_mode = SWM_DRAG_NONE;
+        if (was_resize || s->configure_pending) {
+            s->configure_pending = false;
+            swm_configure_all_views(s);
+            swm_schedule_redraw(s);
+        }
         return;
     }
     if (s->layout.overview_active) {

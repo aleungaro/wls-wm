@@ -567,13 +567,15 @@ void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *
     double usable_w = l->viewport_w - l->strut_left - l->strut_right - 2.0 * l->outer_margin;
     double usable_h = l->viewport_h - l->strut_top - l->strut_bottom - 2.0 * l->outer_margin;
 
-    if (r->has_workspace && !r->sticky) {
+    if (r->has_workspace && !r->sticky && view->column && view->column->ws &&
+        view->column->ws->index != r->workspace) {
+        /* Remove first so workspace pruning runs before resolving target workspace */
+        swm_layout_remove_view(l, view);
         struct swm_workspace *dst = get_or_create_ws_index(l, r->workspace);
-        if (dst && dst != l->active_ws && view->column) {
-            swm_layout_remove_view(l, view);
+        if (dst) {
             l->active_ws = dst;
-            swm_layout_add_view(l, view);
         }
+        swm_layout_add_view(l, view);
     }
 
     bool want_float = (r->has_floating && r->floating) || (r->has_sticky && r->sticky);
@@ -713,8 +715,9 @@ void swm_layout_move_to_workspace(struct swm_layout *l, int dir) {
         return;
     }
 
-    swm_layout_remove_view(l, view);
+    /* Pin active_ws to dst_ws BEFORE removing so maintain_dynamic_workspaces never frees dst_ws */
     l->active_ws = dst_ws;
+    swm_layout_remove_view(l, view);
     swm_layout_add_view(l, view);
     trigger_minimap(l);
 }
@@ -974,6 +977,13 @@ void swm_layout_scroll_delta(struct swm_layout *l, double dx) {
 
 bool swm_layout_is_view_visible(const struct swm_layout *l, const struct swm_view *v) {
     if (!l || !v) return false;
+    /* When a mapped fullscreen view covers the screen, occluded views behind it are not visible */
+    if (!l->overview_active && l->overview_zoom.pos > 0.98) {
+        struct swm_view *fs = swm_layout_fullscreen_view(l);
+        if (fs && fs->mapped) {
+            return v == fs;
+        }
+    }
     if (v->floating) {
         return v->sticky || (v->float_ws == l->active_ws);
     }

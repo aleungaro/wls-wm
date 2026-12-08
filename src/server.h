@@ -192,6 +192,17 @@ struct swm_layer_surface {
     int32_t exclusive_zone;
     int32_t margin_top, margin_right, margin_bottom, margin_left;
     uint32_t kb_interactivity; /* 0=none, 1=exclusive, 2=on_demand */
+
+    /* Double-buffered pending state (latched on wl_surface.commit) */
+    uint32_t pending_layer;
+    uint32_t pending_anchor;
+    uint32_t pending_req_w;
+    uint32_t pending_req_h;
+    int32_t pending_exclusive_zone;
+    int32_t pending_margin_top, pending_margin_right, pending_margin_bottom, pending_margin_left;
+    uint32_t pending_kb_interactivity;
+    bool pending_dirty;
+
     char *namespace;
 
     bool configured;
@@ -527,6 +538,7 @@ struct swm_server {
     /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
     bool needs_redraw;
+    bool configure_pending;
     bool host_frame_pending;
     uint64_t last_frame_ns;
 

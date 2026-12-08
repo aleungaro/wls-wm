@@ -375,15 +375,21 @@ static void test_maximize_fullscreen_and_resize(void) {
     assert(fabs(v2.w - (orig_w - 100.0)) < 1e-6);
 
     /* Fullscreen covers entire output (0,0,1920,1080) and captures hit-testing */
+    v1.mapped = true;
+    v2.mapped = true;
     swm_layout_toggle_fullscreen(&l);
     assert(v2.fullscreen);
     assert(swm_layout_fullscreen_view(&l) == &v2);
     assert(fabs(v2.x) < 1e-6 && fabs(v2.y) < 1e-6 &&
            fabs(v2.w - 1920.0) < 1e-6 && fabs(v2.h - 1080.0) < 1e-6);
     assert(swm_layout_view_at(&l, 5.0, 5.0, NULL, NULL) == &v2);
+    /* P3 audit fix: occluded background views must report non-visible for frame throttling */
+    assert(swm_layout_is_view_visible(&l, &v2));
+    assert(!swm_layout_is_view_visible(&l, &v1));
 
     swm_layout_toggle_fullscreen(&l);
     assert(!v2.fullscreen && swm_layout_fullscreen_view(&l) == NULL);
+    assert(swm_layout_is_view_visible(&l, &v1));
 
     /* Floating window maximize/restore and 2D resize */
     swm_layout_toggle_floating(&l);
@@ -399,6 +405,44 @@ static void test_maximize_fullscreen_and_resize(void) {
 
     swm_layout_finish(&l);
     printf("[PASS] maximize, fullscreen, incremental & floating 2D resize\n");
+}
+
+static void test_remember_rule_workspace_uaf_regression(void) {
+    /* S1 audit regression: rule targeting an empty non-last workspace must not UAF */
+    const char *p = "/tmp/scrollwm_s1_rule_test.conf";
+    FILE *f = fopen(p, "w");
+    assert(f);
+    fprintf(f, "rule = app_id:target, workspace=1\n");
+    fclose(f);
+
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(swm_config_load_file(&cfg, p));
+
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+    swm_layout_apply_config(&l, &cfg);
+
+    /* Create view on ws 0, switch to ws 1, add & move to ws 2 so ws 1 is empty between 0 and 2 */
+    struct swm_view v0 = { .app_id = "alacritty" };
+    swm_layout_add_view(&l, &v0);
+    swm_layout_switch_workspace(&l, 1); /* ws 1 */
+    struct swm_view v2 = { .app_id = "foot" };
+    swm_layout_add_view(&l, &v2);
+    swm_layout_move_to_workspace(&l, 1); /* moves v2 -> ws 2; ws 1 pruned */
+    swm_layout_switch_workspace(&l, -1); /* back to ws 0 */
+
+    /* Now open 'target' on ws 0 whose rule routes it to workspace 1 (not last!) */
+    struct swm_view vt = { .app_id = "target", .title = "routed" };
+    swm_layout_add_view(&l, &vt);
+    swm_layout_apply_view_rules(&l, &cfg, &vt);
+    assert(vt.column != NULL && vt.column->ws == l.active_ws);
+    assert(l.active_ws->index == 1);
+
+    swm_layout_finish(&l);
+    swm_config_free(&cfg);
+    unlink(p);
+    printf("[PASS] S1 Remember-rule workspace routing UAF regression (ASan)\n");
 }
 
 static void test_overlay_truncation_safety(void) {
@@ -425,6 +469,7 @@ int main(void) {
     test_config_parser();
     test_floating_sticky_rules_and_struts();
     test_maximize_fullscreen_and_resize();
+    test_remember_rule_workspace_uaf_regression();
     test_overlay_truncation_safety();
     printf("All scrollwm v0.3 tests passed!\n");
     return 0;

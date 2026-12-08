@@ -67,7 +67,8 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
                        int32_t fd, uint32_t plane_idx, uint32_t offset,
                        uint32_t stride, uint32_t mod_hi, uint32_t mod_lo) {
     struct dmabuf_params *p = wl_resource_get_user_data(res);
-    if (!p->dma || plane_idx >= SWM_MAX_DMABUF_PLANES) {
+    /* Single-plane RGBA/BGRA import only; reject out-of-range planes cleanly */
+    if (!p->dma || plane_idx != 0u) {
         close(fd);
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
                                "invalid plane index %u", plane_idx);
@@ -83,14 +84,21 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
     p->dma->offsets[plane_idx] = offset;
     p->dma->strides[plane_idx] = stride;
     p->dma->modifier = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
-    if ((int)(plane_idx + 1) > p->dma->n_planes) {
-        p->dma->n_planes = (int)(plane_idx + 1);
-    }
+    p->dma->n_planes = 1;
 }
 
 static bool dmabuf_format_supported(uint32_t fmt) {
     return fmt == DRM_FORMAT_ARGB8888 || fmt == DRM_FORMAT_XRGB8888 ||
            fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888;
+}
+
+static void free_pending_dma(struct dmabuf_params *p) {
+    if (!p || !p->dma) return;
+    for (int i = 0; i < p->dma->n_planes; i++) {
+        if (p->dma->fds[i] >= 0) close(p->dma->fds[i]);
+    }
+    free(p->dma);
+    p->dma = NULL;
 }
 
 static void create_dmabuf_common(struct wl_client *client, struct wl_resource *params_res,
@@ -103,13 +111,20 @@ static void create_dmabuf_common(struct wl_client *client, struct wl_resource *p
         return;
     }
 
-    bool valid = (p->dma->n_planes > 0 && p->dma->fds[0] >= 0 &&
+    uint64_t span_bytes = (height > 0)
+        ? (uint64_t)p->dma->offsets[0] + (uint64_t)p->dma->strides[0] * (uint64_t)height
+        : 0;
+    bool valid = (p->dma->n_planes == 1 && p->dma->fds[0] >= 0 &&
+                  flags == 0u &&
                   width > 0 && height > 0 &&
                   width <= SWM_MAX_BUFFER_DIM && height <= SWM_MAX_BUFFER_DIM &&
                   dmabuf_format_supported(format) &&
-                  (uint64_t)p->dma->strides[0] >= (uint64_t)width * (uint64_t)4);
+                  (uint64_t)p->dma->strides[0] >= (uint64_t)width * (uint64_t)4 &&
+                  span_bytes <= (256ULL * 1024ULL * 1024ULL));
 
     if (!valid) {
+        /* Enforce single-use params semantics even on failed create */
+        free_pending_dma(p);
         if (buffer_id == 0) {
             zwp_linux_buffer_params_v1_send_failed(params_res);
         } else {

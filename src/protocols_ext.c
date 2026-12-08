@@ -95,10 +95,15 @@ static void viewport_destroy(struct wl_client *c, struct wl_resource *r) {
 
 static void viewport_set_source(struct wl_client *c, struct wl_resource *r,
                                 wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
-    if ((x != wl_fixed_from_int(-1) && x < 0) ||
-        (y != wl_fixed_from_int(-1) && y < 0) ||
-        (w != wl_fixed_from_int(-1) && w <= 0) ||
-        (h != wl_fixed_from_int(-1) && h <= 0)) {
+    struct swm_surface *surf = wl_resource_get_user_data(r);
+    if (!surf) {
+        wl_resource_post_error(r, WP_VIEWPORT_ERROR_NO_SURFACE, "wl_surface was destroyed");
+        return;
+    }
+    wl_fixed_t neg1 = wl_fixed_from_int(-1);
+    bool all_unset = (x == neg1 && y == neg1 && w == neg1 && h == neg1);
+    bool all_valid = (x >= 0 && y >= 0 && w > 0 && h > 0);
+    if (!all_unset && !all_valid) {
         wl_resource_post_error(r, WP_VIEWPORT_ERROR_BAD_VALUE, "invalid viewport source");
     }
 }
@@ -106,7 +111,10 @@ static void viewport_set_source(struct wl_client *c, struct wl_resource *r,
 static void viewport_set_destination(struct wl_client *c, struct wl_resource *r,
                                      int32_t w, int32_t h) {
     struct swm_surface *surf = wl_resource_get_user_data(r);
-    if (!surf) return;
+    if (!surf) {
+        wl_resource_post_error(r, WP_VIEWPORT_ERROR_NO_SURFACE, "wl_surface was destroyed");
+        return;
+    }
     if (w == -1 && h == -1) {
         surf->has_vp_dst = false;
         return;

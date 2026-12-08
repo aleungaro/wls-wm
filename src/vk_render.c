@@ -12,8 +12,17 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
-#define MAX_FRAMES_IN_FLIGHT 2
-#define MAX_DESCRIPTORS      2048
+#define MAX_FRAMES_IN_FLIGHT  2
+#define MAX_DESCRIPTORS       2048
+#define MAX_PENDING_UPLOADS   64
+#define INITIAL_STAGING_BYTES (16ULL * 1024ULL * 1024ULL)
+
+struct swm_vk_shm_upload {
+    VkImage dst_image;
+    VkDeviceSize src_offset;
+    uint32_t width;
+    uint32_t height;
+};
 
 struct swm_push_constants {
     float rect[4];      /* x, y, w, h in physical px */
@@ -81,11 +90,16 @@ struct swm_vk {
     /* Deferred texture deletion rings (drained after fence wait — zero vkDeviceWaitIdle stalls) */
     struct swm_vk_texture *retire_ring[MAX_FRAMES_IN_FLIGHT];
 
-    /* Reusable persistently-mapped staging buffer for wl_shm uploads */
-    VkBuffer staging_buf;
-    VkDeviceMemory staging_mem;
-    void *staging_ptr;
-    VkDeviceSize staging_cap;
+    /* Reusable per-frame persistently-mapped staging ring for async wl_shm uploads */
+    VkBuffer staging_buf[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory staging_mem[MAX_FRAMES_IN_FLIGHT];
+    void *staging_ptr[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceSize staging_cap[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceSize staging_used[MAX_FRAMES_IN_FLIGHT];
+
+    struct swm_vk_shm_upload pending_uploads[MAX_PENDING_UPLOADS];
+    uint32_t pending_upload_count;
+    bool frame_fence_waited;
 
     bool need_recreate;
     uint32_t target_w;
@@ -152,31 +166,33 @@ static void transition_image(VkCommandBuffer cmd, VkImage img,
     vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static bool ensure_staging(struct swm_vk *vk, VkDeviceSize size) {
-    if (vk->staging_cap >= size && vk->staging_buf != VK_NULL_HANDLE && vk->staging_ptr) {
+static bool ensure_staging_slot(struct swm_vk *vk, uint32_t fi, VkDeviceSize size) {
+    if (vk->staging_cap[fi] >= size && vk->staging_buf[fi] != VK_NULL_HANDLE && vk->staging_ptr[fi]) {
         return true;
     }
-    if (vk->staging_ptr) {
-        vkUnmapMemory(vk->device, vk->staging_mem);
-        vk->staging_ptr = NULL;
+    VkDeviceSize alloc_sz = size > INITIAL_STAGING_BYTES ? size : INITIAL_STAGING_BYTES;
+    if (vk->staging_ptr[fi]) {
+        vkUnmapMemory(vk->device, vk->staging_mem[fi]);
+        vk->staging_ptr[fi] = NULL;
     }
-    if (vk->staging_buf) vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-    if (vk->staging_mem) vkFreeMemory(vk->device, vk->staging_mem, NULL);
-    vk->staging_buf = VK_NULL_HANDLE;
-    vk->staging_mem = VK_NULL_HANDLE;
-    vk->staging_cap = 0;
+    if (vk->staging_buf[fi]) vkDestroyBuffer(vk->device, vk->staging_buf[fi], NULL);
+    if (vk->staging_mem[fi]) vkFreeMemory(vk->device, vk->staging_mem[fi], NULL);
+    vk->staging_buf[fi] = VK_NULL_HANDLE;
+    vk->staging_mem[fi] = VK_NULL_HANDLE;
+    vk->staging_cap[fi] = 0;
+    vk->staging_used[fi] = 0;
 
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = size,
+        .size = alloc_sz,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->staging_buf) != VK_SUCCESS) {
+    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->staging_buf[fi]) != VK_SUCCESS) {
         return false;
     }
     VkMemoryRequirements mr;
-    vkGetBufferMemoryRequirements(vk->device, vk->staging_buf, &mr);
+    vkGetBufferMemoryRequirements(vk->device, vk->staging_buf[fi], &mr);
     uint32_t mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits,
                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -187,16 +203,49 @@ static bool ensure_staging(struct swm_vk *vk, VkDeviceSize size) {
         .allocationSize = mr.size,
         .memoryTypeIndex = mtype,
     };
-    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->staging_mem) != VK_SUCCESS) {
+    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->staging_mem[fi]) != VK_SUCCESS) {
         return false;
     }
-    vkBindBufferMemory(vk->device, vk->staging_buf, vk->staging_mem, 0);
-    if (vkMapMemory(vk->device, vk->staging_mem, 0, VK_WHOLE_SIZE, 0, &vk->staging_ptr) != VK_SUCCESS) {
-        vk->staging_ptr = NULL;
+    vkBindBufferMemory(vk->device, vk->staging_buf[fi], vk->staging_mem[fi], 0);
+    if (vkMapMemory(vk->device, vk->staging_mem[fi], 0, VK_WHOLE_SIZE, 0,
+                    &vk->staging_ptr[fi]) != VK_SUCCESS) {
+        vk->staging_ptr[fi] = NULL;
         return false;
     }
-    vk->staging_cap = size;
+    vk->staging_cap[fi] = alloc_sz;
     return true;
+}
+
+static void record_pending_shm_uploads(VkCommandBuffer cmd, struct swm_vk *vk, uint32_t fi) {
+    if (vk->pending_upload_count == 0 || !vk->staging_buf[fi]) return;
+    for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
+        const struct swm_vk_shm_upload *u = &vk->pending_uploads[i];
+        transition_image(cmd, u->dst_image,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy region = {
+            .bufferOffset = u->src_offset,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { u->width, u->height, 1 },
+        };
+        vkCmdCopyBufferToImage(cmd, vk->staging_buf[fi], u->dst_image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        transition_image(cmd, u->dst_image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+    vk->pending_upload_count = 0;
+    vk->staging_used[fi] = 0;
+}
+
+static void flush_pending_uploads_sync(struct swm_vk *vk, uint32_t fi) {
+    if (vk->pending_upload_count == 0) return;
+    VkCommandBuffer cmd = begin_oneshot_cmd(vk);
+    record_pending_shm_uploads(cmd, vk, fi);
+    end_oneshot_cmd(vk, cmd);
 }
 
 static VkDescriptorSet alloc_tex_descriptor(struct swm_vk *vk, VkImageView view) {
@@ -208,6 +257,7 @@ static VkDescriptorSet alloc_tex_descriptor(struct swm_vk *vk, VkImageView view)
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(vk->device, &ai, &ds) != VK_SUCCESS) {
+        fprintf(stderr, "[vk] descriptor pool exhausted (MAX_DESCRIPTORS=%d)\n", MAX_DESCRIPTORS);
         return VK_NULL_HANDLE;
     }
     VkDescriptorImageInfo ii = {
@@ -244,6 +294,16 @@ static void drain_retired_textures(struct swm_vk *vk, uint32_t slot) {
         struct swm_vk_texture *next = cur->retire_next;
         destroy_texture_now(vk, cur);
         cur = next;
+    }
+}
+
+static void prepare_frame_slot(struct swm_vk *vk) {
+    uint32_t fi = vk->frame_idx;
+    if (!vk->frame_fence_waited) {
+        vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+        drain_retired_textures(vk, fi);
+        vk->staging_used[fi] = 0;
+        vk->frame_fence_waited = true;
     }
 }
 
@@ -314,6 +374,25 @@ static bool create_swapchain(struct swm_vk *vk, uint32_t width, uint32_t height)
         img_cnt = caps.maxImageCount;
     }
 
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (getenv("SWM_VK_MAILBOX") != NULL) {
+        uint32_t pm_cnt = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(vk->phys_dev, vk->surface, &pm_cnt, NULL);
+        if (pm_cnt > 0) {
+            VkPresentModeKHR *pms = calloc(pm_cnt, sizeof(*pms));
+            if (pms) {
+                vkGetPhysicalDeviceSurfacePresentModesKHR(vk->phys_dev, vk->surface, &pm_cnt, pms);
+                for (uint32_t i = 0; i < pm_cnt; i++) {
+                    if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
+                        present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+                        break;
+                    }
+                }
+                free(pms);
+            }
+        }
+    }
+
     VkSwapchainCreateInfoKHR sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = vk->surface,
@@ -326,7 +405,7 @@ static bool create_swapchain(struct swm_vk *vk, uint32_t width, uint32_t height)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .presentMode = present_mode,
         .clipped = VK_TRUE,
     };
     if (vkCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain) != VK_SUCCESS) {
@@ -656,38 +735,57 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
         surf->vk_tex_owned = true;
     }
 
+    /* Wait on 2-frame-old fence for this slot once per frame (zero stall on active GPU frame) */
+    prepare_frame_slot(vk);
+    uint32_t fi = vk->frame_idx;
+
     VkDeviceSize row_bytes = (VkDeviceSize)row_bytes64;
     VkDeviceSize total_bytes = row_bytes * (VkDeviceSize)height;
-    if (!ensure_staging(vk, total_bytes)) return false;
 
+    /* Coalesce repeated SHM commits to the same surface within a single frame */
+    VkDeviceSize dst_offset = 0;
+    bool reused_slot = false;
+    for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
+        if (vk->pending_uploads[i].dst_image == surf->vk_tex->image &&
+            vk->pending_uploads[i].width == width &&
+            vk->pending_uploads[i].height == height) {
+            dst_offset = vk->pending_uploads[i].src_offset;
+            reused_slot = true;
+            break;
+        }
+    }
+
+    if (!reused_slot) {
+        VkDeviceSize aligned = (vk->staging_used[fi] + 15ULL) & ~15ULL;
+        if (vk->pending_upload_count >= MAX_PENDING_UPLOADS ||
+            !vk->staging_ptr[fi] || aligned + total_bytes > vk->staging_cap[fi]) {
+            if (vk->pending_upload_count > 0) {
+                /* Rare overflow (>16 MiB or >64 distinct SHM uploads in one frame) */
+                flush_pending_uploads_sync(vk, fi);
+                aligned = 0;
+            }
+            if (!ensure_staging_slot(vk, fi, total_bytes)) return false;
+        }
+        dst_offset = aligned;
+        vk->staging_used[fi] = dst_offset + total_bytes;
+        vk->pending_uploads[vk->pending_upload_count++] = (struct swm_vk_shm_upload){
+            .dst_image = surf->vk_tex->image,
+            .src_offset = dst_offset,
+            .width = width,
+            .height = height,
+        };
+    }
+
+    uint8_t *dst = (uint8_t *)vk->staging_ptr[fi] + dst_offset;
     if ((uint64_t)stride == row_bytes64) {
-        memcpy(vk->staging_ptr, pixels, (size_t)total_bytes);
+        memcpy(dst, pixels, (size_t)total_bytes);
     } else {
         const uint8_t *src = pixels;
-        uint8_t *dst = vk->staging_ptr;
         for (uint32_t y = 0; y < height; y++) {
             memcpy(dst + (size_t)y * (size_t)row_bytes, src + (size_t)y * (size_t)stride,
                    (size_t)row_bytes);
         }
     }
-
-    VkCommandBuffer cmd = begin_oneshot_cmd(vk);
-    transition_image(cmd, surf->vk_tex->image,
-                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferImageCopy region = {
-        .bufferOffset = 0,
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { width, height, 1 },
-    };
-    vkCmdCopyBufferToImage(cmd, vk->staging_buf, surf->vk_tex->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    transition_image(cmd, surf->vk_tex->image,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    end_oneshot_cmd(vk, cmd);
     return true;
 }
 
@@ -1140,10 +1238,10 @@ void swm_vk_destroy(struct swm_vk *vk) {
         }
         if (vk->overlay_tex) destroy_texture_now(vk, vk->overlay_tex);
         if (vk->dummy_tex) destroy_texture_now(vk, vk->dummy_tex);
-        if (vk->staging_ptr) vkUnmapMemory(vk->device, vk->staging_mem);
-        if (vk->staging_buf) vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-        if (vk->staging_mem) vkFreeMemory(vk->device, vk->staging_mem, NULL);
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            if (vk->staging_ptr[i]) vkUnmapMemory(vk->device, vk->staging_mem[i]);
+            if (vk->staging_buf[i]) vkDestroyBuffer(vk->device, vk->staging_buf[i], NULL);
+            if (vk->staging_mem[i]) vkFreeMemory(vk->device, vk->staging_mem[i], NULL);
             if (vk->img_avail[i]) vkDestroySemaphore(vk->device, vk->img_avail[i], NULL);
             if (vk->render_done[i]) vkDestroySemaphore(vk->device, vk->render_done[i], NULL);
             if (vk->in_flight[i]) vkDestroyFence(vk->device, vk->in_flight[i], NULL);
@@ -1211,10 +1309,7 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     }
 
     uint32_t fi = vk->frame_idx;
-    vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
-
-    /* Safe to reclaim GPU textures retired 2 frames ago (fence just signaled) */
-    drain_retired_textures(vk, fi);
+    prepare_frame_slot(vk);
 
     uint32_t img_idx = 0;
     VkResult acq = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX,
@@ -1225,11 +1320,15 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     }
 
     vkResetFences(vk->device, 1, &vk->in_flight[fi]);
+    vk->frame_fence_waited = false;
     VkCommandBuffer cmd = vk->cmd_bufs[fi];
     vkResetCommandBuffer(cmd, 0);
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cmd, &bi);
+
+    /* Record all queued async wl_shm uploads directly into this frame's command buffer */
+    record_pending_shm_uploads(cmd, vk, fi);
 
     /* Invalidate GPU texture caches before sampling cached client DMA-BUFs */
     VkMemoryBarrier dmabuf_barrier = {

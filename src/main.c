@@ -43,6 +43,10 @@ static void render_and_pace(struct swm_server *s) {
 
     if (s->needs_redraw || animating) {
         s->needs_redraw = false;
+        if (s->configure_pending) {
+            s->configure_pending = false;
+            swm_configure_all_views(s);
+        }
         if (s->backend && s->backend->ops->prepare_frame) {
             s->backend->ops->prepare_frame(s->backend);
         }
