@@ -1,0 +1,117 @@
+CC       := gcc
+SCANNER  := wayland-scanner
+GLSLC    := glslc
+XXD      := xxd
+
+BUILD    := build
+PROTO    := protocols
+SHADERS  := shaders
+SRC      := src
+
+PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm
+CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wno-unused-parameter \
+            -D_POSIX_C_SOURCE=200809L -I$(SRC) -I$(BUILD) \
+            $(shell pkg-config --cflags $(PKG_DEPS))
+LDFLAGS  := $(shell pkg-config --libs $(PKG_DEPS)) -lm
+
+PROTO_SRCS := \
+	$(BUILD)/xdg-shell-protocol.c \
+	$(BUILD)/linux-dmabuf-v1-protocol.c \
+	$(BUILD)/xdg-decoration-unstable-v1-protocol.c
+
+PROTO_HDRS := \
+	$(BUILD)/xdg-shell-server-protocol.h \
+	$(BUILD)/xdg-shell-client-protocol.h \
+	$(BUILD)/linux-dmabuf-v1-server-protocol.h \
+	$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h
+
+SPV_HDRS := \
+	$(BUILD)/quad_vert_spv.h \
+	$(BUILD)/quad_frag_spv.h
+
+CORE_SRCS := \
+	$(SRC)/main.c \
+	$(SRC)/config.c \
+	$(SRC)/overlay.c \
+	$(SRC)/spring.c \
+	$(SRC)/layout.c \
+	$(SRC)/wl_core.c \
+	$(SRC)/xdg_shell.c \
+	$(SRC)/dmabuf.c \
+	$(SRC)/backend_nested.c
+
+VK_SRCS := \
+	$(SRC)/vk_render.c
+
+CORE_OBJS  := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(CORE_SRCS))
+VK_OBJS    := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(VK_SRCS))
+PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
+
+.PHONY: all clean test check-core
+
+all: $(BUILD)/scrollwm
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+# --- Wayland protocol generation ---
+
+$(BUILD)/xdg-shell-server-protocol.h: $(PROTO)/xdg-shell.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/xdg-shell-client-protocol.h: $(PROTO)/xdg-shell.xml | $(BUILD)
+	$(SCANNER) client-header $< $@
+
+$(BUILD)/xdg-shell-protocol.c: $(PROTO)/xdg-shell.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/linux-dmabuf-v1-server-protocol.h: $(PROTO)/linux-dmabuf-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/linux-dmabuf-v1-protocol.c: $(PROTO)/linux-dmabuf-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h: $(PROTO)/xdg-decoration-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/xdg-decoration-unstable-v1-protocol.c: $(PROTO)/xdg-decoration-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+# --- GLSL -> SPIR-V -> embedded C header ---
+
+$(BUILD)/quad.vert.spv: $(SHADERS)/quad.vert | $(BUILD)
+	$(GLSLC) --target-env=vulkan1.2 $< -o $@
+
+$(BUILD)/quad.frag.spv: $(SHADERS)/quad.frag | $(BUILD)
+	$(GLSLC) --target-env=vulkan1.2 $< -o $@
+
+$(BUILD)/quad_vert_spv.h: $(BUILD)/quad.vert.spv
+	$(XXD) -i $< | sed 's/build_quad_vert_spv/quad_vert_spv/g' > $@
+
+$(BUILD)/quad_frag_spv.h: $(BUILD)/quad.frag.spv
+	$(XXD) -i $< | sed 's/build_quad_frag_spv/quad_frag_spv/g' > $@
+
+# --- Compilation rules ---
+
+$(BUILD)/%.o: $(SRC)/%.c $(SRC)/server.h $(PROTO_HDRS) $(SPV_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/%-protocol.o: $(BUILD)/%-protocol.c | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-pedantic -c $< -o $@
+
+$(BUILD)/scrollwm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
+	$(CC) $^ $(LDFLAGS) -o $@
+
+# Verify all non-Vulkan C objects + protocol glue + shaders compile cleanly
+check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
+	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
+
+# Unit tests for layout engine, spring physics, config parser, and overlay formatting
+$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c -lwayland-server -lxkbcommon -lm -o $@
+
+test: $(BUILD)/test_core
+	./$(BUILD)/test_core
+
+clean:
+	rm -rf $(BUILD)

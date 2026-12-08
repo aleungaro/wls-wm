@@ -1,0 +1,505 @@
+#include "server.h"
+#include "xdg-shell-client-protocol.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+struct nested_backend {
+    struct swm_backend base;
+
+    struct wl_display *host_display;
+    struct wl_registry *host_registry;
+    struct wl_compositor *host_compositor;
+    struct xdg_wm_base *host_wm_base;
+    struct wl_seat *host_seat;
+    struct wl_keyboard *host_keyboard;
+    struct wl_pointer *host_pointer;
+
+    struct wl_surface *host_surface;
+    struct xdg_surface *host_xdg_surface;
+    struct xdg_toplevel *host_toplevel;
+
+    struct wl_event_source *host_event_src;
+
+    int width;
+    int height;
+    int pending_w;
+    int pending_h;
+    bool configured;
+    uint32_t mods;
+};
+
+/* ---------- Compositor Keybindings ---------- */
+
+static bool is_modifier_sym(xkb_keysym_t sym) {
+    switch (sym) {
+    case XKB_KEY_Shift_L:   case XKB_KEY_Shift_R:
+    case XKB_KEY_Control_L: case XKB_KEY_Control_R:
+    case XKB_KEY_Alt_L:     case XKB_KEY_Alt_R:
+    case XKB_KEY_Super_L:   case XKB_KEY_Super_R:
+    case XKB_KEY_Meta_L:    case XKB_KEY_Meta_R:
+    case XKB_KEY_ISO_Level3_Shift:
+    case XKB_KEY_Caps_Lock:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t state,
+                               xkb_keysym_t sym, uint32_t mods) {
+    bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+
+    /* If hotkey overlay is open, close on ANY non-modifier keypress without leaking it */
+    if (s->show_hotkeys) {
+        if (pressed && !is_modifier_sym(sym)) {
+            s->show_hotkeys = false;
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
+
+    if (pressed) {
+        const struct swm_keybind *b = swm_config_match_bind(&s->config, mods, sym);
+        if (b) {
+            switch (b->action) {
+            case SWM_ACT_SPAWN:
+                fprintf(stderr, "[scrollwm] spawn: %s\n", b->arg);
+                swm_spawn_cmd(s, b->arg);
+                return;
+            case SWM_ACT_FOCUS_LEFT:
+                swm_layout_focus_dir(&s->layout, -1);
+                swm_seat_set_keyboard_focus(s, s->layout.focused);
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_FOCUS_RIGHT:
+                swm_layout_focus_dir(&s->layout, 1);
+                swm_seat_set_keyboard_focus(s, s->layout.focused);
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_MOVE_LEFT:
+                swm_layout_move_column(&s->layout, -1);
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_MOVE_RIGHT:
+                swm_layout_move_column(&s->layout, 1);
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_CYCLE_WIDTH:
+                swm_layout_cycle_width(&s->layout);
+                if (s->layout.focused) {
+                    swm_view_configure(s->layout.focused);
+                }
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_CLOSE:
+                if (s->layout.focused) {
+                    swm_view_close(s->layout.focused);
+                }
+                return;
+            case SWM_ACT_SHOW_HOTKEYS:
+                if (s->overlay_dirty) {
+                    swm_overlay_rebuild(s);
+                }
+                s->show_hotkeys = true;
+                swm_schedule_redraw(s);
+                return;
+            case SWM_ACT_RELOAD_CONFIG:
+                if (swm_config_reload(&s->config)) {
+                    s->overlay_dirty = true;
+                }
+                return;
+            case SWM_ACT_QUIT:
+                s->running = false;
+                wl_display_terminate(s->display);
+                return;
+            case SWM_ACT_NONE:
+            default:
+                break;
+            }
+        }
+    }
+
+    /* Forward non-compositor keys to focused client */
+    swm_seat_send_key(s, swm_now_ms(), key, state);
+}
+
+/* ---------- Host Keyboard Callbacks ---------- */
+
+static void host_kbd_keymap(void *data, struct wl_keyboard *kbd,
+                            uint32_t format, int32_t fd, uint32_t size) {
+    (void)data; (void)kbd; (void)format; (void)size;
+    close(fd);
+}
+
+static void host_kbd_enter(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                           struct wl_surface *surface, struct wl_array *keys) {
+    (void)data; (void)kbd; (void)serial; (void)surface; (void)keys;
+}
+
+static void host_kbd_leave(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                           struct wl_surface *surface) {
+    struct nested_backend *nb = data;
+    nb->mods = 0;
+    (void)kbd; (void)serial; (void)surface;
+}
+
+static void host_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                         uint32_t time, uint32_t key, uint32_t state) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)kbd; (void)serial; (void)time;
+
+    xkb_keycode_t kc = key + 8;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_state, kc);
+
+    bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    uint32_t bit = 0;
+    if (sym == XKB_KEY_Super_L || sym == XKB_KEY_Super_R) bit = SWM_MOD_SUPER;
+    else if (sym == XKB_KEY_Alt_L || sym == XKB_KEY_Alt_R) bit = SWM_MOD_ALT;
+    else if (sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R) bit = SWM_MOD_SHIFT;
+    else if (sym == XKB_KEY_Control_L || sym == XKB_KEY_Control_R) bit = SWM_MOD_CTRL;
+
+    if (bit) {
+        if (pressed) nb->mods |= bit;
+        else nb->mods &= ~bit;
+    }
+
+    swm_handle_compositor_key(s, key, state, sym, nb->mods);
+}
+
+static void host_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial,
+                               uint32_t depressed, uint32_t latched,
+                               uint32_t locked, uint32_t group) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)kbd; (void)serial;
+
+    s->mods_depressed = depressed;
+    s->mods_latched = latched;
+    s->mods_locked = locked;
+    s->mods_group = group;
+
+    xkb_state_update_mask(s->xkb_state, depressed, latched, locked, 0, 0, group);
+
+    uint32_t mods = 0;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_ALT;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_SUPER;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_CTRL;
+    nb->mods = mods;
+
+    swm_seat_send_modifiers(s);
+}
+
+static void host_kbd_repeat(void *data, struct wl_keyboard *kbd, int32_t rate, int32_t delay) {
+    (void)data; (void)kbd; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener host_kbd_listener = {
+    .keymap = host_kbd_keymap,
+    .enter = host_kbd_enter,
+    .leave = host_kbd_leave,
+    .key = host_kbd_key,
+    .modifiers = host_kbd_modifiers,
+    .repeat_info = host_kbd_repeat,
+};
+
+/* ---------- Host Pointer Callbacks ---------- */
+
+static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
+                           struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
+    struct nested_backend *nb = data;
+    (void)ptr; (void)serial; (void)surface;
+    swm_seat_pointer_motion(nb->base.server, swm_now_ms(),
+                            wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
+                           struct wl_surface *surface) {
+    (void)data; (void)ptr; (void)serial; (void)surface;
+}
+
+static void host_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
+                            wl_fixed_t sx, wl_fixed_t sy) {
+    struct nested_backend *nb = data;
+    (void)ptr;
+    swm_seat_pointer_motion(nb->base.server, time,
+                            wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
+                            uint32_t time, uint32_t button, uint32_t state) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)ptr; (void)serial;
+    if (s->show_hotkeys) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            s->show_hotkeys = false;
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
+    swm_seat_pointer_button(s, time, button, state);
+}
+
+static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
+                          uint32_t axis, wl_fixed_t value) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)ptr;
+
+    double val = wl_fixed_to_double(value);
+    if ((nb->mods & s->config.mod_mask) || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        /* Mod+Wheel or horizontal touchpad scroll pans the strip */
+        swm_layout_scroll_delta(&s->layout, val * 6.0);
+        swm_schedule_redraw(s);
+        return;
+    }
+    swm_seat_pointer_axis(s, time, axis, val);
+}
+
+static void host_ptr_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
+static void host_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) {
+    (void)data; (void)ptr; (void)src;
+}
+static void host_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) {
+    (void)data; (void)ptr; (void)time; (void)axis;
+}
+static void host_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t d) {
+    (void)data; (void)ptr; (void)axis; (void)d;
+}
+
+static const struct wl_pointer_listener host_ptr_listener = {
+    .enter = host_ptr_enter,
+    .leave = host_ptr_leave,
+    .motion = host_ptr_motion,
+    .button = host_ptr_button,
+    .axis = host_ptr_axis,
+    .frame = host_ptr_frame,
+    .axis_source = host_ptr_axis_source,
+    .axis_stop = host_ptr_axis_stop,
+    .axis_discrete = host_ptr_axis_discrete,
+};
+
+/* ---------- Host Seat / XDG / Registry ---------- */
+
+static void host_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
+    struct nested_backend *nb = data;
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !nb->host_keyboard) {
+        nb->host_keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(nb->host_keyboard, &host_kbd_listener, nb);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !nb->host_pointer) {
+        nb->host_pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(nb->host_pointer, &host_ptr_listener, nb);
+    }
+}
+
+static void host_seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener host_seat_listener = {
+    .capabilities = host_seat_caps,
+    .name = host_seat_name,
+};
+
+static void host_wm_base_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) {
+    (void)data;
+    xdg_wm_base_pong(wm, serial);
+}
+
+static const struct xdg_wm_base_listener host_wm_base_listener = {
+    .ping = host_wm_base_ping,
+};
+
+static void host_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+
+    xdg_surface_ack_configure(xs, serial);
+    nb->configured = true;
+
+    if (nb->pending_w > 0 && nb->pending_h > 0 &&
+        (nb->pending_w != nb->width || nb->pending_h != nb->height)) {
+        nb->width = nb->pending_w;
+        nb->height = nb->pending_h;
+        swm_layout_resize_viewport(&s->layout, (double)nb->width, (double)nb->height, s->layout.scale);
+
+        struct swm_column *col;
+        wl_list_for_each(col, &s->layout.columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                swm_view_configure(v);
+            }
+        }
+        if (s->vk) {
+            swm_vk_resize(s->vk, (uint32_t)nb->width, (uint32_t)nb->height);
+        }
+        swm_schedule_redraw(s);
+    }
+}
+
+static const struct xdg_surface_listener host_xdg_surface_listener = {
+    .configure = host_xdg_surface_configure,
+};
+
+static void host_toplevel_configure(void *data, struct xdg_toplevel *top,
+                                    int32_t w, int32_t h, struct wl_array *states) {
+    struct nested_backend *nb = data;
+    (void)top; (void)states;
+    if (w > 0 && h > 0) {
+        nb->pending_w = w;
+        nb->pending_h = h;
+    }
+}
+
+static void host_toplevel_close(void *data, struct xdg_toplevel *top) {
+    struct nested_backend *nb = data;
+    (void)top;
+    nb->base.server->running = false;
+    wl_display_terminate(nb->base.server->display);
+}
+
+static const struct xdg_toplevel_listener host_toplevel_listener = {
+    .configure = host_toplevel_configure,
+    .close = host_toplevel_close,
+};
+
+static void host_registry_global(void *data, struct wl_registry *reg,
+                                 uint32_t name, const char *iface, uint32_t ver) {
+    struct nested_backend *nb = data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        nb->host_compositor = wl_registry_bind(reg, name, &wl_compositor_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        nb->host_wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2 ? ver : 2);
+        xdg_wm_base_add_listener(nb->host_wm_base, &host_wm_base_listener, nb);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        nb->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
+        wl_seat_add_listener(nb->host_seat, &host_seat_listener, nb);
+    }
+}
+
+static void host_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener host_registry_listener = {
+    .global = host_registry_global,
+    .global_remove = host_registry_remove,
+};
+
+/* ---------- Event Loop Integration ---------- */
+
+static int on_host_display_event(int fd, uint32_t mask, void *data) {
+    struct nested_backend *nb = data;
+    (void)fd;
+
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        nb->base.server->running = false;
+        wl_display_terminate(nb->base.server->display);
+        return 0;
+    }
+
+    if (mask & WL_EVENT_READABLE) {
+        if (wl_display_dispatch(nb->host_display) < 0) {
+            nb->base.server->running = false;
+            wl_display_terminate(nb->base.server->display);
+            return 0;
+        }
+    }
+    wl_display_flush(nb->host_display);
+    return 0;
+}
+
+static void *nested_get_wl_display(struct swm_backend *b) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    return nb->host_display;
+}
+
+static void *nested_get_wl_surface(struct swm_backend *b) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    return nb->host_surface;
+}
+
+static void nested_request_frame(struct swm_backend *b) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    wl_display_flush(nb->host_display);
+}
+
+static void nested_destroy(struct swm_backend *b) {
+    struct nested_backend *nb = (struct nested_backend *)b;
+    if (nb->host_event_src) wl_event_source_remove(nb->host_event_src);
+    if (nb->host_toplevel) xdg_toplevel_destroy(nb->host_toplevel);
+    if (nb->host_xdg_surface) xdg_surface_destroy(nb->host_xdg_surface);
+    if (nb->host_surface) wl_surface_destroy(nb->host_surface);
+    if (nb->host_pointer) wl_pointer_destroy(nb->host_pointer);
+    if (nb->host_keyboard) wl_keyboard_destroy(nb->host_keyboard);
+    if (nb->host_seat) wl_seat_destroy(nb->host_seat);
+    if (nb->host_wm_base) xdg_wm_base_destroy(nb->host_wm_base);
+    if (nb->host_compositor) wl_compositor_destroy(nb->host_compositor);
+    if (nb->host_registry) wl_registry_destroy(nb->host_registry);
+    if (nb->host_display) wl_display_disconnect(nb->host_display);
+    free(nb);
+}
+
+static const struct swm_backend_ops nested_ops = {
+    .destroy = nested_destroy,
+    .get_wl_display = nested_get_wl_display,
+    .get_wl_surface = nested_get_wl_surface,
+    .request_frame = nested_request_frame,
+};
+
+struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, int height) {
+    struct nested_backend *nb = calloc(1, sizeof(*nb));
+    if (!nb) return NULL;
+
+    nb->base.ops = &nested_ops;
+    nb->base.server = s;
+    nb->width = width;
+    nb->height = height;
+
+    nb->host_display = wl_display_connect(NULL);
+    if (!nb->host_display) {
+        fprintf(stderr, "[scrollwm] failed to connect to host Wayland display (is WAYLAND_DISPLAY set?)\n");
+        free(nb);
+        return NULL;
+    }
+
+    nb->host_registry = wl_display_get_registry(nb->host_display);
+    wl_registry_add_listener(nb->host_registry, &host_registry_listener, nb);
+    wl_display_roundtrip(nb->host_display);
+
+    if (!nb->host_compositor || !nb->host_wm_base) {
+        fprintf(stderr, "[scrollwm] host compositor missing wl_compositor or xdg_wm_base\n");
+        nested_destroy(&nb->base);
+        return NULL;
+    }
+
+    nb->host_surface = wl_compositor_create_surface(nb->host_compositor);
+    nb->host_xdg_surface = xdg_wm_base_get_xdg_surface(nb->host_wm_base, nb->host_surface);
+    xdg_surface_add_listener(nb->host_xdg_surface, &host_xdg_surface_listener, nb);
+
+    nb->host_toplevel = xdg_surface_get_toplevel(nb->host_xdg_surface);
+    xdg_toplevel_add_listener(nb->host_toplevel, &host_toplevel_listener, nb);
+    xdg_toplevel_set_title(nb->host_toplevel, "scrollwm (Vulkan nested)");
+    xdg_toplevel_set_app_id(nb->host_toplevel, "scrollwm");
+
+    wl_surface_commit(nb->host_surface);
+    wl_display_roundtrip(nb->host_display);
+
+    int host_fd = wl_display_get_fd(nb->host_display);
+    nb->host_event_src = wl_event_loop_add_fd(s->loop, host_fd, WL_EVENT_READABLE,
+                                              on_host_display_event, nb);
+    return &nb->base;
+}
