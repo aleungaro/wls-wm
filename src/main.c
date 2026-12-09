@@ -6,6 +6,62 @@
 #include <string.h>
 #include <unistd.h>
 
+static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg) {
+    if (strcmp(act, "focus-workspace") == 0) {
+        if (!arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || idx < 0 || idx > 64) return false;
+        if (!swm_layout_focus_workspace(&s->layout, (int)idx)) return false;
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        return true;
+    }
+    if (strcmp(act, "focus-column") == 0) {
+        if (!arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || idx < 0 || idx > 256) return false;
+        if (!swm_layout_focus_column(&s->layout, (int)idx)) return false;
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        return true;
+    }
+
+    enum swm_action_type type = SWM_ACT_NONE;
+    if (strcmp(act, "focus-left") == 0)                 type = SWM_ACT_FOCUS_LEFT;
+    else if (strcmp(act, "focus-right") == 0)           type = SWM_ACT_FOCUS_RIGHT;
+    else if (strcmp(act, "focus-up") == 0)              type = SWM_ACT_FOCUS_UP;
+    else if (strcmp(act, "focus-down") == 0)            type = SWM_ACT_FOCUS_DOWN;
+    else if (strcmp(act, "workspace-up") == 0)          type = SWM_ACT_WORKSPACE_UP;
+    else if (strcmp(act, "workspace-down") == 0)        type = SWM_ACT_WORKSPACE_DOWN;
+    else if (strcmp(act, "move-left") == 0)             type = SWM_ACT_MOVE_LEFT;
+    else if (strcmp(act, "move-right") == 0)            type = SWM_ACT_MOVE_RIGHT;
+    else if (strcmp(act, "move-workspace-up") == 0)     type = SWM_ACT_MOVE_WS_UP;
+    else if (strcmp(act, "move-workspace-down") == 0)   type = SWM_ACT_MOVE_WS_DOWN;
+    else if (strcmp(act, "consume-window") == 0)        type = SWM_ACT_CONSUME_WINDOW;
+    else if (strcmp(act, "expel-window") == 0)          type = SWM_ACT_EXPEL_WINDOW;
+    else if (strcmp(act, "cycle-width") == 0)           type = SWM_ACT_CYCLE_WIDTH;
+    else if (strcmp(act, "maximize-column") == 0 ||
+             strcmp(act, "toggle-maximize") == 0)       type = SWM_ACT_MAXIMIZE_COLUMN;
+    else if (strcmp(act, "toggle-fullscreen") == 0 ||
+             strcmp(act, "fullscreen") == 0)            type = SWM_ACT_TOGGLE_FULLSCREEN;
+    else if (strcmp(act, "resize-grow") == 0)           type = SWM_ACT_RESIZE_GROW;
+    else if (strcmp(act, "resize-shrink") == 0)         type = SWM_ACT_RESIZE_SHRINK;
+    else if (strcmp(act, "center-column") == 0)         type = SWM_ACT_CENTER_COLUMN;
+    else if (strcmp(act, "toggle-floating") == 0)       type = SWM_ACT_TOGGLE_FLOATING;
+    else if (strcmp(act, "toggle-sticky") == 0)         type = SWM_ACT_TOGGLE_STICKY;
+    else if (strcmp(act, "toggle-overview") == 0)       type = SWM_ACT_TOGGLE_OVERVIEW;
+    else if (strcmp(act, "close") == 0)                 type = SWM_ACT_CLOSE;
+    else if (strcmp(act, "show-hotkeys") == 0)          type = SWM_ACT_SHOW_HOTKEYS;
+    else if (strcmp(act, "reload-config") == 0)         type = SWM_ACT_RELOAD_CONFIG;
+    else if (strcmp(act, "quit") == 0)                  type = SWM_ACT_QUIT;
+    else return false; /* Raw shell 'spawn' is intentionally disallowed over IPC */
+
+    swm_execute_action(s, type, NULL);
+    return true;
+}
+
 static int on_edge_timer(void *data) {
     struct swm_server *s = data;
     if (!s->running || s->show_hotkeys || s->active_edge == SWM_EDGE_NONE || s->edge_fired) {
@@ -138,6 +194,9 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     if (s->socket_name) {
         setenv("WAYLAND_DISPLAY", s->socket_name, 1);
     }
+    if (s->ipc_socket_path) {
+        setenv("SCROLLWM_SOCKET", s->ipc_socket_path, 1);
+    }
     unsetenv("DISPLAY");
 
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
@@ -250,22 +309,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (swm_ipc_init(&server, NULL, on_ipc_action)) {
+        setenv("SCROLLWM_SOCKET", server.ipc_socket_path, 1);
+    }
+
     struct wl_event_source *sigint = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, &server);
     struct wl_event_source *sigterm = wl_event_loop_add_signal(server.loop, SIGTERM, on_signal, &server);
     server.frame_timer = wl_event_loop_add_timer(server.loop, on_frame_timer, &server);
     server.edge_timer = wl_event_loop_add_timer(server.loop, on_edge_timer, &server);
 
     fprintf(stderr,
-            "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, config=%s)\n",
+            "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)\n",
             server.socket_name,
             use_drm ? "DRM/KMS" : "nested",
             width, height, server.config.output_hz,
             (server.config.mod_mask == SWM_MOD_SUPER) ? "Super" : "Alt",
+            server.ipc_socket_path ? server.ipc_socket_path : "disabled",
             server.config.path ? server.config.path : "built-in defaults");
 
     swm_schedule_redraw(&server);
     wl_display_run(server.display);
 
+    swm_ipc_finish(&server);
     wl_event_source_remove(server.edge_timer);
     wl_event_source_remove(server.frame_timer);
     wl_event_source_remove(sigint);

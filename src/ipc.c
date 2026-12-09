@@ -1,0 +1,523 @@
+#define _GNU_SOURCE
+#include "server.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define SWM_MAX_IPC_CLIENTS  32
+#define SWM_IPC_BUF_CAP      4096
+#define SWM_IPC_STATE_CAP    8192
+#define SWM_IPC_MAX_FAILS    8
+
+struct swm_ipc_client {
+    struct swm_ipc *ipc;
+    int fd;
+    struct wl_event_source *ev;
+    bool subscribed;
+    int send_fails;
+    char in_buf[SWM_IPC_BUF_CAP];
+    size_t in_len;
+};
+
+struct swm_ipc {
+    struct swm_server *server;
+    int listen_fd;
+    struct wl_event_source *listen_ev;
+    struct wl_event_source *idle_ev;
+    char socket_path[108]; /* Matches sun_path limit */
+    swm_ipc_action_fn on_action;
+
+    bool dirty;
+    char last_state[SWM_IPC_STATE_CAP];
+    struct swm_ipc_client *clients[SWM_MAX_IPC_CLIENTS];
+};
+
+/* ---------- Safe Zero-Dep JSON Builder ---------- */
+
+struct json_buf {
+    char *data;
+    size_t cap;
+    size_t len;
+};
+
+static void jb_append(struct json_buf *jb, const char *s) {
+    if (!s || jb->len + 1 >= jb->cap) return;
+    while (*s && jb->len + 1 < jb->cap) {
+        jb->data[jb->len++] = *s++;
+    }
+    jb->data[jb->len] = '\0';
+}
+
+static void jb_append_int(struct json_buf *jb, int v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%d", v);
+    jb_append(jb, tmp);
+}
+
+static void jb_append_double2(struct json_buf *jb, double v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%.2f", v);
+    jb_append(jb, tmp);
+}
+
+static void jb_append_bool(struct json_buf *jb, bool b) {
+    jb_append(jb, b ? "true" : "false");
+}
+
+static void jb_append_str(struct json_buf *jb, const char *s) {
+    jb_append(jb, "\"");
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p && jb->len + 7 < jb->cap; p++) {
+            unsigned char c = *p;
+            if (c == '"')       jb_append(jb, "\\\"");
+            else if (c == '\\') jb_append(jb, "\\\\");
+            else if (c == '\b') jb_append(jb, "\\b");
+            else if (c == '\f') jb_append(jb, "\\f");
+            else if (c == '\n') jb_append(jb, "\\n");
+            else if (c == '\r') jb_append(jb, "\\r");
+            else if (c == '\t') jb_append(jb, "\\t");
+            else if (c < 0x20u) {
+                char esc[8];
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                jb_append(jb, esc);
+            } else {
+                jb->data[jb->len++] = (char)c;
+                jb->data[jb->len] = '\0';
+            }
+        }
+    }
+    jb_append(jb, "\"");
+}
+
+static int column_index_of(const struct swm_workspace *ws, const struct swm_column *target) {
+    if (!ws || !target) return -1;
+    int idx = 0;
+    const struct swm_column *col;
+    wl_list_for_each(col, &ws->columns, link) {
+        if (col == target) return idx;
+        idx++;
+    }
+    return -1;
+}
+
+size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
+    if (!s || !buf || cap < 4) return 0;
+    buf[0] = '\0';
+    struct json_buf jb = { .data = buf, .cap = cap - 1, .len = 0 };
+
+    const struct swm_layout *l = &s->layout;
+    double sc = l->scale > 0.0 ? l->scale : 1.0;
+    int out_w = (int)(l->viewport_w * sc + 0.5);
+    int out_h = (int)(l->viewport_h * sc + 0.5);
+    int hz = s->config.output_hz > 0 ? s->config.output_hz : 60;
+    bool is_drm = (s->backend && s->backend->is_drm);
+    const struct swm_view *foc = swm_layout_focused_view(l);
+    const struct swm_view *fs = swm_layout_fullscreen_view(l);
+
+    jb_append(&jb, "{\"type\":\"state\",\"output\":{\"width\":");
+    jb_append_int(&jb, out_w);
+    jb_append(&jb, ",\"height\":");
+    jb_append_int(&jb, out_h);
+    jb_append(&jb, ",\"scale\":");
+    jb_append_double2(&jb, sc);
+    jb_append(&jb, ",\"hz\":");
+    jb_append_int(&jb, hz);
+    jb_append(&jb, ",\"drm\":");
+    jb_append_bool(&jb, is_drm);
+    jb_append(&jb, "},\"overview\":");
+    jb_append_bool(&jb, l->overview_active);
+    jb_append(&jb, ",\"fullscreen\":");
+    jb_append_bool(&jb, fs != NULL);
+    jb_append(&jb, ",\"workspace_index\":");
+    jb_append_int(&jb, l->active_ws ? l->active_ws->index : 0);
+    jb_append(&jb, ",\"workspace_count\":");
+    jb_append_int(&jb, l->workspace_count);
+
+    if (foc) {
+        bool is_max = foc->floating
+            ? foc->float_maximized
+            : (foc->column && foc->column->maximized);
+        int col_idx = (foc->column && foc->column->ws)
+            ? column_index_of(foc->column->ws, foc->column) : -1;
+
+        jb_append(&jb, ",\"focused\":{\"app_id\":");
+        jb_append_str(&jb, foc->app_id ? foc->app_id : "");
+        jb_append(&jb, ",\"title\":");
+        jb_append_str(&jb, foc->title ? foc->title : "");
+        jb_append(&jb, ",\"floating\":");
+        jb_append_bool(&jb, foc->floating);
+        jb_append(&jb, ",\"sticky\":");
+        jb_append_bool(&jb, foc->sticky);
+        jb_append(&jb, ",\"fullscreen\":");
+        jb_append_bool(&jb, foc->fullscreen);
+        jb_append(&jb, ",\"maximized\":");
+        jb_append_bool(&jb, is_max);
+        jb_append(&jb, ",\"column\":");
+        jb_append_int(&jb, col_idx);
+        jb_append(&jb, "}");
+    } else {
+        jb_append(&jb, ",\"focused\":null");
+    }
+
+    jb_append(&jb, ",\"workspaces\":[");
+    bool first = true;
+    const struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        if (!first) jb_append(&jb, ",");
+        first = false;
+        int fcol = (ws->focused && ws->focused->column)
+            ? column_index_of(ws, ws->focused->column) : -1;
+        jb_append(&jb, "{\"index\":");
+        jb_append_int(&jb, ws->index);
+        jb_append(&jb, ",\"active\":");
+        jb_append_bool(&jb, ws == l->active_ws);
+        jb_append(&jb, ",\"columns\":");
+        jb_append_int(&jb, ws->column_count);
+        jb_append(&jb, ",\"focused_column\":");
+        jb_append_int(&jb, fcol);
+        jb_append(&jb, "}");
+    }
+    jb_append(&jb, "]}\n");
+    return jb.len;
+}
+
+/* ---------- Client Transport ---------- */
+
+static void ipc_close_client(struct swm_ipc_client *c) {
+    if (!c) return;
+    struct swm_ipc *ipc = c->ipc;
+    for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+        if (ipc->clients[i] == c) {
+            ipc->clients[i] = NULL;
+            break;
+        }
+    }
+    if (c->ev) wl_event_source_remove(c->ev);
+    if (c->fd >= 0) close(c->fd);
+    free(c);
+}
+
+static bool ipc_send_raw(struct swm_ipc_client *c, const char *data, size_t len) {
+    if (!c || c->fd < 0 || len == 0) return false;
+    ssize_t n = send(c->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n == (ssize_t)len) {
+        c->send_fails = 0;
+        return true;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        c->send_fails++;
+        return c->send_fails < SWM_IPC_MAX_FAILS;
+    }
+    return false;
+}
+
+static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
+    struct swm_ipc *ipc = c->ipc;
+    while (*line && isspace((unsigned char)*line)) line++;
+    size_t len = strlen(line);
+    while (len > 0 && isspace((unsigned char)line[len - 1])) {
+        line[--len] = '\0';
+    }
+    if (len == 0) return;
+
+    if (strcmp(line, "get-state") == 0) {
+        char state[SWM_IPC_STATE_CAP];
+        size_t slen = swm_ipc_format_state(ipc->server, state, sizeof(state));
+        if (!ipc_send_raw(c, state, slen)) {
+            ipc_close_client(c);
+        }
+        return;
+    }
+
+    if (strcmp(line, "subscribe") == 0) {
+        c->subscribed = true;
+        char state[SWM_IPC_STATE_CAP];
+        size_t slen = swm_ipc_format_state(ipc->server, state, sizeof(state));
+        if (!ipc_send_raw(c, state, slen)) {
+            ipc_close_client(c);
+        }
+        return;
+    }
+
+    if (strncmp(line, "action ", 7) == 0) {
+        char *act = line + 7;
+        while (*act && isspace((unsigned char)*act)) act++;
+        char *arg = NULL;
+        char *sp = act;
+        while (*sp && !isspace((unsigned char)*sp)) sp++;
+        if (*sp) {
+            *sp = '\0';
+            arg = sp + 1;
+            while (*arg && isspace((unsigned char)*arg)) arg++;
+            if (*arg == '\0') arg = NULL;
+        }
+
+        bool ok = false;
+        if (ipc->on_action && *act != '\0') {
+            ok = ipc->on_action(ipc->server, act, arg);
+        }
+        const char *resp = ok ? "{\"ok\":true}\n"
+                              : "{\"ok\":false,\"error\":\"unknown or disallowed action\"}\n";
+        if (!ipc_send_raw(c, resp, strlen(resp))) {
+            ipc_close_client(c);
+        }
+        if (ok) {
+            swm_ipc_mark_dirty(ipc->server);
+        }
+        return;
+    }
+
+    const char *err = "{\"ok\":false,\"error\":\"unknown command\"}\n";
+    if (!ipc_send_raw(c, err, strlen(err))) {
+        ipc_close_client(c);
+    }
+}
+
+static int on_ipc_client_event(int fd, uint32_t mask, void *data) {
+    struct swm_ipc_client *c = data;
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        ipc_close_client(c);
+        return 0;
+    }
+    if (!(mask & WL_EVENT_READABLE)) return 0;
+
+    for (;;) {
+        size_t avail = sizeof(c->in_buf) - 1 - c->in_len;
+        if (avail == 0) {
+            /* Oversized line without newline — disconnect misbehaving client */
+            ipc_close_client(c);
+            return 0;
+        }
+        ssize_t n = recv(fd, c->in_buf + c->in_len, avail, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            ipc_close_client(c);
+            return 0;
+        }
+        if (n == 0) {
+            ipc_close_client(c);
+            return 0;
+        }
+        c->in_len += (size_t)n;
+        c->in_buf[c->in_len] = '\0';
+
+        char *nl;
+        while ((nl = memchr(c->in_buf, '\n', c->in_len)) != NULL) {
+            *nl = '\0';
+            size_t consumed = (size_t)(nl - c->in_buf) + 1;
+            char line_copy[SWM_IPC_BUF_CAP];
+            snprintf(line_copy, sizeof(line_copy), "%s", c->in_buf);
+
+            size_t rem = c->in_len - consumed;
+            if (rem > 0) {
+                memmove(c->in_buf, c->in_buf + consumed, rem);
+            }
+            c->in_len = rem;
+            c->in_buf[c->in_len] = '\0';
+
+            /* Client may close inside ipc_handle_line */
+            struct swm_ipc *ipc = c->ipc;
+            ipc_handle_line(c, line_copy);
+            bool still_alive = false;
+            for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+                if (ipc->clients[i] == c) {
+                    still_alive = true;
+                    break;
+                }
+            }
+            if (!still_alive) return 0;
+        }
+    }
+    return 0;
+}
+
+static int on_ipc_accept(int fd, uint32_t mask, void *data) {
+    struct swm_ipc *ipc = data;
+    (void)mask;
+
+    for (;;) {
+        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            break;
+        }
+
+        /* Defense-in-depth: verify peer UID matches compositor effective UID */
+        struct ucred cred;
+        socklen_t clen = sizeof(cred);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+            cred.uid != geteuid()) {
+            close(cfd);
+            continue;
+        }
+
+        int slot = -1;
+        for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+            if (!ipc->clients[i]) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            close(cfd);
+            continue;
+        }
+
+        struct swm_ipc_client *c = calloc(1, sizeof(*c));
+        if (!c) {
+            close(cfd);
+            continue;
+        }
+        c->ipc = ipc;
+        c->fd = cfd;
+        c->ev = wl_event_loop_add_fd(ipc->server->loop, cfd, WL_EVENT_READABLE,
+                                     on_ipc_client_event, c);
+        if (!c->ev) {
+            close(cfd);
+            free(c);
+            continue;
+        }
+        ipc->clients[slot] = c;
+    }
+    return 0;
+}
+
+static void on_ipc_idle_flush(void *data) {
+    struct swm_ipc *ipc = data;
+    ipc->idle_ev = NULL;
+    swm_ipc_flush(ipc->server);
+}
+
+void swm_ipc_mark_dirty(struct swm_server *s) {
+    if (!s || !s->ipc) return;
+    s->ipc->dirty = true;
+    if (s->loop && !s->ipc->idle_ev) {
+        s->ipc->idle_ev = wl_event_loop_add_idle(s->loop, on_ipc_idle_flush, s->ipc);
+    }
+}
+
+void swm_ipc_flush(struct swm_server *s) {
+    if (!s || !s->ipc || !s->ipc->dirty) return;
+    struct swm_ipc *ipc = s->ipc;
+    ipc->dirty = false;
+
+    bool any_sub = false;
+    for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+        if (ipc->clients[i] && ipc->clients[i]->subscribed) {
+            any_sub = true;
+            break;
+        }
+    }
+    if (!any_sub) return;
+
+    char state[SWM_IPC_STATE_CAP];
+    size_t slen = swm_ipc_format_state(s, state, sizeof(state));
+    if (slen == 0 || strcmp(state, ipc->last_state) == 0) {
+        return; /* Deduplicate identical state snapshots */
+    }
+    memcpy(ipc->last_state, state, slen + 1);
+
+    for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+        struct swm_ipc_client *c = ipc->clients[i];
+        if (c && c->subscribed) {
+            if (!ipc_send_raw(c, state, slen)) {
+                ipc_close_client(c);
+            }
+        }
+    }
+}
+
+bool swm_ipc_init(struct swm_server *s, const char *override_path, swm_ipc_action_fn on_action) {
+    if (!s || !s->loop) return false;
+
+    struct swm_ipc *ipc = calloc(1, sizeof(*ipc));
+    if (!ipc) return false;
+    ipc->server = s;
+    ipc->listen_fd = -1;
+    ipc->on_action = on_action;
+
+    if (override_path && override_path[0] != '\0') {
+        snprintf(ipc->socket_path, sizeof(ipc->socket_path), "%s", override_path);
+    } else {
+        const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+        const char *wd = s->socket_name ? s->socket_name : "scrollwm";
+        if (xdg_rt && xdg_rt[0] != '\0') {
+            snprintf(ipc->socket_path, sizeof(ipc->socket_path),
+                     "%s/scrollwm-%s.sock", xdg_rt, wd);
+        } else {
+            snprintf(ipc->socket_path, sizeof(ipc->socket_path),
+                     "/tmp/scrollwm-%u-%s.sock", (unsigned)geteuid(), wd);
+        }
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        free(ipc);
+        return false;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(ipc->socket_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        free(ipc);
+        return false;
+    }
+    memcpy(addr.sun_path, ipc->socket_path, strlen(ipc->socket_path) + 1);
+
+    unlink(ipc->socket_path);
+    mode_t old_umask = umask(0077);
+    int bret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old_umask);
+    if (bret < 0) {
+        fprintf(stderr, "[ipc] bind(%s) failed: %s\n", ipc->socket_path, strerror(errno));
+        close(fd);
+        free(ipc);
+        return false;
+    }
+    chmod(ipc->socket_path, 0600);
+
+    if (listen(fd, 16) < 0) {
+        unlink(ipc->socket_path);
+        close(fd);
+        free(ipc);
+        return false;
+    }
+
+    ipc->listen_fd = fd;
+    ipc->listen_ev = wl_event_loop_add_fd(s->loop, fd, WL_EVENT_READABLE, on_ipc_accept, ipc);
+    if (!ipc->listen_ev) {
+        unlink(ipc->socket_path);
+        close(fd);
+        free(ipc);
+        return false;
+    }
+
+    s->ipc = ipc;
+    s->ipc_socket_path = ipc->socket_path;
+    return true;
+}
+
+void swm_ipc_finish(struct swm_server *s) {
+    if (!s || !s->ipc) return;
+    struct swm_ipc *ipc = s->ipc;
+    if (ipc->idle_ev) wl_event_source_remove(ipc->idle_ev);
+    for (int i = 0; i < SWM_MAX_IPC_CLIENTS; i++) {
+        if (ipc->clients[i]) ipc_close_client(ipc->clients[i]);
+    }
+    if (ipc->listen_ev) wl_event_source_remove(ipc->listen_ev);
+    if (ipc->listen_fd >= 0) close(ipc->listen_fd);
+    if (ipc->socket_path[0] != '\0') unlink(ipc->socket_path);
+    free(ipc);
+    s->ipc = NULL;
+    s->ipc_socket_path = NULL;
+}

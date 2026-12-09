@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Minimal stub for overlay.c unit tests */
@@ -486,6 +489,119 @@ static void test_v04_drm_config_and_mod_auto(void) {
     printf("[PASS] v0.4 DRM/KMS config (backend, output, vrr, direct_scanout, libinput, mod=auto)\n");
 }
 
+static bool test_ipc_action_cb(struct swm_server *s, const char *act, const char *arg) {
+    if (strcmp(act, "focus-column") == 0 && arg) {
+        return swm_layout_focus_column(&s->layout, atoi(arg));
+    }
+    if (strcmp(act, "focus-workspace") == 0 && arg) {
+        return swm_layout_focus_workspace(&s->layout, atoi(arg));
+    }
+    return false;
+}
+
+static void test_v05_ipc_socket_and_json(void) {
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.display = wl_display_create();
+    assert(s.display != NULL);
+    s.loop = wl_display_get_event_loop(s.display);
+    swm_config_init_defaults(&s.config);
+    swm_layout_init(&s.layout, 1920.0, 1080.0, 1.0);
+
+    struct swm_view v0 = { .app_id = "alacritty", .title = "shell \"1\" \\ \n\x01" };
+    struct swm_view v1 = { .app_id = "firefox",   .title = "Docs" };
+    swm_layout_add_view(&s.layout, &v0);
+    swm_layout_add_view(&s.layout, &v1);
+
+    /* JSON escaping & truncation safety on tiny buffer */
+    char tiny[24];
+    swm_ipc_format_state(&s, tiny, sizeof(tiny));
+    assert(strlen(tiny) < sizeof(tiny));
+
+    /* Live Unix domain socket server with 0600 permissions */
+    const char *sock_path = "/tmp/scrollwm_ipc_test.sock";
+    unlink(sock_path);
+    assert(swm_ipc_init(&s, sock_path, test_ipc_action_cb));
+
+    struct stat st;
+    assert(stat(sock_path, &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    /* Connect subscriber client */
+    int sub_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(sub_fd >= 0);
+    assert(connect(sub_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(write(sub_fd, "subscribe\n", 10) == 10);
+
+    /* Connect command client */
+    int cmd_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(cmd_fd >= 0);
+    assert(connect(cmd_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(write(cmd_fd, "get-state\n", 10) == 10);
+
+    for (int i = 0; i < 4; i++) {
+        wl_event_loop_dispatch(s.loop, 10);
+    }
+
+    char buf[4096];
+    ssize_t n = read(cmd_fd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"app_id\":\"firefox\"") != NULL);
+    assert(strstr(buf, "\"columns\":2") != NULL);
+    assert(strstr(buf, "\"focused_column\":1") != NULL);
+
+    /* Drain initial subscribe snapshot */
+    n = read(sub_fd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"focused_column\":1") != NULL);
+
+    /* Disallowed raw spawn over IPC must be rejected */
+    assert(write(cmd_fd, "action spawn sh\n", 16) == 16);
+    wl_event_loop_dispatch(s.loop, 10);
+    n = read(cmd_fd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"ok\":false") != NULL);
+
+    /* Valid action focus-column 0 updates state & pushes live event to subscriber */
+    assert(write(cmd_fd, "action focus-column 0\n", 22) == 22);
+    for (int i = 0; i < 4; i++) {
+        wl_event_loop_dispatch(s.loop, 10);
+    }
+    n = read(cmd_fd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"ok\":true") != NULL);
+
+    n = read(sub_fd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"focused_column\":0") != NULL);
+    assert(strstr(buf, "shell \\\"1\\\" \\\\ \\n\\u0001") != NULL);
+
+    /* Direct focus-workspace helper */
+    assert(swm_layout_focus_workspace(&s.layout, 1));
+    assert(s.layout.active_ws->index == 1);
+    assert(swm_layout_focus_workspace(&s.layout, 0));
+    assert(s.layout.active_ws->index == 0);
+
+    close(cmd_fd);
+    close(sub_fd);
+    swm_ipc_finish(&s);
+    assert(access(sock_path, F_OK) != 0); /* Socket cleanly unlinked */
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    wl_display_destroy(s.display);
+    printf("[PASS] v0.5 Unix socket IPC (0600, JSON escape, subscribe stream, focus-column/ws)\n");
+}
+
 static void test_overlay_truncation_safety(void) {
     struct swm_keybind b = {
         .mods = SWM_MOD_SUPER | SWM_MOD_ALT | SWM_MOD_CTRL | SWM_MOD_SHIFT,
@@ -512,7 +628,8 @@ int main(void) {
     test_maximize_fullscreen_and_resize();
     test_remember_rule_workspace_uaf_regression();
     test_v04_drm_config_and_mod_auto();
+    test_v05_ipc_socket_and_json();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.4 tests passed!\n");
+    printf("All scrollwm v0.5 tests passed!\n");
     return 0;
 }

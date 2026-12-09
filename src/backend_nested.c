@@ -204,6 +204,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     default:
         break;
     }
+    swm_ipc_mark_dirty(s);
 }
 
 static bool is_modifier_sym(xkb_keysym_t sym) {

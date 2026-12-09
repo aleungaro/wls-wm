@@ -18,6 +18,7 @@ struct swm_workspace;
 struct swm_vk;
 struct swm_vk_texture;
 struct swm_backend;
+struct swm_ipc;
 
 /* ---------- Timing ---------- */
 
@@ -298,6 +299,8 @@ void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *
 void swm_layout_focus_dir(struct swm_layout *l, int dir);
 void swm_layout_focus_vert(struct swm_layout *l, int dir);
 void swm_layout_switch_workspace(struct swm_layout *l, int dir);
+bool swm_layout_focus_workspace(struct swm_layout *l, int index);
+bool swm_layout_focus_column(struct swm_layout *l, int index);
 void swm_layout_move_column(struct swm_layout *l, int dir);
 void swm_layout_move_to_workspace(struct swm_layout *l, int dir);
 void swm_layout_consume_window(struct swm_layout *l);
@@ -579,6 +582,8 @@ struct swm_server {
     struct swm_layout layout;
     struct swm_backend *backend;
     struct swm_vk *vk;
+    struct swm_ipc *ipc;
+    char *ipc_socket_path;
 
     /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
@@ -665,6 +670,14 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
 void swm_overlay_rebuild(struct swm_server *s);
 void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t key_sz,
                              char *act_buf, size_t act_sz);
+
+/* ipc.c (Unix domain socket NDJSON IPC for bars & scrollwm-msg) */
+typedef bool (*swm_ipc_action_fn)(struct swm_server *s, const char *action, const char *arg);
+bool swm_ipc_init(struct swm_server *s, const char *override_path, swm_ipc_action_fn on_action);
+void swm_ipc_finish(struct swm_server *s);
+void swm_ipc_mark_dirty(struct swm_server *s);
+void swm_ipc_flush(struct swm_server *s);
+size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
 
 /* main.c */
 void swm_schedule_redraw(struct swm_server *s);

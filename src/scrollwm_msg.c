@@ -1,0 +1,142 @@
+#define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static void print_usage(void) {
+    fprintf(stderr,
+            "Usage: scrollwm-msg [-s <socket>] <command> [args...]\n"
+            "Commands:\n"
+            "  get-state                  Print live compositor JSON state\n"
+            "  subscribe                  Stream NDJSON state updates as they happen\n"
+            "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1)\n");
+}
+
+static bool find_socket_path(char *out, size_t cap) {
+    const char *env = getenv("SCROLLWM_SOCKET");
+    if (env && env[0] != '\0') {
+        snprintf(out, cap, "%s", env);
+        return true;
+    }
+
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    const char *dir_path = (xdg && xdg[0] != '\0') ? xdg : "/tmp";
+    DIR *dir = opendir(dir_path);
+    if (!dir) return false;
+
+    struct dirent *ent;
+    bool found = false;
+    while ((ent = readdir(dir)) != NULL) {
+        size_t n = strlen(ent->d_name);
+        if (strncmp(ent->d_name, "scrollwm-", 9) == 0 && n > 14 &&
+            strcmp(ent->d_name + n - 5, ".sock") == 0) {
+            snprintf(out, cap, "%s/%s", dir_path, ent->d_name);
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+int main(int argc, char **argv) {
+    const char *sock_override = NULL;
+    int argi = 1;
+
+    while (argi < argc) {
+        if ((strcmp(argv[argi], "-s") == 0 || strcmp(argv[argi], "--socket") == 0) &&
+            argi + 1 < argc) {
+            sock_override = argv[argi + 1];
+            argi += 2;
+        } else if (strcmp(argv[argi], "-h") == 0 || strcmp(argv[argi], "--help") == 0) {
+            print_usage();
+            return 0;
+        } else {
+            break;
+        }
+    }
+
+    if (argi >= argc) {
+        print_usage();
+        return 1;
+    }
+
+    char sock_path[256];
+    if (sock_override) {
+        snprintf(sock_path, sizeof(sock_path), "%s", sock_override);
+    } else if (!find_socket_path(sock_path, sizeof(sock_path))) {
+        fprintf(stderr, "scrollwm-msg: no scrollwm socket found (set SCROLLWM_SOCKET)\n");
+        return 1;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "scrollwm-msg: socket path too long\n");
+        close(fd);
+        return 1;
+    }
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "scrollwm-msg: connect(%s): %s\n", sock_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    /* Join command arguments into a single newline-terminated IPC line */
+    char cmd[1024];
+    size_t pos = 0;
+    for (int i = argi; i < argc; i++) {
+        if (i > argi && pos + 1 < sizeof(cmd)) cmd[pos++] = ' ';
+        int n = snprintf(cmd + pos, sizeof(cmd) - pos, "%s", argv[i]);
+        if (n < 0 || pos + (size_t)n >= sizeof(cmd) - 2) {
+            fprintf(stderr, "scrollwm-msg: command too long\n");
+            close(fd);
+            return 1;
+        }
+        pos += (size_t)n;
+    }
+    cmd[pos++] = '\n';
+    cmd[pos] = '\0';
+
+    if (write(fd, cmd, pos) != (ssize_t)pos) {
+        perror("write");
+        close(fd);
+        return 1;
+    }
+
+    bool streaming = (strcmp(argv[argi], "subscribe") == 0);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            perror("read");
+            close(fd);
+            return 1;
+        }
+        if (n == 0) break;
+        if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) break;
+        fflush(stdout);
+        if (!streaming && memchr(buf, '\n', (size_t)n) != NULL) {
+            break;
+        }
+    }
+
+    close(fd);
+    return 0;
+}

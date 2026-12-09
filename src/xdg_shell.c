@@ -131,6 +131,7 @@ static void toplevel_resource_destroy(struct wl_resource *res) {
     }
 
     view->xdg_toplevel = NULL;
+    swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 }
 
@@ -143,11 +144,13 @@ static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const
     struct swm_view *view = wl_resource_get_user_data(r);
     free(view->title);
     view->title = title ? strdup(title) : NULL;
+    if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *app_id) {
     struct swm_view *view = wl_resource_get_user_data(r);
     free(view->app_id);
     view->app_id = app_id ? strdup(app_id) : NULL;
+    if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r,
                                       struct wl_resource *seat, uint32_t serial,
@@ -164,6 +167,7 @@ static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
     if (!view || !view->server) return;
     swm_layout_set_view_maximized(&view->server->layout, view, true);
     swm_configure_all_views(view->server);
+    swm_ipc_mark_dirty(view->server);
     swm_schedule_redraw(view->server);
 }
 static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r) {
@@ -172,6 +176,7 @@ static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r)
     if (!view || !view->server) return;
     swm_layout_set_view_maximized(&view->server->layout, view, false);
     swm_configure_all_views(view->server);
+    swm_ipc_mark_dirty(view->server);
     swm_schedule_redraw(view->server);
 }
 static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
@@ -181,6 +186,7 @@ static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
     if (!view || !view->server) return;
     swm_layout_set_fullscreen(&view->server->layout, view, true);
     swm_configure_all_views(view->server);
+    swm_ipc_mark_dirty(view->server);
     swm_schedule_redraw(view->server);
 }
 static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r) {
@@ -189,6 +195,7 @@ static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r
     if (!view || !view->server) return;
     swm_layout_set_fullscreen(&view->server->layout, view, false);
     swm_configure_all_views(view->server);
+    swm_ipc_mark_dirty(view->server);
     swm_schedule_redraw(view->server);
 }
 static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {}

@@ -46,6 +46,7 @@ CORE_SRCS := \
 	$(SRC)/layer_shell.c \
 	$(SRC)/protocols_ext.c \
 	$(SRC)/dmabuf.c \
+	$(SRC)/ipc.c \
 	$(SRC)/backend_nested.c \
 	$(SRC)/backend_drm.c
 
@@ -58,7 +59,7 @@ PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
 .PHONY: all clean test check-core
 
-all: $(BUILD)/scrollwm
+all: $(BUILD)/scrollwm $(BUILD)/scrollwm-msg
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -129,13 +130,16 @@ $(BUILD)/%-protocol.o: $(BUILD)/%-protocol.c | $(BUILD)
 $(BUILD)/scrollwm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
 	$(CC) $^ $(LDFLAGS) -o $@
 
+$(BUILD)/scrollwm-msg: $(SRC)/scrollwm_msg.c | $(BUILD)
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L $< -o $@
+
 # Verify all non-Vulkan C objects + protocol glue + shaders compile cleanly
 check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
 	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
 
-# Unit tests for layout engine, spring physics, config parser, and overlay formatting
-$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c -lwayland-server -lxkbcommon -lm -o $@
+# Unit tests for layout engine, spring physics, config parser, overlay, and IPC
+$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c -lwayland-server -lxkbcommon -lm -o $@
 
 test: $(BUILD)/test_core
 	./$(BUILD)/test_core

@@ -334,6 +334,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             swm_layout_apply_view_rules(&s->layout, &s->config, view);
             swm_configure_all_views(s);
             swm_seat_set_keyboard_focus(s, view);
+            swm_ipc_mark_dirty(s);
         } else if (!surf->current_buffer && view->mapped) {
             view->mapped = false;
             if (s->drag_view == view) {
@@ -343,6 +344,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             swm_layout_remove_view(&s->layout, view);
             swm_configure_all_views(s);
             swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+            swm_ipc_mark_dirty(s);
         }
     }
 
@@ -669,6 +671,7 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
     if (!s->layer_kb_focus && view && view->surface) {
         send_kb_enter_surface(s, view->surface->resource);
     }
+    swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 }
 

@@ -661,6 +661,47 @@ void swm_layout_switch_workspace(struct swm_layout *l, int dir) {
     ensure_ws_focused_visible(l, l->active_ws);
 }
 
+bool swm_layout_focus_workspace(struct swm_layout *l, int index) {
+    if (!l || index < 0) return false;
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        if (ws->index == index) {
+            if (l->active_ws == ws) return true;
+            l->active_ws = ws;
+            if (l->focused_floating && !l->focused_floating->sticky &&
+                l->focused_floating->float_ws != l->active_ws) {
+                l->focused_floating = NULL;
+            }
+            maintain_dynamic_workspaces(l);
+            trigger_minimap(l);
+            ensure_ws_focused_visible(l, l->active_ws);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool swm_layout_focus_column(struct swm_layout *l, int index) {
+    if (!l || !l->active_ws || index < 0) return false;
+    struct swm_workspace *ws = l->active_ws;
+    int i = 0;
+    struct swm_column *col;
+    wl_list_for_each(col, &ws->columns, link) {
+        if (i == index) {
+            if (!wl_list_empty(&col->views)) {
+                struct swm_view *v = wl_container_of(col->views.next, v, link);
+                l->focused_floating = NULL;
+                ws->focused = v;
+                ensure_ws_focused_visible(l, ws);
+                return true;
+            }
+            return false;
+        }
+        i++;
+    }
+    return false;
+}
+
 void swm_layout_focus_vert(struct swm_layout *l, int dir) {
     if (!l || !l->active_ws || dir == 0) return;
     l->focused_floating = NULL;
