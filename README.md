@@ -1,26 +1,23 @@
 # scrollwm
 
-A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11** with a **Vulkan** renderer, combining ideas from [niri](https://github.com/YaLTeR/niri) and **Enlightenment**—built for high performance and **large displays (4K, 21:9, 32:9)**.
+A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
-## Highlights (v0.5)
+Pairs natively with [scrolltb](../scrolltb), a lean macOS-inspired top bar.
 
-- **Zero compositor framework dependencies** — plain C11 + `Makefile` linking directly against `libwayland-server`, `libwayland-client`, `libvulkan`, `libxkbcommon`, `libdrm`, `libgbm`, `libseat`, and `libinput` (zero `libudev`/`systemd`/`wlroots`/`Cairo`/`FreeType`).
-- **Dual Backend (Bare-Metal TTY DRM/KMS + Nested Wayland)** — auto-detects raw Linux TTY (`--drm`) vs nested Wayland (`--nested`), with rootless `libseat` session handoff, `Ctrl+Alt+F1..F12` VT switching, `libinput` + kernel `inotify` hotplug, 64×64 hardware cursor (plus Vulkan fallback cursor), and `mod = auto` (`Super` on TTY, `Alt` nested).
-- **Unix Domain Socket NDJSON IPC & `scrollwm-msg` CLI** — `0600` same-UID (`SO_PEERCRED`) socket at `$XDG_RUNTIME_DIR/scrollwm-$WAYLAND_DISPLAY.sock` (exported via `$SCROLLWM_SOCKET`), event-driven `subscribe` stream (deduplicated JSON state snapshots for external bars/shelves), `get-state`, and safe WM `action` dispatch (`focus-workspace <N>`, `focus-column <N>`, `maximize-column`, etc.; raw shell `spawn` intentionally disallowed over IPC).
-- **Vulkan-First Rendering & 4K Efficiency** — headless Vulkan-to-GBM scanout target on DRM/KMS, zero-copy fullscreen **Direct Scanout**, dynamic **VRR / Adaptive Sync** (`vrr = auto | on | off`), async per-frame SHM staging ring (zero `vkQueueWaitIdle` stalls), `VK_EXT_queue_family_foreign` DMA-BUF barriers, deferred 2-frame texture retirement, and zero-FBO Scale Overview zoom.
-- **2D Spatial Canvas & Full Window Sizing** — dynamic vertical workspaces stacked along `Y`, each owning an infinite horizontal strip along `X`, with big-screen `%`/`px` width presets, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), interactive `Mod+Right-Drag` resize, vertical column stacking (`consume-window` / `expel-window`), and `center-column`.
-- **Enlightenment Remember Rules & Sticky PiP** — declarative per-app window rules (`rule = app_id:...`), floating windows (`Mod+v`, draggable with `Mod+Left-Drag`), and workspace-pinned sticky PiP windows (`Mod+s`).
-- **External Shelves (`wlr-layer-shell`)** — run lightweight bars, docks, wallpapers, and launchers (`waybar`, `fuzzel`, `eww`, `mako`) with full anchor/margin/exclusive-strut support and keyboard interactivity.
-- **Fractional HiDPI & Startup Output Config** — `wp_fractional_scale_manager_v1`, `wp_viewporter`, plus `resolution = WxH[@Hz]` and `scale = 1.25` directly in `config.conf`.
-- **Built-in Hotkey Overlay & Hot Edges** — embedded bitmap bindings card (`Mod+F1` / `Mod+Shift+?`) and configurable edge dwell triggers (`edge = top-left, toggle-overview`).
+## Key Features
+
+- **Zero compositor frameworks** — plain C11 + `Makefile` linking directly against `wayland-server`, `wayland-client`, `vulkan`, `xkbcommon`, `libdrm`, `libgbm`, `libseat`, and `libinput` (no `wlroots`, `Smithay`, `GTK`, `Cairo`, or `FreeType`).
+- **Dual Backend (Bare-Metal TTY + Nested Wayland)** — runs directly on a Linux TTY via DRM/KMS + GBM + `libseat` + `libinput` (with `Ctrl+Alt+F1..F12` VT switching, 64×64 hardware cursor, zero-copy fullscreen **Direct Scanout**, and dynamic **VRR**), or nested inside another Wayland compositor (`niri`, `sway`, `hyprland`).
+- **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), and interactive `Mod+Right-Drag` resize.
+- **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), and a built-in bitmap hotkey overlay (`Mod+F1`).
+- **Shelves, HiDPI & IPC** — `wlr-layer-shell`, `wp_fractional_scale_v1`, `wp_viewporter`, startup `exec = ...` commands, and a `0600` Unix domain socket NDJSON IPC (`$SCROLLWM_SOCKET`) with the `scrollwm-msg` CLI.
 
 ## Dependencies
 
-Build tools: `gcc`, `make`, `pkg-config`, `wayland-scanner`, `glslc`, `xxd`.
+**Build tools:** `gcc`, `make`, `pkgconf`, `wayland-scanner`, `glslc` (`shaderc`), `xxd` (`vim`)  
+**Runtime libraries:** `wayland`, `vulkan-icd-loader`, `vulkan-headers`, `libxkbcommon`, `libdrm`, `mesa` (`libgbm`), `seatd` (`libseat`), `libinput`
 
-Libraries: `wayland`, `vulkan-icd-loader`, `vulkan-headers`, `libxkbcommon`, `libdrm`, `mesa` (`libgbm`), `seatd` (`libseat`), `libinput`.
-
-On Arch Linux:
+Arch Linux:
 ```bash
 sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc libxkbcommon libdrm mesa seatd libinput vim
 ```
@@ -28,96 +25,78 @@ sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc
 ## Build & Test
 
 ```bash
-make test          # Build and run all layout, spring, workspace, rules, and config tests
-make               # Build ./build/scrollwm
-make clean         # Remove build artifacts
+make test     # Build and run all unit & live IPC socket tests
+make          # Build ./build/scrollwm and ./build/scrollwm-msg
+make clean    # Remove build artifacts
 ```
 
-## Usage
+## How to Run
 
+### 1. Bare-Metal TTY (DRM/KMS)
+Switch to a free TTY (`Ctrl+Alt+F3`), log in, and launch with the TTY config (`mod = super+ctrl`, native Retina scaling, auto-starts `scrolltb`):
 ```bash
-./build/scrollwm                    # Auto-selects DRM/KMS on TTY or nested under Wayland
-./build/scrollwm --drm              # Force bare-metal DRM/KMS + libseat + libinput mode
-./build/scrollwm --nested           # Force nested Wayland mode
-./build/scrollwm 1920 1080          # Override startup resolution via CLI
-./build/scrollwm -c /path/to.conf   # Explicit config file
+./build/scrollwm -c ./config.tty.conf
+```
+Use `Ctrl+Alt+F1..F12` to switch VTs, and `Mod+Shift+e` to exit cleanly back to the TTY.
 
-# IPC CLI (auto-discovers $SCROLLWM_SOCKET)
+### 2. Nested inside `niri` (or another Wayland WM)
+Uses `mod = alt` (Left Option) so shortcuts never conflict with the host compositor:
+```bash
+./build/scrollwm -c ./config.nested.conf
+```
+
+### 3. Default / CLI Overrides
+```bash
+./build/scrollwm                    # Auto-detects DRM on TTY or nested under Wayland
+./build/scrollwm --drm              # Force bare-metal DRM/KMS
+./build/scrollwm --nested           # Force nested Wayland
+./build/scrollwm 1920 1080          # Override startup resolution
+```
+
+### 4. Diagnostics & IPC CLI
+```bash
+# Log attached libinput devices and every key/modifier event on TTY:
+SWM_DEBUG_INPUT=1 ./build/scrollwm -c ./config.tty.conf 2>/tmp/scrollwm-tty.log
+
+# Enable Vulkan validation layers:
+SWM_VK_VALIDATION=1 ./build/scrollwm -c ./config.nested.conf
+
+# Query or control a running session via IPC:
 ./build/scrollwm-msg get-state
 ./build/scrollwm-msg subscribe
 ./build/scrollwm-msg action focus-workspace 1
-./build/scrollwm-msg action focus-column 0
 ./build/scrollwm-msg action maximize-column
-```
-
-Enable Vulkan validation layers:
-```bash
-SWM_VK_VALIDATION=1 ./build/scrollwm
 ```
 
 ## Configuration
 
-`scrollwm` follows the **XDG Base Directory Specification**:
-1. `--config <path>` or `-c <path>` CLI argument
-2. `$SCROLLWM_CONFIG` environment variable
-3. `$XDG_CONFIG_HOME/scrollwm/config.conf` (defaults to `~/.config/scrollwm/config.conf`) — **automatically created on first launch** if missing
-4. Built-in defaults
+Lookup order:
+1. `-c <path>` / `--config <path>`
+2. `$SCROLLWM_CONFIG`
+3. `$XDG_CONFIG_HOME/scrollwm/config.conf` (defaults to `~/.config/scrollwm/config.conf`, auto-created on first run)
 
-### Example `config.conf`
+Two ready-to-use configs are included in the repo:
+- [`config.tty.conf`](config.tty.conf) — bare-metal DRM/KMS (`mod = super+ctrl`, `3072x1920@60`, `scale = 2.0`, auto-starts `scrolltb`)
+- [`config.nested.conf`](config.nested.conf) — nested inside `niri`/Wayland (`mod = alt`, `1280x720`, `scale = 1.0`, auto-starts `scrolltb`)
 
-```ini
-backend        = auto                     # auto | nested | drm
-output         = auto                     # auto | DP-1 | HDMI-A-1 | eDP-1
-resolution     = 2560x1440@144            # WxH or WxH@Hz (CLI overrides)
-scale          = 1.0                      # fractional HiDPI supported (0.5..4.0)
-vrr            = auto                     # auto (fullscreen) | on | off
-direct_scanout = true                     # zero-copy fullscreen DRM scanout bypass
-mod            = auto                     # auto (Alt nested / Super TTY) | alt | super
-center_mode    = on-overflow              # on-overflow | always | never
-widths         = 33%, 50%, 66%, 100%      # supports % and px (e.g. 960px)
-edge_dwell_ms  = 220                      # hot-edge trigger delay (ms)
-natural_scroll = false                    # libinput natural scrolling
-tap_to_click   = true                     # libinput touchpad tap-to-click
-accel_speed    = 0.0                      # libinput pointer accel (-1.0..1.0)
+### Default Keybindings
 
-# Enlightenment Remember window rules (match app_id: and/or title:)
-rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px
-rule = title:Picture-in-Picture, floating=true, sticky=true, width=560px, height=315px
-
-# Enlightenment hot edges
-edge = top-left, toggle-overview
-
-bind = Mod+Return,         spawn alacritty
-bind = Mod+Tab,            toggle-overview
-bind = Mod+h,              focus-left
-bind = Mod+l,              focus-right
-bind = Mod+k,              focus-up
-bind = Mod+j,              focus-down
-bind = Mod+Shift+h,        move-left
-bind = Mod+Shift+l,        move-right
-bind = Mod+Shift+k,        move-workspace-up
-bind = Mod+Shift+j,        move-workspace-down
-bind = Mod+bracketleft,    consume-window
-bind = Mod+bracketright,   expel-window
-bind = Mod+r,              cycle-width
-bind = Mod+f,              maximize-column
-bind = Mod+Shift+f,        toggle-fullscreen
-bind = Mod+equal,          resize-grow
-bind = Mod+minus,          resize-shrink
-bind = Mod+c,              center-column
-bind = Mod+v,              toggle-floating
-bind = Mod+s,              toggle-sticky
-bind = Mod+q,              close
-bind = Mod+F1,             show-hotkeys
-bind = Mod+Shift+question, show-hotkeys
-bind = Mod+Shift+r,        reload-config
-bind = Mod+Shift+e,        quit
-```
-
-## Roadmap
-
-- **v0.1:** Minimal nested Wayland + Vulkan compositor, scrollable strip, spring camera, XDG config, hotkey overlay.
-- **v0.2:** 2D dynamic workspaces, column stacking (`consume`/`expel`), big-screen `%`/`px` presets, `center-column`, zero-FBO Scale Windows Overview, Enlightenment hot edges.
-- **v0.3 / v0.3.1:** Startup `resolution`/`scale` config, Enlightenment Remember rules, floating & sticky PiP windows (`Mod+Left-Drag`), maximize/fullscreen/resize (`Mod+Right-Drag`), `wlr-layer-shell` shelves, fractional scaling & viewporter, async SHM staging ring, security/perf hardening.
-- **v0.4:** Bare-metal DRM/KMS + GBM + `libseat` + `libinput` (zero `libudev`, kernel `inotify` hotplug), headless Vulkan scanout, zero-copy fullscreen Direct Scanout, dynamic VRR / Adaptive Sync, 64×64 hardware cursor (+ Vulkan fallback), `Ctrl+Alt+F1..F12` VT switching, `VK_EXT_queue_family_foreign` barriers, `mod = auto`.
-- **v0.5 (Current):** Secure `0600` Unix domain socket NDJSON IPC (`get-state`, coalesced `subscribe` stream, safe `action` dispatch with `focus-workspace`/`focus-column`) and zero-dep `scrollwm-msg` CLI for sister top bars & scripting.
+| Shortcut | Action |
+|---|---|
+| `Mod+Return` | Spawn terminal (`niri-term`) |
+| `Mod+Tab` | Toggle Scale Windows Overview (or top-left hot corner) |
+| `Mod+h / l` (or Arrows) | Focus left / right column |
+| `Mod+k / j` (or Arrows) | Focus up / down (stack or workspace) |
+| `Mod+Shift+h / l` | Move column left / right |
+| `Mod+Shift+k / j` | Throw window to workspace up / down |
+| `Mod+[ / ]` | Consume / expel window into vertical column stack |
+| `Mod+r` | Cycle column width preset (`33%`, `50%`, `66%`, `100%`) |
+| `Mod+f` / `Mod+Shift+f` | Maximize column / toggle true fullscreen |
+| `Mod+=` / `Mod+-` | Grow / shrink window size |
+| `Mod+c` | Center focused column |
+| `Mod+v` / `Mod+s` | Toggle floating / toggle sticky PiP |
+| `Mod+Left-Drag` / `Mod+Right-Drag` | Move floating window / resize any window |
+| `Mod+q` | Close focused window |
+| `Mod+F1` / `Mod+Shift+?` | Toggle built-in hotkey overlay |
+| `Mod+Shift+r` | Hot-reload config |
+| `Mod+Shift+e` | Quit `scrollwm` |
