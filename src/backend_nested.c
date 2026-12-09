@@ -184,7 +184,11 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         break;
     case SWM_ACT_RELOAD_CONFIG:
         if (swm_config_reload(&s->config)) {
+            swm_config_resolve_mod(&s->config, s->backend && s->backend->is_drm);
             swm_layout_apply_config(&s->layout, &s->config);
+            if (s->backend && s->backend->ops->apply_input_config) {
+                s->backend->ops->apply_input_config(s->backend);
+            }
             swm_fractional_scale_notify_all(s);
             swm_layer_arrange(s);
             swm_configure_all_views(s);

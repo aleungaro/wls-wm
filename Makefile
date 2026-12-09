@@ -8,7 +8,7 @@ PROTO    := protocols
 SHADERS  := shaders
 SRC      := src
 
-PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm
+PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm gbm libseat libinput
 CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wno-unused-parameter \
             -D_POSIX_C_SOURCE=200809L -I$(SRC) -I$(BUILD) \
             $(shell pkg-config --cflags $(PKG_DEPS))
@@ -46,7 +46,8 @@ CORE_SRCS := \
 	$(SRC)/layer_shell.c \
 	$(SRC)/protocols_ext.c \
 	$(SRC)/dmabuf.c \
-	$(SRC)/backend_nested.c
+	$(SRC)/backend_nested.c \
+	$(SRC)/backend_drm.c
 
 VK_SRCS := \
 	$(SRC)/vk_render.c

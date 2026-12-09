@@ -163,6 +163,7 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     key_buf[0] = '\0';
     size_t pos = 0;
 
+    if (b->mods & SWM_MOD_DEFAULT) pos = append_str(key_buf, key_sz, pos, "Mod+");
     if (b->mods & SWM_MOD_SUPER) pos = append_str(key_buf, key_sz, pos, "Super+");
     if (b->mods & SWM_MOD_ALT)   pos = append_str(key_buf, key_sz, pos, "Alt+");
     if (b->mods & SWM_MOD_CTRL)  pos = append_str(key_buf, key_sz, pos, "Ctrl+");

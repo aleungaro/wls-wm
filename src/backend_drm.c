@@ -1,0 +1,1093 @@
+#define _GNU_SOURCE
+#include "server.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <gbm.h>
+#include <libdrm/drm_fourcc.h>
+#include <libinput.h>
+#include <libseat.h>
+#include <linux/input-event-codes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#define DRM_MAX_SEAT_DEVS 64
+#define DRM_FB_COUNT      2
+
+struct seat_dev_entry {
+    int fd;
+    int dev_id;
+    bool used;
+};
+
+struct drm_backend {
+    struct swm_backend base;
+
+    /* libseat session & VT management */
+    struct libseat *seat;
+    struct wl_event_source *seat_ev;
+    bool seat_active;
+    bool seat_ready;
+    struct seat_dev_entry devs[DRM_MAX_SEAT_DEVS];
+
+    /* DRM / KMS output state */
+    int drm_fd;
+    int drm_dev_id;
+    struct wl_event_source *drm_ev;
+    uint32_t connector_id;
+    uint32_t crtc_id;
+    drmModeModeInfo mode;
+    drmModeCrtc *saved_crtc;
+    char output_name[32];
+
+    /* VRR / Adaptive Sync */
+    bool vrr_capable;
+    uint32_t vrr_prop_id;
+    bool vrr_enabled;
+
+    /* Double-buffered GBM scanout BOs */
+    struct gbm_device *gbm;
+    struct gbm_bo *scanout_bos[DRM_FB_COUNT];
+    uint32_t scanout_fbs[DRM_FB_COUNT];
+    int scanout_fds[DRM_FB_COUNT];
+    uint32_t back_idx;
+    bool page_flip_pending;
+
+    /* Hardware cursor plane (64x64 ARGB8888) */
+    struct gbm_bo *cursor_bo;
+    bool hw_cursor_ok;
+
+    /* libinput (path backend + Linux inotify hotplug; zero libudev dep) */
+    struct libinput *li;
+    struct wl_event_source *li_ev;
+    int inotify_fd;
+    int inotify_wd;
+    struct wl_event_source *inotify_ev;
+    uint32_t mods;
+};
+
+/* ---------- Connector Naming & Hot-Edge Helper ---------- */
+
+static const char *connector_type_str(uint32_t type) {
+    switch (type) {
+    case DRM_MODE_CONNECTOR_VGA:         return "VGA";
+    case DRM_MODE_CONNECTOR_DVII:        return "DVI-I";
+    case DRM_MODE_CONNECTOR_DVID:        return "DVI-D";
+    case DRM_MODE_CONNECTOR_DVIA:        return "DVI-A";
+    case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+    case DRM_MODE_CONNECTOR_HDMIA:       return "HDMI-A";
+    case DRM_MODE_CONNECTOR_HDMIB:       return "HDMI-B";
+    case DRM_MODE_CONNECTOR_eDP:         return "eDP";
+    case DRM_MODE_CONNECTOR_DSI:         return "DSI";
+    case DRM_MODE_CONNECTOR_LVDS:        return "LVDS";
+    case DRM_MODE_CONNECTOR_VIRTUAL:     return "Virtual";
+    default:                             return "Unknown";
+    }
+}
+
+static enum swm_edge_zone drm_detect_edge(const struct swm_layout *l, double x, double y) {
+    const double edge = 6.0;
+    const double corner = 24.0;
+    double w = l->viewport_w;
+    double h = l->viewport_h;
+
+    bool at_l = x <= edge;
+    bool at_r = x >= w - edge;
+    bool at_t = y <= edge;
+    bool at_b = y >= h - edge;
+
+    if ((at_l && y <= corner) || (at_t && x <= corner)) return SWM_EDGE_TOP_LEFT;
+    if ((at_r && y <= corner) || (at_t && x >= w - corner)) return SWM_EDGE_TOP_RIGHT;
+    if ((at_l && y >= h - corner) || (at_b && x <= corner)) return SWM_EDGE_BOTTOM_LEFT;
+    if ((at_r && y >= h - corner) || (at_b && x >= w - corner)) return SWM_EDGE_BOTTOM_RIGHT;
+    if (at_l) return SWM_EDGE_LEFT;
+    if (at_r) return SWM_EDGE_RIGHT;
+    if (at_t) return SWM_EDGE_TOP;
+    if (at_b) return SWM_EDGE_BOTTOM;
+    return SWM_EDGE_NONE;
+}
+
+static void drm_update_hot_edge(struct swm_server *s, double x, double y) {
+    if (!s->edge_timer || s->config.edge_bind_count == 0) return;
+
+    enum swm_edge_zone z = drm_detect_edge(&s->layout, x, y);
+    if (z == s->active_edge) return;
+    s->active_edge = z;
+    s->edge_fired = false;
+
+    if (z != SWM_EDGE_NONE && swm_config_match_edge(&s->config, z) != NULL) {
+        int dwell = s->config.edge_dwell_ms > 0 ? s->config.edge_dwell_ms : 220;
+        wl_event_source_timer_update(s->edge_timer, dwell);
+    } else {
+        wl_event_source_timer_update(s->edge_timer, 0);
+    }
+}
+
+/* ---------- Hardware Cursor (64x64 ARGB8888) ---------- */
+
+static void update_hw_cursor_pos(struct drm_backend *drm) {
+    if (!drm->hw_cursor_ok || !drm->seat_active || drm->drm_fd < 0) return;
+    struct swm_server *s = drm->base.server;
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    int px = (int)llround(s->pointer_x * sc);
+    int py = (int)llround(s->pointer_y * sc);
+    drmModeMoveCursor(drm->drm_fd, drm->crtc_id, px, py);
+}
+
+static void setup_hw_cursor(struct drm_backend *drm) {
+    static const char *ARROW[16] = {
+        "X...............",
+        "XX..............",
+        "X#X.............",
+        "X##X............",
+        "X###X...........",
+        "X####X..........",
+        "X#####X.........",
+        "X######X........",
+        "X#######X.......",
+        "X########X......",
+        "X#####XXXXX.....",
+        "X##X##X.........",
+        "X#X.X##X........",
+        "XX..X##X........",
+        "X....X##X.......",
+        ".....XXX........",
+    };
+
+    drm->cursor_bo = gbm_bo_create(drm->gbm, 64, 64, GBM_FORMAT_ARGB8888,
+                                   GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
+    if (!drm->cursor_bo) {
+        drm->hw_cursor_ok = false;
+        return;
+    }
+
+    uint32_t pixels[64 * 64];
+    memset(pixels, 0, sizeof(pixels));
+    /* Scale 16x16 arrow to crisp 24x24 (1.5x -> draw 2x2 for 32x32 or 1x for 16x16) */
+    int sc = drm->mode.hdisplay >= 2560 ? 2 : 1;
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            char c = ARROW[y][x];
+            uint32_t col = 0;
+            if (c == '#') col = 0xFFFFFFFFu;
+            else if (c == 'X') col = 0xFF10141Cu;
+            if (!col) continue;
+            for (int dy = 0; dy < sc; dy++) {
+                for (int dx = 0; dx < sc; dx++) {
+                    pixels[(y * sc + dy) * 64 + (x * sc + dx)] = col;
+                }
+            }
+        }
+    }
+
+    if (gbm_bo_write(drm->cursor_bo, pixels, sizeof(pixels)) != 0) {
+        gbm_bo_destroy(drm->cursor_bo);
+        drm->cursor_bo = NULL;
+        drm->hw_cursor_ok = false;
+        return;
+    }
+
+    uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
+    if (drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, 64, 64) == 0) {
+        drm->hw_cursor_ok = true;
+        update_hw_cursor_pos(drm);
+    } else {
+        drm->hw_cursor_ok = false;
+    }
+}
+
+/* ---------- VRR / Adaptive Sync ---------- */
+
+static void detect_vrr_properties(struct drm_backend *drm) {
+    drmModeObjectProperties *cprops = drmModeObjectGetProperties(
+        drm->drm_fd, drm->connector_id, DRM_MODE_OBJECT_CONNECTOR);
+    if (cprops) {
+        for (uint32_t i = 0; i < cprops->count_props; i++) {
+            drmModePropertyRes *p = drmModeGetProperty(drm->drm_fd, cprops->props[i]);
+            if (p) {
+                if (strcmp(p->name, "vrr_capable") == 0 && cprops->prop_values[i] != 0) {
+                    drm->vrr_capable = true;
+                }
+                drmModeFreeProperty(p);
+            }
+        }
+        drmModeFreeObjectProperties(cprops);
+    }
+
+    drmModeObjectProperties *rprops = drmModeObjectGetProperties(
+        drm->drm_fd, drm->crtc_id, DRM_MODE_OBJECT_CRTC);
+    if (rprops) {
+        for (uint32_t i = 0; i < rprops->count_props; i++) {
+            drmModePropertyRes *p = drmModeGetProperty(drm->drm_fd, rprops->props[i]);
+            if (p) {
+                if (strcmp(p->name, "VRR_ENABLED") == 0) {
+                    drm->vrr_prop_id = p->prop_id;
+                }
+                drmModeFreeProperty(p);
+            }
+        }
+        drmModeFreeObjectProperties(rprops);
+    }
+}
+
+static void update_vrr_state(struct drm_backend *drm, bool fullscreen_active) {
+    if (!drm->vrr_capable || drm->vrr_prop_id == 0 || !drm->seat_active) return;
+    struct swm_server *s = drm->base.server;
+    bool want = false;
+    if (s->config.vrr_mode == SWM_VRR_ON) want = true;
+    else if (s->config.vrr_mode == SWM_VRR_AUTO) want = fullscreen_active;
+
+    if (want != drm->vrr_enabled) {
+        if (drmModeObjectSetProperty(drm->drm_fd, drm->crtc_id, DRM_MODE_OBJECT_CRTC,
+                                     drm->vrr_prop_id, want ? 1u : 0u) == 0) {
+            drm->vrr_enabled = want;
+        }
+    }
+}
+
+/* ---------- Zero-Copy Fullscreen Direct Scanout ---------- */
+
+static uint32_t ensure_dmabuf_drm_fb(struct drm_backend *drm, struct swm_dmabuf *dma) {
+    if (dma->drm_fb_id != 0) return dma->drm_fb_id;
+    if (dma->drm_scanout_failed || dma->n_planes != 1 || dma->fds[0] < 0) return 0;
+
+    uint32_t handle = 0;
+    if (drmPrimeFDToHandle(drm->drm_fd, dma->fds[0], &handle) != 0 || handle == 0) {
+        dma->drm_scanout_failed = true;
+        return 0;
+    }
+
+    /* Use opaque XRGB/XBGR for fullscreen scanout compatibility across DRM drivers */
+    uint32_t fmt = dma->format;
+    if (fmt == DRM_FORMAT_ARGB8888) fmt = DRM_FORMAT_XRGB8888;
+    else if (fmt == DRM_FORMAT_ABGR8888) fmt = DRM_FORMAT_XBGR8888;
+
+    uint32_t handles[4] = { handle, 0, 0, 0 };
+    uint32_t pitches[4] = { dma->strides[0], 0, 0, 0 };
+    uint32_t offsets[4] = { dma->offsets[0], 0, 0, 0 };
+    uint64_t mods[4]    = { dma->modifier, 0, 0, 0 };
+    uint32_t fb_id = 0;
+    int ret = -1;
+
+    if (dma->modifier != DRM_FORMAT_MOD_INVALID) {
+        ret = drmModeAddFB2WithModifiers(drm->drm_fd, dma->width, dma->height,
+                                         fmt, handles, pitches, offsets, mods,
+                                         &fb_id, DRM_MODE_FB_MODIFIERS);
+    }
+    if (ret != 0) {
+        ret = drmModeAddFB2(drm->drm_fd, dma->width, dma->height,
+                            fmt, handles, pitches, offsets, &fb_id, 0);
+    }
+
+    /* Release local GEM handle (kernel keeps a reference while FB exists) */
+    struct drm_gem_close close_req = { .handle = handle };
+    ioctl(drm->drm_fd, DRM_IOCTL_GEM_CLOSE, &close_req);
+
+    if (ret != 0 || fb_id == 0) {
+        dma->drm_scanout_failed = true;
+        return 0;
+    }
+    dma->drm_fb_id = fb_id;
+    dma->drm_fd = drm->drm_fd;
+    return fb_id;
+}
+
+static bool try_direct_scanout(struct drm_backend *drm) {
+    struct swm_server *s = drm->base.server;
+    if (!s->config.direct_scanout || s->show_hotkeys || s->layout.overview_active) {
+        return false;
+    }
+    /* If software cursor fallback is required, we must composite via Vulkan */
+    if (!drm->hw_cursor_ok) return false;
+
+    struct swm_view *fs = swm_layout_fullscreen_view(&s->layout);
+    if (!fs || !fs->mapped || !fs->surface || !fs->surface->current_buffer) {
+        return false;
+    }
+    if (!swm_buffer_is_dmabuf(fs->surface->current_buffer)) {
+        return false;
+    }
+    struct swm_dmabuf *dma = swm_dmabuf_from_resource(fs->surface->current_buffer);
+    if (!dma || dma->width != drm->mode.hdisplay || dma->height != drm->mode.vdisplay) {
+        return false;
+    }
+
+    uint32_t fb_id = ensure_dmabuf_drm_fb(drm, dma);
+    if (fb_id == 0) return false;
+
+    int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
+                              DRM_MODE_PAGE_FLIP_EVENT, drm);
+    if (ret != 0) {
+        dma->drm_scanout_failed = true;
+        return false;
+    }
+    drm->page_flip_pending = true;
+    s->host_frame_pending = true;
+    return true;
+}
+
+/* ---------- DRM Page-Flip Event Handler ---------- */
+
+static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
+                         unsigned int usec, void *data) {
+    struct drm_backend *drm = data;
+    (void)fd; (void)frame; (void)sec; (void)usec;
+    drm->page_flip_pending = false;
+    swm_on_host_frame_done(drm->base.server);
+}
+
+static int on_drm_event(int fd, uint32_t mask, void *data) {
+    (void)mask; (void)data;
+    drmEventContext ev = {
+        .version = 2,
+        .page_flip_handler = on_page_flip,
+    };
+    drmHandleEvent(fd, &ev);
+    return 0;
+}
+
+/* ---------- libinput Integration (Zero libudev, inotify Hotplug) ---------- */
+
+static int open_restricted(const char *path, int flags, void *user_data) {
+    struct drm_backend *drm = user_data;
+    (void)flags;
+    if (!drm->seat || !drm->seat_active) return -EACCES;
+
+    int fd = -1;
+    int dev_id = libseat_open_device(drm->seat, path, &fd);
+    if (dev_id < 0 || fd < 0) {
+        return -errno;
+    }
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (!drm->devs[i].used) {
+            drm->devs[i].used = true;
+            drm->devs[i].fd = fd;
+            drm->devs[i].dev_id = dev_id;
+            return fd;
+        }
+    }
+    libseat_close_device(drm->seat, dev_id);
+    close(fd);
+    return -EMFILE;
+}
+
+static void close_restricted(int fd, void *user_data) {
+    struct drm_backend *drm = user_data;
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (drm->devs[i].used && drm->devs[i].fd == fd) {
+            if (drm->seat) {
+                libseat_close_device(drm->seat, drm->devs[i].dev_id);
+            }
+            drm->devs[i].used = false;
+            drm->devs[i].fd = -1;
+            break;
+        }
+    }
+    close(fd);
+}
+
+static const struct libinput_interface li_iface = {
+    .open_restricted = open_restricted,
+    .close_restricted = close_restricted,
+};
+
+static void configure_li_device(struct drm_backend *drm, struct libinput_device *dev) {
+    const struct swm_config *cfg = &drm->base.server->config;
+    if (libinput_device_config_tap_get_finger_count(dev) > 0) {
+        libinput_device_config_tap_set_enabled(
+            dev, cfg->tap_to_click ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
+    }
+    if (libinput_device_config_scroll_has_natural_scroll(dev)) {
+        libinput_device_config_scroll_set_natural_scroll_enabled(dev, cfg->natural_scroll ? 1 : 0);
+    }
+    if (libinput_device_config_accel_is_available(dev)) {
+        libinput_device_config_accel_set_speed(dev, cfg->accel_speed);
+    }
+}
+
+static void scan_input_devices(struct drm_backend *drm) {
+    if (!drm->li) return;
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+        char path[280];
+        snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        struct libinput_device *dev = libinput_path_add_device(drm->li, path);
+        if (dev) {
+            configure_li_device(drm, dev);
+        }
+    }
+    closedir(dir);
+}
+
+static int on_inotify_event(int fd, uint32_t mask, void *data) {
+    struct drm_backend *drm = data;
+    (void)mask;
+    char buf[1024];
+    ssize_t len = read(fd, buf, sizeof(buf));
+    if (len <= 0 || !drm->li || !drm->seat_active) return 0;
+
+    ssize_t off = 0;
+    while (off < len) {
+        struct inotify_event *ev = (struct inotify_event *)(buf + off);
+        if (ev->len > 0 && strncmp(ev->name, "event", 5) == 0) {
+            char path[280];
+            snprintf(path, sizeof(path), "/dev/input/%s", ev->name);
+            struct libinput_device *dev = libinput_path_add_device(drm->li, path);
+            if (dev) {
+                configure_li_device(drm, dev);
+            }
+        }
+        off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+    }
+    return 0;
+}
+
+static void handle_li_key(struct drm_backend *drm, struct libinput_event_keyboard *kev) {
+    struct swm_server *s = drm->base.server;
+    uint32_t key = libinput_event_keyboard_get_key(kev);
+    enum libinput_key_state kstate = libinput_event_keyboard_get_key_state(kev);
+    bool pressed = (kstate == LIBINPUT_KEY_STATE_PRESSED);
+
+    xkb_keycode_t kc = key + 8;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_state, kc);
+
+    xkb_state_update_key(s->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    s->mods_depressed = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_DEPRESSED);
+    s->mods_latched   = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_LATCHED);
+    s->mods_locked    = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_LOCKED);
+    s->mods_group     = xkb_state_serialize_layout(s->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+
+    uint32_t mods = 0;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_ALT;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_SUPER;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+        mods |= SWM_MOD_CTRL;
+    drm->mods = mods;
+
+    swm_seat_send_modifiers(s);
+
+    /* Bare-metal VT switching: Ctrl+Alt+F1..F12 (or XF86Switch_VT_1..12) */
+    if (pressed && drm->seat) {
+        int vt = 0;
+        if (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
+            vt = (int)(sym - XKB_KEY_XF86Switch_VT_1) + 1;
+        } else if ((mods & (SWM_MOD_CTRL | SWM_MOD_ALT)) == (SWM_MOD_CTRL | SWM_MOD_ALT) &&
+                   sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) {
+            vt = (int)(sym - XKB_KEY_F1) + 1;
+        }
+        if (vt > 0) {
+            libseat_switch_session(drm->seat, vt);
+            return;
+        }
+    }
+
+    swm_handle_compositor_key(s, key, pressed ? 1u : 0u, sym, mods);
+}
+
+static void handle_li_motion(struct drm_backend *drm, double nx, double ny, uint32_t time_ms) {
+    struct swm_server *s = drm->base.server;
+    if (nx < 0.0) nx = 0.0;
+    if (ny < 0.0) ny = 0.0;
+    if (nx > s->layout.viewport_w - 1.0) nx = s->layout.viewport_w - 1.0;
+    if (ny > s->layout.viewport_h - 1.0) ny = s->layout.viewport_h - 1.0;
+
+    drm_update_hot_edge(s, nx, ny);
+    swm_seat_pointer_motion(s, time_ms, nx, ny);
+    if (drm->hw_cursor_ok) {
+        update_hw_cursor_pos(drm);
+    } else {
+        swm_schedule_redraw(s);
+    }
+}
+
+static void handle_li_button(struct drm_backend *drm, struct libinput_event_pointer *pev) {
+    struct swm_server *s = drm->base.server;
+    uint32_t btn = libinput_event_pointer_get_button(pev);
+    uint32_t st  = (libinput_event_pointer_get_button_state(pev) == LIBINPUT_BUTTON_STATE_PRESSED)
+        ? 1u : 0u;
+    uint32_t time_ms = libinput_event_pointer_get_time(pev);
+
+    if (s->show_hotkeys) {
+        if (st == 1u) {
+            s->show_hotkeys = false;
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
+
+    if (btn == BTN_LEFT && st == 1u && (drm->mods & s->config.mod_mask) &&
+        s->pointer_focus && s->pointer_focus->floating && !s->pointer_focus->fullscreen &&
+        !s->layout.overview_active) {
+        swm_layout_focus_view(&s->layout, s->pointer_focus);
+        swm_seat_set_keyboard_focus(s, s->pointer_focus);
+        s->drag_view = s->pointer_focus;
+        s->drag_mode = SWM_DRAG_MOVE;
+        s->drag_off_x = s->pointer_x - s->pointer_focus->x;
+        s->drag_off_y = s->pointer_y - s->pointer_focus->y;
+        return;
+    }
+
+    if (btn == BTN_RIGHT && st == 1u && (drm->mods & s->config.mod_mask) &&
+        s->pointer_focus && !s->pointer_focus->fullscreen && !s->layout.overview_active) {
+        swm_layout_focus_view(&s->layout, s->pointer_focus);
+        swm_seat_set_keyboard_focus(s, s->pointer_focus);
+        s->drag_view = s->pointer_focus;
+        s->drag_mode = SWM_DRAG_RESIZE;
+        s->drag_start_x = s->pointer_x;
+        s->drag_start_y = s->pointer_y;
+        s->drag_start_w = s->pointer_focus->w;
+        s->drag_start_h = s->pointer_focus->h;
+        return;
+    }
+
+    swm_seat_pointer_button(s, time_ms, btn, st);
+}
+
+static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointer *pev) {
+    struct swm_server *s = drm->base.server;
+    uint32_t time_ms = libinput_event_pointer_get_time(pev);
+
+    if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
+        double dx = libinput_event_pointer_get_scroll_value(
+            pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
+        swm_layout_scroll_delta(&s->layout, dx * 6.0);
+        swm_schedule_redraw(s);
+    }
+    if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
+        double dy = libinput_event_pointer_get_scroll_value(
+            pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+        if (drm->mods & s->config.mod_mask) {
+            swm_layout_scroll_delta(&s->layout, dy * 6.0);
+            swm_schedule_redraw(s);
+        } else {
+            swm_seat_pointer_axis(s, time_ms, 0u /* vertical */, dy);
+        }
+    }
+}
+
+static int on_libinput_event(int fd, uint32_t mask, void *data) {
+    struct drm_backend *drm = data;
+    struct swm_server *s = drm->base.server;
+    (void)fd; (void)mask;
+
+    if (libinput_dispatch(drm->li) != 0) return 0;
+
+    struct libinput_event *ev;
+    while ((ev = libinput_get_event(drm->li)) != NULL) {
+        enum libinput_event_type type = libinput_event_get_type(ev);
+        switch (type) {
+        case LIBINPUT_EVENT_DEVICE_ADDED:
+            configure_li_device(drm, libinput_event_get_device(ev));
+            break;
+        case LIBINPUT_EVENT_KEYBOARD_KEY:
+            handle_li_key(drm, libinput_event_get_keyboard_event(ev));
+            break;
+        case LIBINPUT_EVENT_POINTER_MOTION: {
+            struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+            double dx = libinput_event_pointer_get_dx(p);
+            double dy = libinput_event_pointer_get_dy(p);
+            handle_li_motion(drm, s->pointer_x + dx, s->pointer_y + dy,
+                             libinput_event_pointer_get_time(p));
+            break;
+        }
+        case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE: {
+            struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+            double ax = libinput_event_pointer_get_absolute_x_transformed(
+                p, (uint32_t)s->layout.viewport_w);
+            double ay = libinput_event_pointer_get_absolute_y_transformed(
+                p, (uint32_t)s->layout.viewport_h);
+            handle_li_motion(drm, ax, ay, libinput_event_pointer_get_time(p));
+            break;
+        }
+        case LIBINPUT_EVENT_POINTER_BUTTON:
+            handle_li_button(drm, libinput_event_get_pointer_event(ev));
+            break;
+        case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+        case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+        case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+            handle_li_axis(drm, libinput_event_get_pointer_event(ev));
+            break;
+        default:
+            break;
+        }
+        libinput_event_destroy(ev);
+    }
+    return 0;
+}
+
+/* ---------- libseat Callbacks ---------- */
+
+static void on_seat_enable(struct libseat *seat, void *data) {
+    struct drm_backend *drm = data;
+    (void)seat;
+    drm->seat_active = true;
+    drm->seat_ready = true;
+    if (drm->li) {
+        libinput_resume(drm->li);
+    }
+    if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0) {
+        uint32_t front = 1u - drm->back_idx;
+        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                       0, 0, &drm->connector_id, 1, &drm->mode);
+        if (drm->cursor_bo && drm->hw_cursor_ok) {
+            uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
+            drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, 64, 64);
+            update_hw_cursor_pos(drm);
+        }
+        drm->page_flip_pending = false;
+        drm->base.server->host_frame_pending = false;
+        swm_schedule_redraw(drm->base.server);
+    }
+}
+
+static void on_seat_disable(struct libseat *seat, void *data) {
+    struct drm_backend *drm = data;
+    drm->seat_active = false;
+    drm->page_flip_pending = false;
+    drm->base.server->host_frame_pending = false;
+    if (drm->li) {
+        libinput_suspend(drm->li);
+    }
+    libseat_disable_seat(seat);
+}
+
+static const struct libseat_seat_listener seat_listener = {
+    .enable_seat = on_seat_enable,
+    .disable_seat = on_seat_disable,
+};
+
+static int on_seat_event(int fd, uint32_t mask, void *data) {
+    struct drm_backend *drm = data;
+    (void)fd; (void)mask;
+    if (libseat_dispatch(drm->seat, 0) < 0) {
+        drm->base.server->running = false;
+        wl_display_terminate(drm->base.server->display);
+    }
+    return 0;
+}
+
+/* ---------- DRM Mode & Scanout Setup ---------- */
+
+static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int req_hz) {
+    struct swm_server *s = drm->base.server;
+    drmModeRes *res = drmModeGetResources(drm->drm_fd);
+    if (!res) return false;
+
+    drmModeConnector *chosen = NULL;
+    char chosen_name[32] = { 0 };
+    int connected_count = 0;
+
+    for (int i = 0; i < res->count_connectors; i++) {
+        drmModeConnector *conn = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        if (!conn) continue;
+        if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0) {
+            char name[32];
+            snprintf(name, sizeof(name), "%s-%u",
+                     connector_type_str(conn->connector_type), conn->connector_type_id);
+            fprintf(stderr, "[drm] detected output %s (%dx%d@%dHz)\n",
+                    name, conn->modes[0].hdisplay, conn->modes[0].vdisplay,
+                    conn->modes[0].vrefresh);
+            connected_count++;
+
+            bool match = (s->config.output_name &&
+                          strcmp(s->config.output_name, name) == 0);
+            if (match || (!chosen && !s->config.output_name)) {
+                if (chosen) drmModeFreeConnector(chosen);
+                chosen = conn;
+                snprintf(chosen_name, sizeof(chosen_name), "%s", name);
+                if (match) break;
+                continue;
+            }
+        }
+        drmModeFreeConnector(conn);
+    }
+
+    if (!chosen) {
+        if (connected_count == 0) {
+            fprintf(stderr, "[drm] no connected display found\n");
+        } else {
+            fprintf(stderr, "[drm] requested output '%s' not found\n",
+                    s->config.output_name ? s->config.output_name : "");
+        }
+        drmModeFreeResources(res);
+        return false;
+    }
+
+    drm->connector_id = chosen->connector_id;
+    snprintf(drm->output_name, sizeof(drm->output_name), "%s", chosen_name);
+
+    /* Select best mode: exact WxH@Hz -> exact WxH highest Hz -> preferred -> modes[0] */
+    drm->mode = chosen->modes[0];
+    bool found = false;
+    if (req_w > 0 && req_h > 0) {
+        int best_hz = 0;
+        for (int i = 0; i < chosen->count_modes; i++) {
+            drmModeModeInfo *m = &chosen->modes[i];
+            if (m->hdisplay == (uint16_t)req_w && m->vdisplay == (uint16_t)req_h) {
+                if (req_hz > 0 && abs((int)m->vrefresh - req_hz) <= 1) {
+                    drm->mode = *m;
+                    found = true;
+                    break;
+                }
+                if ((int)m->vrefresh > best_hz) {
+                    best_hz = (int)m->vrefresh;
+                    drm->mode = *m;
+                    found = true;
+                }
+            }
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < chosen->count_modes; i++) {
+            if (chosen->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
+                drm->mode = chosen->modes[i];
+                break;
+            }
+        }
+    }
+
+    /* Pick CRTC for chosen connector */
+    uint32_t crtc_id = 0;
+    if (chosen->encoder_id) {
+        drmModeEncoder *enc = drmModeGetEncoder(drm->drm_fd, chosen->encoder_id);
+        if (enc) {
+            if (enc->crtc_id) crtc_id = enc->crtc_id;
+            drmModeFreeEncoder(enc);
+        }
+    }
+    if (crtc_id == 0) {
+        for (int i = 0; i < chosen->count_encoders && crtc_id == 0; i++) {
+            drmModeEncoder *enc = drmModeGetEncoder(drm->drm_fd, chosen->encoders[i]);
+            if (!enc) continue;
+            for (int c = 0; c < res->count_crtcs; c++) {
+                if (enc->possible_crtcs & (1u << c)) {
+                    crtc_id = res->crtcs[c];
+                    break;
+                }
+            }
+            drmModeFreeEncoder(enc);
+        }
+    }
+
+    drmModeFreeConnector(chosen);
+    drmModeFreeResources(res);
+
+    if (crtc_id == 0) {
+        fprintf(stderr, "[drm] no CRTC available for %s\n", drm->output_name);
+        return false;
+    }
+
+    drm->crtc_id = crtc_id;
+    drm->saved_crtc = drmModeGetCrtc(drm->drm_fd, crtc_id);
+    detect_vrr_properties(drm);
+    return true;
+}
+
+static bool alloc_scanout_buffers(struct drm_backend *drm, struct swm_drm_fb_desc *out_descs) {
+    drm->gbm = gbm_create_device(drm->drm_fd);
+    if (!drm->gbm) {
+        fprintf(stderr, "[drm] gbm_create_device failed\n");
+        return false;
+    }
+
+    uint32_t w = drm->mode.hdisplay;
+    uint32_t h = drm->mode.vdisplay;
+
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        struct gbm_bo *bo = gbm_bo_create(
+            drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+        if (!bo) {
+            bo = gbm_bo_create(drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+                               GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+        }
+        if (!bo) {
+            fprintf(stderr, "[drm] gbm_bo_create failed for scanout[%u]\n", i);
+            return false;
+        }
+        drm->scanout_bos[i] = bo;
+
+        int fd = gbm_bo_get_fd(bo);
+        if (fd < 0) {
+            fprintf(stderr, "[drm] gbm_bo_get_fd failed\n");
+            return false;
+        }
+        drm->scanout_fds[i] = fd;
+
+        uint32_t handle = gbm_bo_get_handle(bo).u32;
+        uint32_t stride = gbm_bo_get_stride(bo);
+        uint32_t offset = gbm_bo_get_offset(bo, 0);
+        uint64_t mod    = gbm_bo_get_modifier(bo);
+
+        uint32_t handles[4] = { handle, 0, 0, 0 };
+        uint32_t pitches[4] = { stride, 0, 0, 0 };
+        uint32_t offsets[4] = { offset, 0, 0, 0 };
+        uint64_t mods[4]    = { mod, 0, 0, 0 };
+        int ret = -1;
+        if (mod != DRM_FORMAT_MOD_INVALID) {
+            ret = drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                             handles, pitches, offsets, mods,
+                                             &drm->scanout_fbs[i], DRM_MODE_FB_MODIFIERS);
+        }
+        if (ret != 0) {
+            ret = drmModeAddFB2(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                handles, pitches, offsets, &drm->scanout_fbs[i], 0);
+        }
+        if (ret != 0) {
+            fprintf(stderr, "[drm] drmModeAddFB2 failed for scanout[%u]\n", i);
+            return false;
+        }
+
+        out_descs[i] = (struct swm_drm_fb_desc){
+            .dmabuf_fd = fd,
+            .width = w,
+            .height = h,
+            .stride = stride,
+            .offset = offset,
+            .drm_format = DRM_FORMAT_XRGB8888,
+            .modifier = mod,
+        };
+    }
+    return true;
+}
+
+/* ---------- Backend Ops ---------- */
+
+static void drm_get_size(struct swm_backend *b, int *out_w, int *out_h) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    if (out_w) *out_w = (int)drm->mode.hdisplay;
+    if (out_h) *out_h = (int)drm->mode.vdisplay;
+}
+
+static bool drm_has_hw_cursor(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    return drm->hw_cursor_ok;
+}
+
+static void drm_apply_input_config(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    /* Re-scan devices to apply updated natural_scroll / tap_to_click / accel_speed */
+    scan_input_devices(drm);
+}
+
+static bool drm_present_frame(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    struct swm_server *s = drm->base.server;
+
+    if (!drm->seat_active || drm->page_flip_pending || drm->drm_fd < 0) {
+        return false;
+    }
+
+    struct swm_view *fs = (!s->layout.overview_active)
+        ? swm_layout_fullscreen_view(&s->layout) : NULL;
+    update_vrr_state(drm, fs != NULL && fs->mapped);
+
+    /* Fast path: bypass Vulkan composition completely for matching fullscreen DMA-BUF */
+    if (try_direct_scanout(drm)) {
+        return true;
+    }
+
+    uint32_t idx = drm->back_idx;
+    if (!swm_vk_render_drm_frame(s->vk, s, idx)) {
+        return false;
+    }
+
+    int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
+                              DRM_MODE_PAGE_FLIP_EVENT, drm);
+    if (ret != 0) {
+        if (errno == EBUSY) {
+            return false;
+        }
+        /* Attempt CRTC mode restore on flip error */
+        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
+                       0, 0, &drm->connector_id, 1, &drm->mode);
+        return true;
+    }
+
+    drm->back_idx = (idx + 1u) % DRM_FB_COUNT;
+    drm->page_flip_pending = true;
+    s->host_frame_pending = true;
+    return true;
+}
+
+static void drm_destroy(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+
+    if (drm->inotify_ev) wl_event_source_remove(drm->inotify_ev);
+    if (drm->inotify_fd >= 0) close(drm->inotify_fd);
+    if (drm->li_ev) wl_event_source_remove(drm->li_ev);
+    if (drm->li) libinput_unref(drm->li);
+
+    if (drm->drm_ev) wl_event_source_remove(drm->drm_ev);
+    if (drm->drm_fd >= 0) {
+        if (drm->hw_cursor_ok) {
+            drmModeSetCursor(drm->drm_fd, drm->crtc_id, 0, 0, 0);
+        }
+        if (drm->saved_crtc && drm->seat_active) {
+            drmModeSetCrtc(drm->drm_fd, drm->saved_crtc->crtc_id,
+                           drm->saved_crtc->buffer_id,
+                           drm->saved_crtc->x, drm->saved_crtc->y,
+                           &drm->connector_id, 1, &drm->saved_crtc->mode);
+        }
+        if (drm->saved_crtc) drmModeFreeCrtc(drm->saved_crtc);
+
+        for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+            if (drm->scanout_fbs[i]) drmModeRmFB(drm->drm_fd, drm->scanout_fbs[i]);
+            if (drm->scanout_fds[i] >= 0) close(drm->scanout_fds[i]);
+            if (drm->scanout_bos[i]) gbm_bo_destroy(drm->scanout_bos[i]);
+        }
+        if (drm->cursor_bo) gbm_bo_destroy(drm->cursor_bo);
+        if (drm->gbm) gbm_device_destroy(drm->gbm);
+
+        if (drm->seat && drm->drm_dev_id >= 0) {
+            libseat_close_device(drm->seat, drm->drm_dev_id);
+        }
+        close(drm->drm_fd);
+    }
+
+    if (drm->seat_ev) wl_event_source_remove(drm->seat_ev);
+    if (drm->seat) libseat_close_seat(drm->seat);
+    free(drm);
+}
+
+static const struct swm_backend_ops drm_ops = {
+    .destroy = drm_destroy,
+    .get_size = drm_get_size,
+    .present_frame = drm_present_frame,
+    .has_hw_cursor = drm_has_hw_cursor,
+    .apply_input_config = drm_apply_input_config,
+};
+
+struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz) {
+    struct drm_backend *drm = calloc(1, sizeof(*drm));
+    if (!drm) return NULL;
+
+    drm->base.ops = &drm_ops;
+    drm->base.server = s;
+    drm->base.is_drm = true;
+    drm->drm_fd = -1;
+    drm->drm_dev_id = -1;
+    drm->inotify_fd = -1;
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        drm->scanout_fds[i] = -1;
+    }
+
+    drm->seat = libseat_open_seat(&seat_listener, drm);
+    if (!drm->seat) {
+        fprintf(stderr, "[drm] libseat_open_seat failed (ensure seatd/logind is active on a TTY)\n");
+        free(drm);
+        return NULL;
+    }
+
+    /* Wait for initial seat enable event */
+    for (int tries = 0; tries < 50 && !drm->seat_ready; tries++) {
+        if (libseat_dispatch(drm->seat, 100) < 0) break;
+    }
+    if (!drm->seat_active) {
+        fprintf(stderr, "[drm] seat was not enabled\n");
+        drm_destroy(&drm->base);
+        return NULL;
+    }
+
+    drm->seat_ev = wl_event_loop_add_fd(s->loop, libseat_get_fd(drm->seat),
+                                        WL_EVENT_READABLE, on_seat_event, drm);
+
+    /* Probe /dev/dri/card0..3 via libseat */
+    for (int card = 0; card < 4; card++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/dri/card%d", card);
+        int fd = -1;
+        int dev_id = libseat_open_device(drm->seat, path, &fd);
+        if (dev_id < 0 || fd < 0) continue;
+
+        drm->drm_fd = fd;
+        drm->drm_dev_id = dev_id;
+        if (pick_drm_output(drm, width, height, hz)) {
+            fprintf(stderr, "[drm] opened %s -> %s (%ux%u@%uHz, vrr=%s)\n",
+                    path, drm->output_name,
+                    drm->mode.hdisplay, drm->mode.vdisplay, drm->mode.vrefresh,
+                    drm->vrr_capable ? "capable" : "no");
+            break;
+        }
+        libseat_close_device(drm->seat, dev_id);
+        close(fd);
+        drm->drm_fd = -1;
+        drm->drm_dev_id = -1;
+    }
+
+    if (drm->drm_fd < 0) {
+        fprintf(stderr, "[drm] no usable KMS card with connected output found\n");
+        drm_destroy(&drm->base);
+        return NULL;
+    }
+
+    struct swm_drm_fb_desc fb_descs[DRM_FB_COUNT];
+    if (!alloc_scanout_buffers(drm, fb_descs)) {
+        drm_destroy(&drm->base);
+        return NULL;
+    }
+
+    /* Initialize headless Vulkan targeting the GBM scanout BOs */
+    s->vk = swm_vk_create_drm(fb_descs, DRM_FB_COUNT);
+    if (!s->vk) {
+        fprintf(stderr, "[drm] failed to initialize headless Vulkan DRM renderer\n");
+        drm_destroy(&drm->base);
+        return NULL;
+    }
+
+    /* Update server config refresh rate to actual selected KMS mode */
+    if (drm->mode.vrefresh > 0) {
+        s->config.output_hz = (int)drm->mode.vrefresh;
+    }
+
+    /* Initial modeset onto buffer 0 */
+    if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[0],
+                       0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+        fprintf(stderr, "[drm] drmModeSetCrtc failed: %s\n", strerror(errno));
+        drm_destroy(&drm->base);
+        return NULL;
+    }
+    drm->back_idx = 1;
+
+    /* Center initial cursor position & upload HW cursor */
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    s->pointer_x = ((double)drm->mode.hdisplay / sc) * 0.5;
+    s->pointer_y = ((double)drm->mode.vdisplay / sc) * 0.5;
+    setup_hw_cursor(drm);
+
+    drm->drm_ev = wl_event_loop_add_fd(s->loop, drm->drm_fd,
+                                       WL_EVENT_READABLE, on_drm_event, drm);
+
+    /* Initialize libinput path backend + inotify hotplug */
+    drm->li = libinput_path_create_context(&li_iface, drm);
+    if (drm->li) {
+        scan_input_devices(drm);
+        drm->li_ev = wl_event_loop_add_fd(s->loop, libinput_get_fd(drm->li),
+                                          WL_EVENT_READABLE, on_libinput_event, drm);
+    }
+    drm->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (drm->inotify_fd >= 0) {
+        drm->inotify_wd = inotify_add_watch(drm->inotify_fd, "/dev/input", IN_CREATE);
+        if (drm->inotify_wd >= 0) {
+            drm->inotify_ev = wl_event_loop_add_fd(s->loop, drm->inotify_fd,
+                                                   WL_EVENT_READABLE, on_inotify_event, drm);
+        }
+    }
+
+    return &drm->base;
+}

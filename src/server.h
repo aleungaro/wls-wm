@@ -70,6 +70,11 @@ struct swm_dmabuf {
 
     /* Cached Vulkan texture owned by this wl_buffer (zero re-import per commit) */
     struct swm_vk_texture *vk_tex;
+
+    /* Cached DRM framebuffer ID for zero-copy fullscreen Direct Scanout */
+    uint32_t drm_fb_id;
+    int drm_fd;
+    bool drm_scanout_failed;
 };
 
 /* ---------- Wayland Surface ---------- */
@@ -326,7 +331,17 @@ struct swm_render_item {
     bool focused;
 };
 
-/* ---------- Backend Interface (Nested Wayland now; DRM/KMS in Phase 2) ---------- */
+/* ---------- Backend Interface (Nested Wayland & Bare-Metal DRM/KMS) ---------- */
+
+struct swm_drm_fb_desc {
+    int dmabuf_fd;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t offset;
+    uint32_t drm_format;
+    uint64_t modifier;
+};
 
 struct swm_backend_ops {
     void (*destroy)(struct swm_backend *backend);
@@ -335,11 +350,16 @@ struct swm_backend_ops {
     void (*get_size)(struct swm_backend *backend, int *out_w, int *out_h);
     void (*prepare_frame)(struct swm_backend *backend);
     void (*request_frame)(struct swm_backend *backend);
+    /* Bare-metal DRM/KMS frame lifecycle (NULL for nested Wayland backend) */
+    bool (*present_frame)(struct swm_backend *backend);
+    bool (*has_hw_cursor)(struct swm_backend *backend);
+    void (*apply_input_config)(struct swm_backend *backend);
 };
 
 struct swm_backend {
     const struct swm_backend_ops *ops;
     struct swm_server *server;
+    bool is_drm;
 };
 
 /* ---------- Config & Keybindings ---------- */
@@ -349,6 +369,19 @@ enum swm_mod_bit {
     SWM_MOD_SUPER = 1u << 1,
     SWM_MOD_SHIFT = 1u << 2,
     SWM_MOD_CTRL  = 1u << 3,
+    SWM_MOD_DEFAULT = 1u << 4, /* Symbolic "Mod" resolved to Alt (nested) or Super (DRM) */
+};
+
+enum swm_vrr_mode {
+    SWM_VRR_AUTO = 0, /* Enable VRR on fullscreen when monitor supports it */
+    SWM_VRR_ON   = 1, /* Always enable VRR when supported */
+    SWM_VRR_OFF  = 2, /* Never enable VRR */
+};
+
+enum swm_backend_pref {
+    SWM_BACKEND_AUTO   = 0,
+    SWM_BACKEND_NESTED = 1,
+    SWM_BACKEND_DRM    = 2,
 };
 
 enum swm_action_type {
@@ -430,6 +463,17 @@ struct swm_edge_bind {
 
 struct swm_config {
     uint32_t mod_mask; /* Default modifier represented by "Mod" (Alt in nested, Super on TTY) */
+    bool mod_auto;     /* True when mod = auto (resolves based on active backend) */
+    enum swm_backend_pref backend_pref;
+    enum swm_vrr_mode vrr_mode;
+    bool direct_scanout;
+    char *output_name; /* Optional DRM connector name (e.g. "DP-1"), NULL = auto */
+
+    /* libinput pointer/touchpad ergonomics (bare-metal DRM mode) */
+    bool natural_scroll;
+    bool tap_to_click;
+    double accel_speed; /* -1.0 .. 1.0 */
+
     int output_w;      /* Startup resolution width (default 1280) */
     int output_h;      /* Startup resolution height (default 720) */
     int output_hz;     /* Preferred refresh rate in Hz (default 60; used on DRM/KMS) */
@@ -451,6 +495,7 @@ struct swm_config {
 
 void swm_config_init_defaults(struct swm_config *cfg);
 void swm_config_free(struct swm_config *cfg);
+void swm_config_resolve_mod(struct swm_config *cfg, bool is_drm);
 bool swm_config_load_file(struct swm_config *cfg, const char *path);
 bool swm_config_load_auto(struct swm_config *cfg, const char *override_path);
 bool swm_config_reload(struct swm_config *cfg);
@@ -591,14 +636,16 @@ bool swm_dmabuf_init(struct swm_server *s);
 bool swm_buffer_is_dmabuf(struct wl_resource *buffer_res);
 struct swm_dmabuf *swm_dmabuf_from_resource(struct wl_resource *buffer_res);
 
-/* backend_nested.c */
+/* backend_nested.c & backend_drm.c */
 struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, int height);
+struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz);
 void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t state,
                                xkb_keysym_t sym, uint32_t mods);
 
 /* vk_render.c */
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
                                      uint32_t width, uint32_t height);
+struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
@@ -612,6 +659,7 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
 bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height);
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s);
+bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx);
 
 /* overlay.c */
 void swm_overlay_rebuild(struct swm_server *s);

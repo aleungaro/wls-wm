@@ -445,6 +445,47 @@ static void test_remember_rule_workspace_uaf_regression(void) {
     printf("[PASS] S1 Remember-rule workspace routing UAF regression (ASan)\n");
 }
 
+static void test_v04_drm_config_and_mod_auto(void) {
+    const char *p = "/tmp/scrollwm_v04_cfg.conf";
+    FILE *f = fopen(p, "w");
+    assert(f);
+    fprintf(f,
+            "backend        = drm\n"
+            "output         = DP-1\n"
+            "resolution     = 3840x2160@120\n"
+            "scale          = 1.5\n"
+            "vrr            = on\n"
+            "direct_scanout = true\n"
+            "mod            = auto\n"
+            "natural_scroll = true\n"
+            "tap_to_click   = false\n"
+            "accel_speed    = 0.25\n"
+            "bind = Mod+Return, spawn alacritty\n");
+    fclose(f);
+
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(swm_config_load_file(&cfg, p));
+    assert(cfg.backend_pref == SWM_BACKEND_DRM);
+    assert(cfg.output_name && strcmp(cfg.output_name, "DP-1") == 0);
+    assert(cfg.output_w == 3840 && cfg.output_h == 2160 && cfg.output_hz == 120);
+    assert(cfg.vrr_mode == SWM_VRR_ON);
+    assert(cfg.direct_scanout);
+    assert(cfg.mod_auto);
+    assert(cfg.natural_scroll && !cfg.tap_to_click && fabs(cfg.accel_speed - 0.25) < 1e-6);
+
+    /* mod = auto resolves to Super on DRM/KMS and Alt when nested */
+    swm_config_resolve_mod(&cfg, true);
+    assert(cfg.mod_mask == SWM_MOD_SUPER);
+    const struct swm_keybind *b = swm_config_match_bind(&cfg, SWM_MOD_SUPER, XKB_KEY_Return);
+    assert(b && b->action == SWM_ACT_SPAWN);
+    assert(swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_Return) == NULL);
+
+    swm_config_free(&cfg);
+    unlink(p);
+    printf("[PASS] v0.4 DRM/KMS config (backend, output, vrr, direct_scanout, libinput, mod=auto)\n");
+}
+
 static void test_overlay_truncation_safety(void) {
     struct swm_keybind b = {
         .mods = SWM_MOD_SUPER | SWM_MOD_ALT | SWM_MOD_CTRL | SWM_MOD_SHIFT,
@@ -470,7 +511,8 @@ int main(void) {
     test_floating_sticky_rules_and_struts();
     test_maximize_fullscreen_and_resize();
     test_remember_rule_workspace_uaf_regression();
+    test_v04_drm_config_and_mod_auto();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.3 tests passed!\n");
+    printf("All scrollwm v0.4 tests passed!\n");
     return 0;
 }

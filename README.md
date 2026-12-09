@@ -2,10 +2,11 @@
 
 A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11** with a **Vulkan** renderer, combining ideas from [niri](https://github.com/YaLTeR/niri) and **Enlightenment**—built for high performance and **large displays (4K, 21:9, 32:9)**.
 
-## Highlights (v0.3)
+## Highlights (v0.4)
 
-- **Zero compositor framework dependencies** — plain C11 + `Makefile` linking directly against `libwayland-server`, `libwayland-client`, `libvulkan`, `libxkbcommon`, and `libdrm`.
-- **Vulkan-first rendering & 4K efficiency** — single push-constant graphics pipeline with embedded SPIR-V shaders, GPU-native compressed/tiled DMA-BUF modifier discovery (`VkDrmFormatModifierPropertiesListEXT`), cached DMA-BUF textures (0 per-frame GPU waits), deferred 2-frame texture retirement, host `wl_surface_frame` VBlank pacing, and zero-FBO Scale Overview zoom.
+- **Zero compositor framework dependencies** — plain C11 + `Makefile` linking directly against `libwayland-server`, `libwayland-client`, `libvulkan`, `libxkbcommon`, `libdrm`, `libgbm`, `libseat`, and `libinput` (zero `libudev`/`systemd`/`wlroots`/`Cairo`/`FreeType`).
+- **Dual Backend (Bare-Metal TTY DRM/KMS + Nested Wayland)** — auto-detects raw Linux TTY (`--drm`) vs nested Wayland (`--nested`), with rootless `libseat` session handoff, `Ctrl+Alt+F1..F12` VT switching, `libinput` + kernel `inotify` hotplug, 64×64 hardware cursor (plus Vulkan fallback cursor), and `mod = auto` (`Super` on TTY, `Alt` nested).
+- **Vulkan-First Rendering & 4K Efficiency** — headless Vulkan-to-GBM scanout target on DRM/KMS, zero-copy fullscreen **Direct Scanout**, dynamic **VRR / Adaptive Sync** (`vrr = auto | on | off`), async per-frame SHM staging ring (zero `vkQueueWaitIdle` stalls), `VK_EXT_queue_family_foreign` DMA-BUF barriers, deferred 2-frame texture retirement, and zero-FBO Scale Overview zoom.
 - **2D Spatial Canvas & Full Window Sizing** — dynamic vertical workspaces stacked along `Y`, each owning an infinite horizontal strip along `X`, with big-screen `%`/`px` width presets, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), interactive `Mod+Right-Drag` resize, vertical column stacking (`consume-window` / `expel-window`), and `center-column`.
 - **Enlightenment Remember Rules & Sticky PiP** — declarative per-app window rules (`rule = app_id:...`), floating windows (`Mod+v`, draggable with `Mod+Left-Drag`), and workspace-pinned sticky PiP windows (`Mod+s`).
 - **External Shelves (`wlr-layer-shell`)** — run lightweight bars, docks, wallpapers, and launchers (`waybar`, `fuzzel`, `eww`, `mako`) with full anchor/margin/exclusive-strut support and keyboard interactivity.
@@ -16,11 +17,11 @@ A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11
 
 Build tools: `gcc`, `make`, `pkg-config`, `wayland-scanner`, `glslc`, `xxd`.
 
-Libraries: `wayland`, `vulkan-icd-loader`, `vulkan-headers`, `libxkbcommon`, `libdrm`.
+Libraries: `wayland`, `vulkan-icd-loader`, `vulkan-headers`, `libxkbcommon`, `libdrm`, `mesa` (`libgbm`), `seatd` (`libseat`), `libinput`.
 
 On Arch Linux:
 ```bash
-sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc libxkbcommon libdrm vim
+sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc libxkbcommon libdrm mesa seatd libinput vim
 ```
 
 ## Build & Test
@@ -34,7 +35,9 @@ make clean         # Remove build artifacts
 ## Usage
 
 ```bash
-./build/scrollwm                    # Uses resolution & scale from config.conf
+./build/scrollwm                    # Auto-selects DRM/KMS on TTY or nested under Wayland
+./build/scrollwm --drm              # Force bare-metal DRM/KMS + libseat + libinput mode
+./build/scrollwm --nested           # Force nested Wayland mode
 ./build/scrollwm 1920 1080          # Override startup resolution via CLI
 ./build/scrollwm -c /path/to.conf   # Explicit config file
 ```
@@ -55,12 +58,19 @@ SWM_VK_VALIDATION=1 ./build/scrollwm
 ### Example `config.conf`
 
 ```ini
-resolution    = 1920x1080                 # WxH or WxH@Hz (CLI overrides)
-scale         = 1.0                       # fractional HiDPI supported (0.5..4.0)
-mod           = alt                       # alt (nested) | super (TTY)
-center_mode   = on-overflow               # on-overflow | always | never
-widths        = 33%, 50%, 66%, 100%       # supports % and px (e.g. 960px)
-edge_dwell_ms = 220                       # hot-edge trigger delay (ms)
+backend        = auto                     # auto | nested | drm
+output         = auto                     # auto | DP-1 | HDMI-A-1 | eDP-1
+resolution     = 2560x1440@144            # WxH or WxH@Hz (CLI overrides)
+scale          = 1.0                      # fractional HiDPI supported (0.5..4.0)
+vrr            = auto                     # auto (fullscreen) | on | off
+direct_scanout = true                     # zero-copy fullscreen DRM scanout bypass
+mod            = auto                     # auto (Alt nested / Super TTY) | alt | super
+center_mode    = on-overflow              # on-overflow | always | never
+widths         = 33%, 50%, 66%, 100%      # supports % and px (e.g. 960px)
+edge_dwell_ms  = 220                      # hot-edge trigger delay (ms)
+natural_scroll = false                    # libinput natural scrolling
+tap_to_click   = true                     # libinput touchpad tap-to-click
+accel_speed    = 0.0                      # libinput pointer accel (-1.0..1.0)
 
 # Enlightenment Remember window rules (match app_id: and/or title:)
 rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px
@@ -100,5 +110,5 @@ bind = Mod+Shift+e,        quit
 
 - **v0.1:** Minimal nested Wayland + Vulkan compositor, scrollable strip, spring camera, XDG config, hotkey overlay.
 - **v0.2:** 2D dynamic workspaces, column stacking (`consume`/`expel`), big-screen `%`/`px` presets, `center-column`, zero-FBO Scale Windows Overview, Enlightenment hot edges.
-- **v0.3 (Current):** Startup `resolution`/`scale` config, Enlightenment Remember rules, floating & sticky PiP windows (`Mod+Left-Drag`), `wlr-layer-shell` shelves, fractional scaling & viewporter, GPU-native tiled DMA-BUF modifiers, host VBlank frame pacing.
-- **v0.4:** Bare-metal DRM/KMS + GBM + `libseat` + `libinput` backend, direct scanout, per-output VRR, multi-monitor strips, `xwayland-satellite`.
+- **v0.3 / v0.3.1:** Startup `resolution`/`scale` config, Enlightenment Remember rules, floating & sticky PiP windows (`Mod+Left-Drag`), maximize/fullscreen/resize (`Mod+Right-Drag`), `wlr-layer-shell` shelves, fractional scaling & viewporter, async SHM staging ring, security/perf hardening.
+- **v0.4 (Current):** Bare-metal DRM/KMS + GBM + `libseat` + `libinput` (zero `libudev`, kernel `inotify` hotplug), headless Vulkan scanout, zero-copy fullscreen Direct Scanout, dynamic VRR / Adaptive Sync, 64×64 hardware cursor (+ Vulkan fallback), `Ctrl+Alt+F1..F12` VT switching, `VK_EXT_queue_family_foreign` barriers, `mod = auto`.

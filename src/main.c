@@ -51,7 +51,9 @@ static void render_and_pace(struct swm_server *s) {
             s->backend->ops->prepare_frame(s->backend);
         }
         bool presented = true;
-        if (s->vk) {
+        if (s->backend && s->backend->ops->present_frame) {
+            presented = s->backend->ops->present_frame(s->backend);
+        } else if (s->vk) {
             presented = swm_vk_render_frame(s->vk, s);
         }
         if (!presented) {
@@ -147,10 +149,15 @@ int main(int argc, char **argv) {
     int cli_w = 0;
     int cli_h = 0;
     const char *config_path = NULL;
+    int cli_backend = -1; /* -1 = config/auto, 0 = nested, 1 = drm */
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             config_path = argv[++i];
+        } else if (strcmp(argv[i], "--drm") == 0) {
+            cli_backend = 1;
+        } else if (strcmp(argv[i], "--nested") == 0) {
+            cli_backend = 0;
         } else if (i + 1 < argc && atoi(argv[i]) >= 320 && atoi(argv[i + 1]) >= 240) {
             cli_w = atoi(argv[i]);
             cli_h = atoi(argv[i + 1]);
@@ -167,6 +174,21 @@ int main(int argc, char **argv) {
     server.overlay_dirty = true;
 
     swm_config_load_auto(&server.config, config_path);
+
+    bool use_drm = false;
+    if (cli_backend == 1) {
+        use_drm = true;
+    } else if (cli_backend == 0) {
+        use_drm = false;
+    } else if (server.config.backend_pref == SWM_BACKEND_DRM) {
+        use_drm = true;
+    } else if (server.config.backend_pref == SWM_BACKEND_NESTED) {
+        use_drm = false;
+    } else {
+        const char *wd = getenv("WAYLAND_DISPLAY");
+        use_drm = (!wd || wd[0] == '\0');
+    }
+    swm_config_resolve_mod(&server.config, use_drm);
 
     int width  = cli_w > 0 ? cli_w : server.config.output_w;
     int height = cli_h > 0 ? cli_h : server.config.output_h;
@@ -191,25 +213,35 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    server.backend = swm_backend_nested_create(&server, width, height);
-    if (!server.backend) {
-        return 1;
-    }
+    if (use_drm) {
+        server.backend = swm_backend_drm_create(&server, width, height, server.config.output_hz);
+        if (!server.backend) {
+            return 1;
+        }
+        if (server.backend->ops->get_size) {
+            server.backend->ops->get_size(server.backend, &width, &height);
+        }
+        swm_layout_resize_viewport(&server.layout, (double)width / scale, (double)height / scale, scale);
+    } else {
+        server.backend = swm_backend_nested_create(&server, width, height);
+        if (!server.backend) {
+            return 1;
+        }
+        /* Host compositor (e.g. niri) may have configured a different window size during startup */
+        if (server.backend->ops->get_size) {
+            server.backend->ops->get_size(server.backend, &width, &height);
+        }
+        swm_layout_resize_viewport(&server.layout, (double)width / scale, (double)height / scale, scale);
 
-    /* Host compositor (e.g. niri) may have configured a different window size during startup */
-    if (server.backend->ops->get_size) {
-        server.backend->ops->get_size(server.backend, &width, &height);
-    }
-    swm_layout_resize_viewport(&server.layout, (double)width / scale, (double)height / scale, scale);
-
-    server.vk = swm_vk_create_wayland(
-        server.backend->ops->get_wl_display(server.backend),
-        server.backend->ops->get_wl_surface(server.backend),
-        (uint32_t)width, (uint32_t)height);
-    if (!server.vk) {
-        fprintf(stderr, "[scrollwm] failed to initialize Vulkan renderer\n");
-        server.backend->ops->destroy(server.backend);
-        return 1;
+        server.vk = swm_vk_create_wayland(
+            server.backend->ops->get_wl_display(server.backend),
+            server.backend->ops->get_wl_surface(server.backend),
+            (uint32_t)width, (uint32_t)height);
+        if (!server.vk) {
+            fprintf(stderr, "[scrollwm] failed to initialize Vulkan renderer\n");
+            server.backend->ops->destroy(server.backend);
+            return 1;
+        }
     }
 
     server.socket_name = wl_display_add_socket_auto(server.display);
@@ -224,8 +256,11 @@ int main(int argc, char **argv) {
     server.edge_timer = wl_event_loop_add_timer(server.loop, on_edge_timer, &server);
 
     fprintf(stderr,
-            "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan nested %dx%d, config=%s)\n",
-            server.socket_name, width, height,
+            "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, config=%s)\n",
+            server.socket_name,
+            use_drm ? "DRM/KMS" : "nested",
+            width, height, server.config.output_hz,
+            (server.config.mod_mask == SWM_MOD_SUPER) ? "Super" : "Alt",
             server.config.path ? server.config.path : "built-in defaults");
 
     swm_schedule_redraw(&server);

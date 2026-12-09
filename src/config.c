@@ -10,19 +10,26 @@
 #include <unistd.h>
 
 static const char *DEFAULT_CONFIG_TEXT =
-    "# scrollwm configuration (v0.3 — Enlightenment x Niri big-screen edition)\n"
+    "# scrollwm configuration (v0.4 — Bare-Metal DRM/KMS + Vulkan edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $SCROLLWM_CONFIG\n"
     "#   3. $XDG_CONFIG_HOME/scrollwm/config.conf (default: ~/.config/scrollwm/config.conf)\n"
     "#\n"
-    "# Output & layout options:\n"
-    "#   resolution    = 1280x720             (or 1920x1080, 2560x1440@144; CLI overrides)\n"
-    "#   scale         = 1.0                  (fractional HiDPI supported, e.g. 1.25, 1.5)\n"
-    "#   mod           = alt | super\n"
-    "#   center_mode   = on-overflow | always | never\n"
-    "#   widths        = 33%, 50%, 66%, 100%  (supports % and px, e.g. 960px)\n"
-    "#   edge_dwell_ms = 220                  (Enlightenment hot-edge dwell delay)\n"
+    "# Output, backend & input options:\n"
+    "#   backend        = auto | nested | drm  (auto picks DRM on TTY, nested under Wayland)\n"
+    "#   output         = auto                 (or DRM connector name, e.g. DP-1, HDMI-A-1)\n"
+    "#   resolution     = 1280x720             (or 2560x1440@144, 3840x2160@120; CLI overrides)\n"
+    "#   scale          = 1.0                  (fractional HiDPI supported, e.g. 1.25, 1.5)\n"
+    "#   vrr            = auto | on | off      (Adaptive Sync on VRR-capable DRM monitors)\n"
+    "#   direct_scanout = true | false         (zero-copy fullscreen DRM scanout bypass)\n"
+    "#   mod            = auto | alt | super   (auto = Alt nested, Super on bare-metal TTY)\n"
+    "#   center_mode    = on-overflow | always | never\n"
+    "#   widths         = 33%, 50%, 66%, 100%  (supports % and px, e.g. 960px)\n"
+    "#   edge_dwell_ms  = 220                  (Enlightenment hot-edge dwell delay)\n"
+    "#   natural_scroll = false                (libinput touchpad/wheel natural scrolling)\n"
+    "#   tap_to_click   = true                 (libinput touchpad tap-to-click)\n"
+    "#   accel_speed    = 0.0                  (libinput pointer speed: -1.0..1.0)\n"
     "#\n"
     "# Enlightenment Remember window rules:\n"
     "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
@@ -38,12 +45,19 @@ static const char *DEFAULT_CONFIG_TEXT =
     "#   center-column | toggle-floating | toggle-sticky\n"
     "#   toggle-overview | close | show-hotkeys | reload-config | quit\n"
     "\n"
-    "resolution    = 1280x720\n"
-    "scale         = 1.0\n"
-    "mod           = alt\n"
-    "center_mode   = on-overflow\n"
-    "widths        = 33%, 50%, 66%, 100%\n"
-    "edge_dwell_ms = 220\n"
+    "backend        = auto\n"
+    "output         = auto\n"
+    "resolution     = 1280x720\n"
+    "scale          = 1.0\n"
+    "vrr            = auto\n"
+    "direct_scanout = true\n"
+    "mod            = auto\n"
+    "center_mode    = on-overflow\n"
+    "widths         = 33%, 50%, 66%, 100%\n"
+    "edge_dwell_ms  = 220\n"
+    "natural_scroll = false\n"
+    "tap_to_click   = true\n"
+    "accel_speed    = 0.0\n"
     "\n"
     "# Enlightenment-style Remember window rules\n"
     "rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
@@ -163,13 +177,35 @@ void swm_config_free(struct swm_config *cfg) {
         cfg->rules[i].match_title = NULL;
     }
     cfg->rule_count = 0;
+    free(cfg->output_name);
+    cfg->output_name = NULL;
     free(cfg->path);
     cfg->path = NULL;
+}
+
+void swm_config_resolve_mod(struct swm_config *cfg, bool is_drm) {
+    if (!cfg) return;
+    if (cfg->mod_auto) {
+        cfg->mod_mask = is_drm ? SWM_MOD_SUPER : SWM_MOD_ALT;
+    }
+    for (int i = 0; i < cfg->bind_count; i++) {
+        if (cfg->binds[i].mods & (uint32_t)SWM_MOD_DEFAULT) {
+            cfg->binds[i].mods &= ~(uint32_t)SWM_MOD_DEFAULT;
+            cfg->binds[i].mods |= cfg->mod_mask;
+        }
+    }
 }
 
 void swm_config_init_defaults(struct swm_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mod_mask = SWM_MOD_ALT;
+    cfg->mod_auto = true;
+    cfg->backend_pref = SWM_BACKEND_AUTO;
+    cfg->vrr_mode = SWM_VRR_AUTO;
+    cfg->direct_scanout = true;
+    cfg->natural_scroll = false;
+    cfg->tap_to_click = true;
+    cfg->accel_speed = 0.0;
     cfg->output_w = 1280;
     cfg->output_h = 720;
     cfg->output_hz = 60;
@@ -180,7 +216,7 @@ void swm_config_init_defaults(struct swm_config *cfg) {
 
     add_edge_bind(cfg, SWM_EDGE_TOP_LEFT, SWM_ACT_TOGGLE_OVERVIEW, NULL);
 
-    uint32_t m = cfg->mod_mask;
+    uint32_t m = SWM_MOD_DEFAULT;
     add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "alacritty");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
@@ -348,7 +384,7 @@ static bool parse_combo(const struct swm_config *cfg, char *combo,
         if (*part == '\0') continue;
 
         if (streq_ci(part, "Mod")) {
-            mods |= cfg->mod_mask;
+            mods |= cfg->mod_auto ? SWM_MOD_DEFAULT : cfg->mod_mask;
         } else if (streq_ci(part, "Alt") || streq_ci(part, "Mod1")) {
             mods |= SWM_MOD_ALT;
         } else if (streq_ci(part, "Super") || streq_ci(part, "Logo") || streq_ci(part, "Mod4")) {
@@ -457,6 +493,13 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     struct swm_config next;
     memset(&next, 0, sizeof(next));
     next.mod_mask = SWM_MOD_ALT;
+    next.mod_auto = true;
+    next.backend_pref = SWM_BACKEND_AUTO;
+    next.vrr_mode = SWM_VRR_AUTO;
+    next.direct_scanout = true;
+    next.natural_scroll = false;
+    next.tap_to_click = true;
+    next.accel_speed = 0.0;
     next.output_w = 1280;
     next.output_h = 720;
     next.output_hz = 60;
@@ -488,7 +531,59 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         char *key = trim(s);
         char *val = trim(eq + 1);
 
-        if (streq_ci(key, "resolution")) {
+        if (streq_ci(key, "backend")) {
+            if (streq_ci(val, "auto"))        next.backend_pref = SWM_BACKEND_AUTO;
+            else if (streq_ci(val, "nested")) next.backend_pref = SWM_BACKEND_NESTED;
+            else if (streq_ci(val, "drm"))    next.backend_pref = SWM_BACKEND_DRM;
+            else {
+                fprintf(stderr, "[config] %s:%d: invalid backend '%s' (use auto, nested, or drm)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "output")) {
+            free(next.output_name);
+            next.output_name = (streq_ci(val, "auto") || *val == '\0') ? NULL : strdup(val);
+        } else if (streq_ci(key, "vrr")) {
+            if (streq_ci(val, "auto"))     next.vrr_mode = SWM_VRR_AUTO;
+            else if (streq_ci(val, "on") || streq_ci(val, "true") || strcmp(val, "1") == 0)
+                                           next.vrr_mode = SWM_VRR_ON;
+            else if (streq_ci(val, "off") || streq_ci(val, "false") || strcmp(val, "0") == 0)
+                                           next.vrr_mode = SWM_VRR_OFF;
+            else {
+                fprintf(stderr, "[config] %s:%d: invalid vrr '%s' (use auto, on, or off)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "direct_scanout")) {
+            if (!parse_bool(val, &next.direct_scanout)) {
+                fprintf(stderr, "[config] %s:%d: invalid direct_scanout '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "natural_scroll")) {
+            if (!parse_bool(val, &next.natural_scroll)) {
+                fprintf(stderr, "[config] %s:%d: invalid natural_scroll '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "tap_to_click")) {
+            if (!parse_bool(val, &next.tap_to_click)) {
+                fprintf(stderr, "[config] %s:%d: invalid tap_to_click '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "accel_speed")) {
+            char *end = NULL;
+            double spd = strtod(val, &end);
+            if (end == val || spd < -1.0 || spd > 1.0) {
+                fprintf(stderr, "[config] %s:%d: accel_speed must be -1.0..1.0\n", path, lineno);
+                ok = false;
+                break;
+            }
+            next.accel_speed = spd;
+        } else if (streq_ci(key, "resolution")) {
             if (!parse_resolution(val, &next.output_w, &next.output_h, &next.output_hz)) {
                 fprintf(stderr, "[config] %s:%d: invalid resolution '%s' (use WxH or WxH@Hz)\n",
                         path, lineno, val);
@@ -506,12 +601,17 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             }
             next.output_scale = sc;
         } else if (streq_ci(key, "mod")) {
-            if (streq_ci(val, "alt") || streq_ci(val, "mod1")) {
+            if (streq_ci(val, "auto")) {
+                next.mod_auto = true;
+                next.mod_mask = SWM_MOD_ALT;
+            } else if (streq_ci(val, "alt") || streq_ci(val, "mod1")) {
+                next.mod_auto = false;
                 next.mod_mask = SWM_MOD_ALT;
             } else if (streq_ci(val, "super") || streq_ci(val, "logo") || streq_ci(val, "mod4")) {
+                next.mod_auto = false;
                 next.mod_mask = SWM_MOD_SUPER;
             } else {
-                fprintf(stderr, "[config] %s:%d: unknown mod '%s' (use alt or super)\n",
+                fprintf(stderr, "[config] %s:%d: unknown mod '%s' (use auto, alt, or super)\n",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -723,7 +823,11 @@ const struct swm_keybind *swm_config_match_bind(const struct swm_config *cfg,
                                                 uint32_t mods, xkb_keysym_t sym) {
     xkb_keysym_t norm = xkb_keysym_to_lower(sym);
     for (int i = 0; i < cfg->bind_count; i++) {
-        if (cfg->binds[i].mods == mods && cfg->binds[i].sym == norm) {
+        uint32_t bm = cfg->binds[i].mods;
+        if (bm & (uint32_t)SWM_MOD_DEFAULT) {
+            bm = (bm & ~(uint32_t)SWM_MOD_DEFAULT) | cfg->mod_mask;
+        }
+        if (bm == mods && cfg->binds[i].sym == norm) {
             return &cfg->binds[i];
         }
     }

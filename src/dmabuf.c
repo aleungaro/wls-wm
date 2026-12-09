@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
+#include <xf86drmMode.h>
 
 static void dmabuf_buffer_destroy_req(struct wl_client *c, struct wl_resource *r) {
     wl_resource_destroy(r);
@@ -17,6 +18,10 @@ static const struct wl_buffer_interface dmabuf_buffer_impl = {
 static void dmabuf_buffer_resource_destroy(struct wl_resource *res) {
     struct swm_dmabuf *dma = wl_resource_get_user_data(res);
     if (!dma) return;
+    if (dma->drm_fb_id != 0 && dma->drm_fd >= 0) {
+        drmModeRmFB(dma->drm_fd, dma->drm_fb_id);
+        dma->drm_fb_id = 0;
+    }
     if (dma->vk_tex && dma->server && dma->server->vk) {
         swm_vk_retire_texture(dma->server->vk, dma->vk_tex);
         dma->vk_tex = NULL;
@@ -198,6 +203,7 @@ static void dmabuf_create_params(struct wl_client *client, struct wl_resource *r
         return;
     }
     dma->server = s;
+    dma->drm_fd = -1;
     for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
         dma->fds[i] = -1;
     }
