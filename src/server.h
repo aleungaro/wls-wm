@@ -432,6 +432,7 @@ enum swm_edge_zone {
 #define SWM_MAX_BINDS      128
 #define SWM_MAX_EDGE_BINDS 16
 #define SWM_MAX_RULES      64
+#define SWM_MAX_AUTOSTART  16
 
 struct swm_window_rule {
     char *match_app_id; /* Substring match (case-insensitive) */
@@ -493,6 +494,8 @@ struct swm_config {
     int edge_bind_count;
     struct swm_window_rule rules[SWM_MAX_RULES];
     int rule_count;
+    char *autostart[SWM_MAX_AUTOSTART];
+    int autostart_count;
     char *path;
 };
 

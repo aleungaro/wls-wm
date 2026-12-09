@@ -364,8 +364,14 @@ static int open_restricted(const char *path, int flags, void *user_data) {
     int fd = -1;
     int dev_id = libseat_open_device(drm->seat, path, &fd);
     if (dev_id < 0 || fd < 0) {
+        fprintf(stderr, "[drm] open_restricted(%s) failed: %s\n", path, strerror(errno));
         return -errno;
     }
+    /* Ensure non-blocking + CLOEXEC regardless of seat backend defaults */
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
     for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
         if (!drm->devs[i].used) {
             drm->devs[i].used = true;
@@ -425,6 +431,13 @@ static void scan_input_devices(struct drm_backend *drm) {
         struct libinput_device *dev = libinput_path_add_device(drm->li, path);
         if (dev) {
             configure_li_device(drm, dev);
+            bool has_kbd = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD);
+            bool has_ptr = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER);
+            if (has_kbd || has_ptr) {
+                fprintf(stderr, "[drm] input: %s (%s, kbd=%d ptr=%d)\n",
+                        libinput_device_get_name(dev), path,
+                        has_kbd ? 1 : 0, has_ptr ? 1 : 0);
+            }
         }
     }
     closedir(dir);
@@ -458,6 +471,10 @@ static void handle_li_key(struct drm_backend *drm, struct libinput_event_keyboar
     uint32_t key = libinput_event_keyboard_get_key(kev);
     enum libinput_key_state kstate = libinput_event_keyboard_get_key_state(kev);
     bool pressed = (kstate == LIBINPUT_KEY_STATE_PRESSED);
+    uint32_t seat_cnt = libinput_event_keyboard_get_seat_key_count(kev);
+    if ((pressed && seat_cnt != 1u) || (!pressed && seat_cnt != 0u)) {
+        return; /* Ignore duplicate key events across multiple attached keyboards */
+    }
 
     xkb_keycode_t kc = key + 8;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_state, kc);
@@ -480,6 +497,14 @@ static void handle_li_key(struct drm_backend *drm, struct libinput_event_keyboar
     drm->mods = mods;
 
     swm_seat_send_modifiers(s);
+
+    if (getenv("SWM_DEBUG_INPUT") != NULL) {
+        char kname[64] = { 0 };
+        xkb_keysym_get_name(sym, kname, sizeof(kname));
+        fprintf(stderr, "[drm-key] evdev=%u pressed=%d sym=0x%x(%s) mods=0x%x cfg_mod=0x%x\n",
+                key, pressed ? 1 : 0, (unsigned)sym, kname, mods, s->config.mod_mask);
+        fflush(stderr);
+    }
 
     /* Bare-metal VT switching: Ctrl+Alt+F1..F12 (or XF86Switch_VT_1..12) */
     if (pressed && drm->seat) {
@@ -530,7 +555,10 @@ static void handle_li_button(struct drm_backend *drm, struct libinput_event_poin
         return;
     }
 
-    if (btn == BTN_LEFT && st == 1u && (drm->mods & s->config.mod_mask) &&
+    bool mod_held = s->config.mod_mask != 0 &&
+                    ((drm->mods & s->config.mod_mask) == s->config.mod_mask);
+
+    if (btn == BTN_LEFT && st == 1u && mod_held &&
         s->pointer_focus && s->pointer_focus->floating && !s->pointer_focus->fullscreen &&
         !s->layout.overview_active) {
         swm_layout_focus_view(&s->layout, s->pointer_focus);
@@ -542,7 +570,7 @@ static void handle_li_button(struct drm_backend *drm, struct libinput_event_poin
         return;
     }
 
-    if (btn == BTN_RIGHT && st == 1u && (drm->mods & s->config.mod_mask) &&
+    if (btn == BTN_RIGHT && st == 1u && mod_held &&
         s->pointer_focus && !s->pointer_focus->fullscreen && !s->layout.overview_active) {
         swm_layout_focus_view(&s->layout, s->pointer_focus);
         swm_seat_set_keyboard_focus(s, s->pointer_focus);
@@ -571,7 +599,8 @@ static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointe
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
         double dy = libinput_event_pointer_get_scroll_value(
             pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
-        if (drm->mods & s->config.mod_mask) {
+        if (s->config.mod_mask != 0 &&
+            (drm->mods & s->config.mod_mask) == s->config.mod_mask) {
             swm_layout_scroll_delta(&s->layout, dy * 6.0);
             swm_schedule_redraw(s);
         } else {
@@ -1077,6 +1106,11 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->li = libinput_path_create_context(&li_iface, drm);
     if (drm->li) {
         scan_input_devices(drm);
+        libinput_dispatch(drm->li);
+        struct libinput_event *init_ev;
+        while ((init_ev = libinput_get_event(drm->li)) != NULL) {
+            libinput_event_destroy(init_ev);
+        }
         drm->li_ev = wl_event_loop_add_fd(s->loop, libinput_get_fd(drm->li),
                                           WL_EVENT_READABLE, on_libinput_event, drm);
     }

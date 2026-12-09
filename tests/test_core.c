@@ -295,6 +295,9 @@ static void test_config_parser(void) {
     assert(cfg.bind_count == 29);
     assert(cfg.edge_bind_count == 1);
     assert(cfg.rule_count == 2);
+    assert(cfg.autostart_count == 1);
+    assert(strstr(cfg.autostart[0], "scrolltb") != NULL);
+    assert(cfg.binds[0].arg && strcmp(cfg.binds[0].arg, "niri-term") == 0);
 
     unlink(xdg_file);
     rmdir(xdg_dir);
@@ -483,6 +486,33 @@ static void test_v04_drm_config_and_mod_auto(void) {
     const struct swm_keybind *b = swm_config_match_bind(&cfg, SWM_MOD_SUPER, XKB_KEY_Return);
     assert(b && b->action == SWM_ACT_SPAWN);
     assert(swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_Return) == NULL);
+
+    /* Composite mod = super+ctrl (e.g. macOS keyd Cmd+Ctrl layer) */
+    const char *p2 = "/tmp/scrollwm_mod_combo.conf";
+    FILE *f2 = fopen(p2, "w");
+    assert(f2);
+    fprintf(f2,
+            "mod = super+ctrl\n"
+            "bind = Mod+Return, spawn alacritty\n"
+            "bind = Mod+Shift+e, quit\n");
+    fclose(f2);
+    assert(swm_config_load_file(&cfg, p2));
+    swm_config_resolve_mod(&cfg, true);
+    assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
+    assert(swm_config_match_bind(&cfg, SWM_MOD_SUPER | SWM_MOD_CTRL, XKB_KEY_Return) != NULL);
+    assert(swm_config_match_bind(&cfg, SWM_MOD_SUPER | SWM_MOD_CTRL | SWM_MOD_SHIFT, XKB_KEY_e) != NULL);
+    assert(swm_config_match_bind(&cfg, SWM_MOD_SUPER, XKB_KEY_Return) == NULL);
+    unlink(p2);
+
+    /* Validate dedicated TTY and Nested configs */
+    assert(swm_config_load_file(&cfg, "config.tty.conf"));
+    assert(cfg.backend_pref == SWM_BACKEND_DRM);
+    assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
+    assert(cfg.autostart_count == 1);
+    assert(swm_config_load_file(&cfg, "config.nested.conf"));
+    assert(cfg.backend_pref == SWM_BACKEND_NESTED);
+    assert(cfg.mod_mask == SWM_MOD_ALT);
+    assert(cfg.autostart_count == 1);
 
     swm_config_free(&cfg);
     unlink(p);

@@ -313,17 +313,31 @@ int main(int argc, char **argv) {
         setenv("SCROLLWM_SOCKET", server.ipc_socket_path, 1);
     }
 
+    /* Launch configured startup programs (e.g. scrolltb) once sockets are ready */
+    for (int i = 0; i < server.config.autostart_count; i++) {
+        fprintf(stderr, "[scrollwm] autostart: %s\n", server.config.autostart[i]);
+        swm_spawn_cmd(&server, server.config.autostart[i]);
+    }
+
     struct wl_event_source *sigint = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, &server);
     struct wl_event_source *sigterm = wl_event_loop_add_signal(server.loop, SIGTERM, on_signal, &server);
     server.frame_timer = wl_event_loop_add_timer(server.loop, on_frame_timer, &server);
     server.edge_timer = wl_event_loop_add_timer(server.loop, on_edge_timer, &server);
+
+    char mod_str[48] = { 0 };
+    if (server.config.mod_mask & SWM_MOD_SUPER) strcat(mod_str, "Super+");
+    if (server.config.mod_mask & SWM_MOD_ALT)   strcat(mod_str, "Alt+");
+    if (server.config.mod_mask & SWM_MOD_CTRL)  strcat(mod_str, "Ctrl+");
+    if (server.config.mod_mask & SWM_MOD_SHIFT) strcat(mod_str, "Shift+");
+    size_t ml = strlen(mod_str);
+    if (ml > 0) mod_str[ml - 1] = '\0';
 
     fprintf(stderr,
             "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)\n",
             server.socket_name,
             use_drm ? "DRM/KMS" : "nested",
             width, height, server.config.output_hz,
-            (server.config.mod_mask == SWM_MOD_SUPER) ? "Super" : "Alt",
+            mod_str[0] ? mod_str : "none",
             server.ipc_socket_path ? server.ipc_socket_path : "disabled",
             server.config.path ? server.config.path : "built-in defaults");
 

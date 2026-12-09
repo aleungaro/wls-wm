@@ -31,6 +31,9 @@ static const char *DEFAULT_CONFIG_TEXT =
     "#   tap_to_click   = true                 (libinput touchpad tap-to-click)\n"
     "#   accel_speed    = 0.0                  (libinput pointer speed: -1.0..1.0)\n"
     "#\n"
+    "# Startup commands (executed once on launch with WAYLAND_DISPLAY & SCROLLWM_SOCKET):\n"
+    "#   exec = /home/ungaro/Projects/scrolltb/build/scrolltb\n"
+    "#\n"
     "# Enlightenment Remember window rules:\n"
     "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
     "#   rule = title:Picture-in-Picture, floating=true, sticky=true\n"
@@ -66,8 +69,11 @@ static const char *DEFAULT_CONFIG_TEXT =
     "# Enlightenment-style hot corner / edge bindings\n"
     "edge = top-left, toggle-overview\n"
     "\n"
+    "# Startup applications\n"
+    "exec = /home/ungaro/Projects/scrolltb/build/scrolltb\n"
+    "\n"
     "# Keybindings\n"
-    "bind = Mod+Return,         spawn alacritty\n"
+    "bind = Mod+Return,         spawn niri-term\n"
     "bind = Mod+Tab,            toggle-overview\n"
     "bind = Mod+h,              focus-left\n"
     "bind = Mod+Left,           focus-left\n"
@@ -177,6 +183,11 @@ void swm_config_free(struct swm_config *cfg) {
         cfg->rules[i].match_title = NULL;
     }
     cfg->rule_count = 0;
+    for (int i = 0; i < cfg->autostart_count; i++) {
+        free(cfg->autostart[i]);
+        cfg->autostart[i] = NULL;
+    }
+    cfg->autostart_count = 0;
     free(cfg->output_name);
     cfg->output_name = NULL;
     free(cfg->path);
@@ -217,7 +228,7 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_edge_bind(cfg, SWM_EDGE_TOP_LEFT, SWM_ACT_TOGGLE_OVERVIEW, NULL);
 
     uint32_t m = SWM_MOD_DEFAULT;
-    add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "alacritty");
+    add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "niri-term");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
     add_bind(cfg, m,                 XKB_KEY_Left,         SWM_ACT_FOCUS_LEFT,      NULL);
@@ -367,6 +378,39 @@ fail:
     free(r.match_app_id);
     free(r.match_title);
     return false;
+}
+
+static bool parse_mod_spec(char *val, bool *out_auto, uint32_t *out_mask) {
+    if (streq_ci(val, "auto")) {
+        *out_auto = true;
+        *out_mask = SWM_MOD_ALT;
+        return true;
+    }
+    uint32_t mask = 0;
+    char *tok = val;
+    while (tok && *tok) {
+        char *plus = strchr(tok, '+');
+        if (plus) *plus = '\0';
+        char *part = trim(tok);
+        tok = plus ? (plus + 1) : NULL;
+        if (*part == '\0') continue;
+
+        if (streq_ci(part, "alt") || streq_ci(part, "mod1")) {
+            mask |= SWM_MOD_ALT;
+        } else if (streq_ci(part, "super") || streq_ci(part, "logo") || streq_ci(part, "mod4")) {
+            mask |= SWM_MOD_SUPER;
+        } else if (streq_ci(part, "ctrl") || streq_ci(part, "control")) {
+            mask |= SWM_MOD_CTRL;
+        } else if (streq_ci(part, "shift")) {
+            mask |= SWM_MOD_SHIFT;
+        } else {
+            return false;
+        }
+    }
+    if (mask == 0) return false;
+    *out_auto = false;
+    *out_mask = mask;
+    return true;
 }
 
 static bool parse_combo(const struct swm_config *cfg, char *combo,
@@ -601,17 +645,8 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             }
             next.output_scale = sc;
         } else if (streq_ci(key, "mod")) {
-            if (streq_ci(val, "auto")) {
-                next.mod_auto = true;
-                next.mod_mask = SWM_MOD_ALT;
-            } else if (streq_ci(val, "alt") || streq_ci(val, "mod1")) {
-                next.mod_auto = false;
-                next.mod_mask = SWM_MOD_ALT;
-            } else if (streq_ci(val, "super") || streq_ci(val, "logo") || streq_ci(val, "mod4")) {
-                next.mod_auto = false;
-                next.mod_mask = SWM_MOD_SUPER;
-            } else {
-                fprintf(stderr, "[config] %s:%d: unknown mod '%s' (use auto, alt, or super)\n",
+            if (!parse_mod_spec(val, &next.mod_auto, &next.mod_mask)) {
+                fprintf(stderr, "[config] %s:%d: unknown mod '%s' (use auto, alt, super, super+ctrl, ...)\n",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -640,6 +675,15 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
             next.edge_dwell_ms = (int)ms;
+        } else if (streq_ci(key, "exec") || streq_ci(key, "autostart")) {
+            if (*val == '\0') {
+                fprintf(stderr, "[config] %s:%d: exec requires a command\n", path, lineno);
+                ok = false;
+                break;
+            }
+            if (next.autostart_count < SWM_MAX_AUTOSTART) {
+                next.autostart[next.autostart_count++] = strdup(val);
+            }
         } else if (streq_ci(key, "rule")) {
             if (!parse_rule(&next, val)) {
                 fprintf(stderr, "[config] %s:%d: invalid rule syntax\n", path, lineno);

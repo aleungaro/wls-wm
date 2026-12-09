@@ -444,10 +444,12 @@ static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
         }
         return;
     }
+    bool mod_held = s->config.mod_mask != 0 &&
+                    ((nb->mods & s->config.mod_mask) == s->config.mod_mask);
     /* Mod+Left-Drag interactively repositions floating & sticky PiP windows */
     if (button == 0x110u /* BTN_LEFT */ &&
         state == WL_POINTER_BUTTON_STATE_PRESSED &&
-        (nb->mods & s->config.mod_mask) &&
+        mod_held &&
         s->pointer_focus && s->pointer_focus->floating && !s->pointer_focus->fullscreen &&
         !s->layout.overview_active) {
         swm_layout_focus_view(&s->layout, s->pointer_focus);
@@ -461,7 +463,7 @@ static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
     /* Mod+Right-Drag interactively resizes tiled columns (width) and floating windows (W x H) */
     if (button == 0x111u /* BTN_RIGHT */ &&
         state == WL_POINTER_BUTTON_STATE_PRESSED &&
-        (nb->mods & s->config.mod_mask) &&
+        mod_held &&
         s->pointer_focus && !s->pointer_focus->fullscreen &&
         !s->layout.overview_active) {
         swm_layout_focus_view(&s->layout, s->pointer_focus);
@@ -484,7 +486,9 @@ static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
     (void)ptr;
 
     double val = wl_fixed_to_double(value);
-    if ((nb->mods & s->config.mod_mask) || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+    bool mod_held = s->config.mod_mask != 0 &&
+                    ((nb->mods & s->config.mod_mask) == s->config.mod_mask);
+    if (mod_held || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
         /* Mod+Wheel or horizontal touchpad scroll pans the strip */
         swm_layout_scroll_delta(&s->layout, val * 6.0);
         swm_schedule_redraw(s);
