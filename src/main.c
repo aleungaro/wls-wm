@@ -55,6 +55,8 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
     else if (strcmp(act, "close") == 0)                 type = SWM_ACT_CLOSE;
     else if (strcmp(act, "show-hotkeys") == 0)          type = SWM_ACT_SHOW_HOTKEYS;
     else if (strcmp(act, "reload-config") == 0)         type = SWM_ACT_RELOAD_CONFIG;
+    else if (strcmp(act, "output-off") == 0)            type = SWM_ACT_OUTPUT_OFF;
+    else if (strcmp(act, "output-on") == 0)             type = SWM_ACT_OUTPUT_ON;
     else if (strcmp(act, "quit") == 0)                  type = SWM_ACT_QUIT;
     else return false; /* Raw shell 'spawn' is intentionally disallowed over IPC */
 

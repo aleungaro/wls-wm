@@ -405,6 +405,7 @@ struct swm_backend_ops {
     bool (*present_frame)(struct swm_backend *backend);
     bool (*has_hw_cursor)(struct swm_backend *backend);
     void (*apply_input_config)(struct swm_backend *backend);
+    void (*set_output_power)(struct swm_backend *backend, bool on);
 };
 
 struct swm_backend {
@@ -463,6 +464,8 @@ enum swm_action_type {
     SWM_ACT_CLOSE,
     SWM_ACT_SHOW_HOTKEYS,
     SWM_ACT_RELOAD_CONFIG,
+    SWM_ACT_OUTPUT_OFF,
+    SWM_ACT_OUTPUT_ON,
     SWM_ACT_QUIT,
 };
 
@@ -594,6 +597,7 @@ struct swm_server {
     struct wl_global *fractional_scale_global;
     struct wl_global *viewporter_global;
     struct wl_global *dmabuf_global;
+    struct wl_global *idle_notifier_global;
 
     /* Active objects */
     struct wl_list surfaces;
@@ -602,6 +606,7 @@ struct swm_server {
     struct wl_list seat_clients;
     struct wl_list data_devices;
     struct wl_list outputs;
+    struct wl_list idle_notifications;
     struct swm_data_source *selection_source;
 
     /* Keyboard state (XKB) */
@@ -704,6 +709,7 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
 /* protocols_ext.c */
 bool swm_protocols_ext_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
+void swm_idle_notify_activity(struct swm_server *s);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);

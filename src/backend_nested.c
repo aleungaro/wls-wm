@@ -200,6 +200,16 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
             swm_schedule_redraw(s);
         }
         break;
+    case SWM_ACT_OUTPUT_OFF:
+        if (s->backend && s->backend->ops->set_output_power) {
+            s->backend->ops->set_output_power(s->backend, false);
+        }
+        break;
+    case SWM_ACT_OUTPUT_ON:
+        if (s->backend && s->backend->ops->set_output_power) {
+            s->backend->ops->set_output_power(s->backend, true);
+        }
+        break;
     case SWM_ACT_QUIT:
         s->running = false;
         wl_display_terminate(s->display);
@@ -228,6 +238,7 @@ static bool is_modifier_sym(xkb_keysym_t sym) {
 
 void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t state,
                                xkb_keysym_t sym, uint32_t mods) {
+    swm_idle_notify_activity(s);
     bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
 
     /* If hotkey overlay is open, close on ANY non-modifier keypress without leaking it */

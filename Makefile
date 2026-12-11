@@ -20,7 +20,8 @@ PROTO_SRCS := \
 	$(BUILD)/xdg-decoration-unstable-v1-protocol.c \
 	$(BUILD)/wlr-layer-shell-unstable-v1-protocol.c \
 	$(BUILD)/fractional-scale-v1-protocol.c \
-	$(BUILD)/viewporter-protocol.c
+	$(BUILD)/viewporter-protocol.c \
+	$(BUILD)/ext-idle-notify-v1-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -29,7 +30,8 @@ PROTO_HDRS := \
 	$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h \
 	$(BUILD)/wlr-layer-shell-unstable-v1-server-protocol.h \
 	$(BUILD)/fractional-scale-v1-server-protocol.h \
-	$(BUILD)/viewporter-server-protocol.h
+	$(BUILD)/viewporter-server-protocol.h \
+	$(BUILD)/ext-idle-notify-v1-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -104,6 +106,12 @@ $(BUILD)/viewporter-server-protocol.h: $(PROTO)/viewporter.xml | $(BUILD)
 	$(SCANNER) server-header $< $@
 
 $(BUILD)/viewporter-protocol.c: $(PROTO)/viewporter.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/ext-idle-notify-v1-server-protocol.h: $(PROTO)/ext-idle-notify-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/ext-idle-notify-v1-protocol.c: $(PROTO)/ext-idle-notify-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
 # --- GLSL -> SPIR-V -> embedded C header ---

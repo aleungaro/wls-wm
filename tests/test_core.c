@@ -508,7 +508,8 @@ static void test_v04_drm_config_and_mod_auto(void) {
     assert(swm_config_load_file(&cfg, "config.tty.conf"));
     assert(cfg.backend_pref == SWM_BACKEND_DRM);
     assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
-    assert(cfg.autostart_count == 1);
+    assert(cfg.autostart_count == 2);
+    assert(strstr(cfg.autostart[1], "swayidle") != NULL);
     assert(swm_config_load_file(&cfg, "config.nested.conf"));
     assert(cfg.backend_pref == SWM_BACKEND_NESTED);
     assert(cfg.mod_mask == SWM_MOD_ALT);

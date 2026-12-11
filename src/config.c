@@ -524,6 +524,8 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
     else if (streq_ci(s, "close"))                 { *out_act = SWM_ACT_CLOSE; return true; }
     else if (streq_ci(s, "show-hotkeys"))          { *out_act = SWM_ACT_SHOW_HOTKEYS; return true; }
     else if (streq_ci(s, "reload-config"))         { *out_act = SWM_ACT_RELOAD_CONFIG; return true; }
+    else if (streq_ci(s, "output-off"))            { *out_act = SWM_ACT_OUTPUT_OFF; return true; }
+    else if (streq_ci(s, "output-on"))             { *out_act = SWM_ACT_OUTPUT_ON; return true; }
     else if (streq_ci(s, "quit"))                  { *out_act = SWM_ACT_QUIT; return true; }
     return false;
 }

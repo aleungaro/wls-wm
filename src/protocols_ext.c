@@ -1,7 +1,9 @@
 #include "server.h"
 #include "fractional-scale-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#include "ext-idle-notify-v1-server-protocol.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -169,11 +171,139 @@ static void bind_viewporter(struct wl_client *client, void *data, uint32_t versi
     wl_resource_set_implementation(res, &viewporter_impl, data, NULL);
 }
 
+/* ---------- ext_idle_notify_v1 ---------- */
+
+#define SWM_MAX_IDLE_NOTIFS 64
+
+struct swm_idle_notif {
+    struct swm_server *server;
+    struct wl_resource *resource;
+    struct wl_event_source *timer;
+    struct wl_list link;
+    uint32_t timeout_ms;
+    bool is_idled;
+};
+
+static int idle_timer_ms(uint32_t timeout_ms) {
+    if (timeout_ms == 0) return 1;
+    if (timeout_ms > (uint32_t)INT_MAX) return INT_MAX;
+    return (int)timeout_ms;
+}
+
+static int on_idle_timeout(void *data) {
+    struct swm_idle_notif *n = data;
+    if (!n || !n->resource) return 0;
+    if (!n->is_idled) {
+        n->is_idled = true;
+        ext_idle_notification_v1_send_idled(n->resource);
+        wl_client_flush(wl_resource_get_client(n->resource));
+    }
+    return 0;
+}
+
+static void idle_notif_resource_destroy(struct wl_resource *res) {
+    struct swm_idle_notif *n = wl_resource_get_user_data(res);
+    if (!n) return;
+    if (n->timer) wl_event_source_remove(n->timer);
+    wl_list_remove(&n->link);
+    free(n);
+}
+
+static void idle_notif_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct ext_idle_notification_v1_interface idle_notif_impl = {
+    .destroy = idle_notif_destroy,
+};
+
+static void idle_notifier_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void idle_notifier_get_notif(struct wl_client *client, struct wl_resource *res,
+                                    uint32_t id, uint32_t timeout,
+                                    struct wl_resource *seat) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    (void)seat;
+    if (!s || !s->loop) return;
+
+    int count = 0;
+    struct swm_idle_notif *it;
+    wl_list_for_each(it, &s->idle_notifications, link) {
+        count++;
+    }
+    if (count >= SWM_MAX_IDLE_NOTIFS) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    struct wl_resource *nr = wl_resource_create(client, &ext_idle_notification_v1_interface, 1, id);
+    if (!nr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_idle_notif *n = calloc(1, sizeof(*n));
+    if (!n) {
+        wl_resource_destroy(nr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    n->server = s;
+    n->resource = nr;
+    n->timeout_ms = timeout;
+    n->timer = wl_event_loop_add_timer(s->loop, on_idle_timeout, n);
+    if (!n->timer) {
+        free(n);
+        wl_resource_destroy(nr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_list_insert(&s->idle_notifications, &n->link);
+    wl_resource_set_implementation(nr, &idle_notif_impl, n, idle_notif_resource_destroy);
+    wl_event_source_timer_update(n->timer, idle_timer_ms(timeout));
+}
+
+static const struct ext_idle_notifier_v1_interface idle_notifier_impl = {
+    .destroy = idle_notifier_destroy,
+    .get_idle_notification = idle_notifier_get_notif,
+};
+
+static void bind_idle_notifier(struct wl_client *client, void *data,
+                               uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &ext_idle_notifier_v1_interface, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &idle_notifier_impl, data, NULL);
+}
+
+void swm_idle_notify_activity(struct swm_server *s) {
+    if (!s || wl_list_empty(&s->idle_notifications)) return;
+    struct swm_idle_notif *n;
+    wl_list_for_each(n, &s->idle_notifications, link) {
+        if (n->is_idled && n->resource) {
+            n->is_idled = false;
+            ext_idle_notification_v1_send_resumed(n->resource);
+        }
+        if (n->timer) {
+            wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+        }
+    }
+}
+
 bool swm_protocols_ext_init(struct swm_server *s) {
+    wl_list_init(&s->idle_notifications);
     s->fractional_scale_global = wl_global_create(s->display,
                                                   &wp_fractional_scale_manager_v1_interface, 1,
                                                   s, bind_fractional_scale);
     s->viewporter_global = wl_global_create(s->display, &wp_viewporter_interface, 1,
                                             s, bind_viewporter);
-    return s->fractional_scale_global && s->viewporter_global;
+    s->idle_notifier_global = wl_global_create(s->display, &ext_idle_notifier_v1_interface, 1,
+                                               s, bind_idle_notifier);
+    return s->fractional_scale_global && s->viewporter_global && s->idle_notifier_global;
 }

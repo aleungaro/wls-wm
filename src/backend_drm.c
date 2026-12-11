@@ -64,10 +64,12 @@ struct drm_backend {
     drmModeCrtc *saved_crtc;
     char output_name[32];
 
-    /* VRR / Adaptive Sync */
+    /* VRR / Adaptive Sync & DPMS */
     bool vrr_capable;
     uint32_t vrr_prop_id;
     bool vrr_enabled;
+    uint32_t dpms_prop_id;
+    bool output_off;
 
     /* Double-buffered GBM scanout BOs */
     struct gbm_device *gbm;
@@ -235,6 +237,8 @@ static void detect_vrr_properties(struct drm_backend *drm) {
             if (p) {
                 if (strcmp(p->name, "vrr_capable") == 0 && cprops->prop_values[i] != 0) {
                     drm->vrr_capable = true;
+                } else if (strcmp(p->name, "DPMS") == 0) {
+                    drm->dpms_prop_id = p->prop_id;
                 }
                 drmModeFreeProperty(p);
             }
@@ -814,6 +818,7 @@ static void on_seat_enable(struct libseat *seat, void *data) {
     (void)seat;
     drm->seat_active = true;
     drm->seat_ready = true;
+    drm->output_off = false;
     drm->base.present_deferred = false;
     if (drm->li) {
         libinput_resume(drm->li);
@@ -1072,11 +1077,40 @@ static void drm_apply_input_config(struct swm_backend *b) {
     }
 }
 
+static void drm_set_output_power(struct swm_backend *b, bool on) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    if (drm->output_off == !on) return;
+    drm->output_off = !on;
+
+    if (!drm->seat_active || drm->drm_fd < 0) return;
+
+    if (drm->dpms_prop_id != 0) {
+        drmModeConnectorSetProperty(drm->drm_fd, drm->connector_id, drm->dpms_prop_id,
+                                    on ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
+    }
+
+    if (!on) {
+        if (drm->dpms_prop_id == 0) {
+            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
+        }
+        drm->base.present_deferred = true;
+        drm->base.server->host_frame_pending = false;
+    } else {
+        if (drm->dpms_prop_id == 0 && drm->scanout_fbs[0] != 0) {
+            uint32_t front = 1u - drm->back_idx;
+            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                           0, 0, &drm->connector_id, 1, &drm->mode);
+        }
+        drm->base.present_deferred = false;
+        swm_schedule_redraw(drm->base.server);
+    }
+}
+
 static bool drm_present_frame(struct swm_backend *b) {
     struct drm_backend *drm = (struct drm_backend *)b;
     struct swm_server *s = drm->base.server;
 
-    if (!drm->seat_active || drm->page_flip_pending || drm->drm_fd < 0) {
+    if (!drm->seat_active || drm->output_off || drm->page_flip_pending || drm->drm_fd < 0) {
         drm->base.present_deferred = true;
         return false;
     }
@@ -1173,6 +1207,7 @@ static const struct swm_backend_ops drm_ops = {
     .present_frame = drm_present_frame,
     .has_hw_cursor = drm_has_hw_cursor,
     .apply_input_config = drm_apply_input_config,
+    .set_output_power = drm_set_output_power,
 };
 
 struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz) {

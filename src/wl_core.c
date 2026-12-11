@@ -1083,6 +1083,7 @@ static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
 }
 
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y) {
+    swm_idle_notify_activity(s);
     s->pointer_x = x;
     s->pointer_y = y;
 
@@ -1188,6 +1189,7 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
                              uint32_t button, uint32_t state) {
+    swm_idle_notify_activity(s);
     if (state == WL_POINTER_BUTTON_STATE_RELEASED && s->drag_view) {
         bool was_resize = (s->drag_mode == SWM_DRAG_RESIZE);
         s->drag_view = NULL;
@@ -1247,6 +1249,7 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
 
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms,
                            uint32_t axis, double value) {
+    swm_idle_notify_activity(s);
     struct wl_resource *ptr_res = active_ptr_surface_res(s);
     if (ptr_res) {
         struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
