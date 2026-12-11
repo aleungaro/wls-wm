@@ -101,7 +101,7 @@ Two ready-to-use configs are included in the repo:
 | `Mod+c` | Center focused column |
 | `Mod+v` / `Mod+s` | Toggle floating / toggle sticky PiP |
 | `Mod+Left-Drag` / `Mod+Right-Drag` | Move floating window / resize any window |
-| `Mod+q` | Close focused window |
+| `Mod+q` / `Mod+Shift+q` | Close focused window / lock screen (`swaylock -f`) |
 | `Mod+F1` / `Mod+Shift+?` | Toggle built-in hotkey overlay |
 | `Mod+Shift+r` | Hot-reload config |
 | `Mod+Shift+e` | Quit `scrollwm` |

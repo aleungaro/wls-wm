@@ -98,6 +98,7 @@ static const char *DEFAULT_CONFIG_TEXT =
     "bind = Mod+v,              toggle-floating\n"
     "bind = Mod+s,              toggle-sticky\n"
     "bind = Mod+q,              close\n"
+    "bind = Mod+Shift+q,        spawn swaylock -f\n"
     "bind = Mod+F1,             show-hotkeys\n"
     "bind = Mod+Shift+question, show-hotkeys\n"
     "bind = Mod+Shift+r,        reload-config\n"
@@ -253,6 +254,7 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_bind(cfg, m,                 XKB_KEY_v,            SWM_ACT_TOGGLE_FLOATING, NULL);
     add_bind(cfg, m,                 XKB_KEY_s,            SWM_ACT_TOGGLE_STICKY,   NULL);
     add_bind(cfg, m,                 XKB_KEY_q,            SWM_ACT_CLOSE,           NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_q,            SWM_ACT_SPAWN,           "swaylock -f");
     add_bind(cfg, m,                 XKB_KEY_F1,           SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question,     SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,            SWM_ACT_RELOAD_CONFIG,   NULL);
