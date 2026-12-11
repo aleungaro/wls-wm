@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ext_session_lock_v1">
+  <copyright>
+    Copyright 2021 Isaac Freund
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="ext_session_lock_manager_v1" version="1">
+    <description summary="used to lock the session">
+      This interface is used to request that the session be locked.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the session lock manager object"/>
+    </request>
+
+    <request name="lock">
+      <description summary="attempt to lock the session"/>
+      <arg name="id" type="new_id" interface="ext_session_lock_v1"/>
+    </request>
+  </interface>
+
+  <interface name="ext_session_lock_v1" version="1">
+    <description summary="manage lock state and create lock surfaces">
+      On creation of this object either the locked event or the finished event
+      will immediately be sent.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_destroy" value="0" summary="destroyed while locked"/>
+      <entry name="invalid_unlock" value="1" summary="unlocked before locked"/>
+      <entry name="role" value="2" summary="surface already has a role"/>
+      <entry name="duplicate_output" value="3" summary="output already has a lock surface"/>
+      <entry name="already_constructed" value="4" summary="surface already has a lock surface"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the session lock"/>
+    </request>
+
+    <request name="get_lock_surface">
+      <description summary="create a lock surface for a given output"/>
+      <arg name="id" type="new_id" interface="ext_session_lock_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="output" type="object" interface="wl_output"/>
+    </request>
+
+    <request name="unlock_and_destroy" type="destructor">
+      <description summary="unlock the session, destroying the object"/>
+    </request>
+
+    <event name="locked">
+      <description summary="session successfully locked"/>
+    </event>
+
+    <event name="finished">
+      <description summary="the session lock object should be destroyed"/>
+    </event>
+  </interface>
+
+  <interface name="ext_session_lock_surface_v1" version="1">
+    <description summary="a surface displayed while the session is locked"/>
+
+    <enum name="error">
+      <entry name="commit_before_first_configure" value="0" summary="surface committed before first configure"/>
+      <entry name="null_buffer" value="1" summary="null buffer committed"/>
+      <entry name="dimensions_mismatch" value="2" summary="failed to match acked width/height"/>
+      <entry name="invalid_serial" value="3" summary="serial provided in ack_configure is invalid"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the lock surface"/>
+    </request>
+
+    <request name="ack_configure">
+      <description summary="acknowledge a configure event"/>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <event name="configure">
+      <description summary="the client should resize its surface"/>
+      <arg name="serial" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+    </event>
+  </interface>
+</protocol>

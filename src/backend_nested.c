@@ -239,6 +239,11 @@ static bool is_modifier_sym(xkb_keysym_t sym) {
 void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t state,
                                xkb_keysym_t sym, uint32_t mods) {
     swm_idle_notify_activity(s);
+    if (s->session_lock_active) {
+        /* While locked, block all compositor shortcuts and forward keys only to lock surface */
+        swm_seat_send_key(s, swm_now_ms(), key, state);
+        return;
+    }
     bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
 
     /* If hotkey overlay is open, close on ANY non-modifier keypress without leaking it */

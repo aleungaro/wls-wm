@@ -288,6 +288,10 @@ static void surface_resource_destroy(struct wl_resource *res) {
     if (surf->popup) {
         surf->popup->surface = NULL;
     }
+    if (surf->lock_surface) {
+        swm_lock_surface_on_wl_destroy(surf->lock_surface);
+        surf->lock_surface = NULL;
+    }
     if (surf->layer_surface) {
         struct swm_layer_surface *ls = surf->layer_surface;
         struct swm_server *s = surf->server;
@@ -563,7 +567,17 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         swm_surface_send_output_enter(surf);
     }
 
+    /* Handle ext-session-lock surface lifecycle */
+    if (surf->lock_surface) {
+        visual_change = true;
+        swm_lock_surface_commit(surf->lock_surface);
+    }
+
     /* Handle wlr-layer-shell surface lifecycle */
+    if (surf->lock_surface) {
+        swm_lock_surface_on_wl_destroy(surf->lock_surface);
+        surf->lock_surface = NULL;
+    }
     if (surf->layer_surface) {
         if (surf->layer_surface->pending_dirty || !surf->layer_surface->configured ||
             surf->layer_surface->mapped != surf->has_buffer) {
@@ -759,7 +773,7 @@ void swm_surface_send_output_enter(struct swm_surface *surf) {
 
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct swm_server *s = data;
-    uint32_t v = version < 3 ? version : 3;
+    uint32_t v = version < 4 ? version : 4;
     struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)v, id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -780,8 +794,12 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
     int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
     int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
     wl_output_send_geometry(res, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                            "scrollwm", "nested-vk", WL_OUTPUT_TRANSFORM_NORMAL);
+                            "scrollwm", "output-0", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, hz_mhz);
+    if (v >= 4) {
+        wl_output_send_name(res, "scrollwm-0");
+        wl_output_send_description(res, "scrollwm primary output");
+    }
     if (v >= 2) {
         int32_t int_scale = (int32_t)ceil(sc);
         if (int_scale < 1) int_scale = 1;
@@ -948,6 +966,10 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
 }
 
 static struct wl_resource *active_kb_surface_res(struct swm_server *s) {
+    if (s->session_lock_active) {
+        struct swm_surface *ls = swm_lock_active_surface(s);
+        return ls ? ls->resource : NULL;
+    }
     if (s->layer_kb_focus && s->layer_kb_focus->surface) {
         return s->layer_kb_focus->surface->resource;
     }
@@ -992,8 +1014,40 @@ static void send_kb_leave_surface(struct swm_server *s, struct wl_resource *surf
     }
 }
 
+void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) {
+    if (!s) return;
+    if (locked) {
+        if (s->layer_kb_focus && s->layer_kb_focus->surface) {
+            send_kb_leave_surface(s, s->layer_kb_focus->surface->resource);
+        } else if (s->keyboard_focus && s->keyboard_focus->surface) {
+            send_kb_leave_surface(s, s->keyboard_focus->surface->resource);
+        }
+        struct wl_resource *lock_res = active_kb_surface_res(s);
+        if (lock_res) {
+            send_kb_enter_surface(s, lock_res);
+        }
+        s->popup_ptr_focus = NULL;
+        s->layer_ptr_focus = NULL;
+        s->pointer_focus = NULL;
+    } else {
+        struct swm_surface *ls = s->lock_surface ? swm_lock_active_surface(s) : NULL;
+        if (ls && ls->resource) {
+            send_kb_leave_surface(s, ls->resource);
+        }
+        struct wl_resource *res = active_kb_surface_res(s);
+        if (res) {
+            send_kb_enter_surface(s, res);
+            swm_data_send_selection(s, wl_resource_get_client(res));
+        }
+    }
+}
+
 void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls) {
     if (s->layer_kb_focus == ls) return;
+    if (s->session_lock_active) {
+        s->layer_kb_focus = ls;
+        return;
+    }
 
     struct wl_resource *old_res = active_kb_surface_res(s);
     s->layer_kb_focus = ls;
@@ -1018,6 +1072,11 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
         return;
     }
 
+    if (s->session_lock_active) {
+        s->keyboard_focus = view;
+        swm_ipc_mark_dirty(s);
+        return;
+    }
     if (!s->layer_kb_focus && prev && prev->surface) {
         send_kb_leave_surface(s, prev->surface->resource);
     }
@@ -1070,6 +1129,10 @@ void swm_seat_send_modifiers(struct swm_server *s) {
 }
 
 static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
+    if (s->session_lock_active) {
+        struct swm_surface *ls = swm_lock_active_surface(s);
+        return (ls && swm_lock_surface_mapped(s)) ? ls->resource : NULL;
+    }
     if (s->popup_ptr_focus && s->popup_ptr_focus->surface) {
         return s->popup_ptr_focus->surface->resource;
     }
@@ -1112,20 +1175,26 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
     }
 
     double sx = 0.0, sy = 0.0;
-    struct swm_popup *pop_hit = swm_popup_at(s, x, y, &sx, &sy);
+    struct swm_popup *pop_hit = NULL;
     struct swm_layer_surface *ls_hit = NULL;
     struct swm_view *view_hit = NULL;
 
-    if (!pop_hit) {
-        ls_hit = swm_layer_surface_at(s, x, y, &sx, &sy);
-        /* Layer surfaces in TOP (2) and OVERLAY (3) sit above windows */
-        if (!ls_hit || ls_hit->layer < 2) {
-            double vsx = 0.0, vsy = 0.0;
-            view_hit = swm_layout_view_at(&s->layout, x, y, &vsx, &vsy);
-            if (view_hit) {
-                ls_hit = NULL;
-                sx = vsx;
-                sy = vsy;
+    if (s->session_lock_active) {
+        sx = x;
+        sy = y;
+    } else {
+        pop_hit = swm_popup_at(s, x, y, &sx, &sy);
+        if (!pop_hit) {
+            ls_hit = swm_layer_surface_at(s, x, y, &sx, &sy);
+            /* Layer surfaces in TOP (2) and OVERLAY (3) sit above windows */
+            if (!ls_hit || ls_hit->layer < 2) {
+                double vsx = 0.0, vsy = 0.0;
+                view_hit = swm_layout_view_at(&s->layout, x, y, &vsx, &vsy);
+                if (view_hit) {
+                    ls_hit = NULL;
+                    sx = vsx;
+                    sy = vsy;
+                }
             }
         }
     }
@@ -1202,13 +1271,49 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         return;
     }
     if (s->layout.overview_active) {
-        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (s->session_lock_active) {
+        struct wl_resource *ptr_res = active_ptr_surface_res(s);
+        if (ptr_res) {
+            struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
+            uint32_t serial = wl_display_next_serial(s->display);
+            struct swm_seat_client *sc;
+            wl_list_for_each(sc, &s->seat_clients, link) {
+                if (wl_resource_get_client(sc->seat) == ptr_c) {
+                    struct wl_resource *ptr;
+                    wl_resource_for_each(ptr, &sc->pointers) {
+                        wl_pointer_send_button(ptr, serial, time_ms, button, state);
+                        if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             if (s->pointer_focus) {
                 swm_layout_focus_view(&s->layout, s->pointer_focus);
                 swm_seat_set_keyboard_focus(s, s->pointer_focus);
             }
             swm_layout_set_overview(&s->layout, false);
             swm_schedule_redraw(s);
+        }
+        return;
+    }
+    if (s->session_lock_active) {
+        struct wl_resource *ptr_res = active_ptr_surface_res(s);
+        if (ptr_res) {
+            struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
+            uint32_t serial = wl_display_next_serial(s->display);
+            struct swm_seat_client *sc;
+            wl_list_for_each(sc, &s->seat_clients, link) {
+                if (wl_resource_get_client(sc->seat) == ptr_c) {
+                    struct wl_resource *ptr;
+                    wl_resource_for_each(ptr, &sc->pointers) {
+                        wl_pointer_send_button(ptr, serial, time_ms, button, state);
+                        if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                    }
+                }
+            }
         }
         return;
     }
@@ -1322,7 +1427,7 @@ bool swm_wl_core_init(struct swm_server *s) {
                                             s, bind_compositor);
     s->subcompositor_global = wl_global_create(s->display, &wl_subcompositor_interface, 1,
                                                s, bind_subcompositor);
-    s->output_global = wl_global_create(s->display, &wl_output_interface, 3, s, bind_output);
+    s->output_global = wl_global_create(s->display, &wl_output_interface, 4, s, bind_output);
     s->seat_global = wl_global_create(s->display, &wl_seat_interface, 5, s, bind_seat);
 
     return s->compositor_global && s->subcompositor_global &&

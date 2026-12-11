@@ -1815,6 +1815,9 @@ static bool surface_needs_dmabuf_barrier(const struct swm_server *s,
     for (int guard = 0; root->parent && guard < 16; guard++) {
         root = root->parent;
     }
+    if (s->session_lock_active) {
+        return root->lock_surface != NULL && swm_lock_surface_mapped(s);
+    }
     if (root->view) {
         return root->view->mapped && swm_layout_is_view_visible(&s->layout, root->view);
     }
@@ -1914,6 +1917,15 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     float scale = (float)l->scale;
     float vw = (float)vk->swap_extent.width;
     float vh = (float)vk->swap_extent.height;
+
+    if (s->session_lock_active) {
+        struct swm_surface *ls = swm_lock_active_surface(s);
+        if (ls && swm_lock_surface_mapped(s)) {
+            draw_surface_tree(cmd, vk, ls, false, 0, 0, 0, 0,
+                              0.0f, 0.0f, vw, vh, vw, vh, scale, 1.0f, 0.0f, 0);
+        }
+        goto draw_cursor;
+    }
     float zoom = (float)(l->overview_zoom.pos > 0.05 ? l->overview_zoom.pos : 1.0);
     float cx = vw * 0.5f;
     float cy = vh * 0.5f;
@@ -2187,6 +2199,7 @@ draw_overlay:
         draw_quad(cmd, vk, vk->dummy_tex->desc_set, &border);
     }
 
+draw_cursor:
     /* 4. Software cursor fallback on bare-metal DRM when HW cursor plane is unavailable */
     if (vk->is_drm && vk->cursor_tex && s->backend &&
         (!s->backend->ops->has_hw_cursor || !s->backend->ops->has_hw_cursor(s->backend))) {

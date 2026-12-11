@@ -14,6 +14,7 @@ struct swm_surface;
 struct swm_view;
 struct swm_popup;
 struct swm_layer_surface;
+struct swm_lock_surface;
 struct swm_data_source;
 struct swm_column;
 struct swm_workspace;
@@ -138,16 +139,17 @@ struct swm_surface {
     int32_t vp_dst_h;
     bool has_vp_dst;
 
-    /* Optional role back-pointers (mutually exclusive: view OR popup OR layer_surface OR subsurface) */
+    /* Optional role back-pointers (mutually exclusive: view OR popup OR layer_surface OR lock_surface OR subsurface) */
     bool xdg_surface_bound;
     struct swm_view *view;
     struct swm_popup *popup;
     struct swm_layer_surface *layer_surface;
+    struct swm_lock_surface *lock_surface;
 };
 
 static inline bool swm_surface_has_role(const struct swm_surface *surf) {
     return surf && (surf->xdg_surface_bound || surf->view || surf->popup ||
-                    surf->layer_surface || surf->subsurface_res);
+                    surf->layer_surface || surf->lock_surface || surf->subsurface_res);
 }
 
 /* ---------- Scrollable Tiling Layout (2D Canvas: Workspaces x Columns) ---------- */
@@ -598,6 +600,12 @@ struct swm_server {
     struct wl_global *viewporter_global;
     struct wl_global *dmabuf_global;
     struct wl_global *idle_notifier_global;
+    struct wl_global *session_lock_global;
+
+    /* Session lock state (ext-session-lock-v1) */
+    bool session_lock_active;
+    struct wl_resource *session_lock_res;
+    struct swm_lock_surface *lock_surface;
 
     /* Active objects */
     struct wl_list surfaces;
@@ -677,6 +685,7 @@ bool swm_wl_core_init(struct swm_server *s);
 void swm_wl_core_finish(struct swm_server *s);
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view);
 void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls);
+void swm_seat_sync_lock_focus(struct swm_server *s, bool locked);
 void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
 void swm_seat_send_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
@@ -710,6 +719,10 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
 bool swm_protocols_ext_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
+void swm_lock_surface_commit(struct swm_lock_surface *ls);
+void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);
+struct swm_surface *swm_lock_active_surface(const struct swm_server *s);
+bool swm_lock_surface_mapped(const struct swm_server *s);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);

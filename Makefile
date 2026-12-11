@@ -21,7 +21,8 @@ PROTO_SRCS := \
 	$(BUILD)/wlr-layer-shell-unstable-v1-protocol.c \
 	$(BUILD)/fractional-scale-v1-protocol.c \
 	$(BUILD)/viewporter-protocol.c \
-	$(BUILD)/ext-idle-notify-v1-protocol.c
+	$(BUILD)/ext-idle-notify-v1-protocol.c \
+	$(BUILD)/ext-session-lock-v1-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -31,7 +32,8 @@ PROTO_HDRS := \
 	$(BUILD)/wlr-layer-shell-unstable-v1-server-protocol.h \
 	$(BUILD)/fractional-scale-v1-server-protocol.h \
 	$(BUILD)/viewporter-server-protocol.h \
-	$(BUILD)/ext-idle-notify-v1-server-protocol.h
+	$(BUILD)/ext-idle-notify-v1-server-protocol.h \
+	$(BUILD)/ext-session-lock-v1-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -112,6 +114,12 @@ $(BUILD)/ext-idle-notify-v1-server-protocol.h: $(PROTO)/ext-idle-notify-v1.xml |
 	$(SCANNER) server-header $< $@
 
 $(BUILD)/ext-idle-notify-v1-protocol.c: $(PROTO)/ext-idle-notify-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/ext-session-lock-v1-server-protocol.h: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/ext-session-lock-v1-protocol.c: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
 # --- GLSL -> SPIR-V -> embedded C header ---

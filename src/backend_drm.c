@@ -397,7 +397,8 @@ static uint32_t ensure_dmabuf_drm_fb(struct drm_backend *drm, struct swm_dmabuf 
 
 static bool try_direct_scanout(struct drm_backend *drm) {
     struct swm_server *s = drm->base.server;
-    if (!s->config.direct_scanout || s->show_hotkeys || s->layout.overview_active) {
+    if (!s->config.direct_scanout || s->show_hotkeys ||
+        s->layout.overview_active || s->session_lock_active) {
         return false;
     }
     /* If software cursor fallback is required, we must composite via Vulkan */
