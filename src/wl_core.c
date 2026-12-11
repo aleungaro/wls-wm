@@ -136,7 +136,7 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
     struct swm_surface *parent = wl_resource_get_user_data(parent_res);
     if (!surf || !parent || surf == parent ||
-        surf->view || surf->popup || surf->layer_surface || surf->subsurface_res ||
+        swm_surface_has_role(surf) ||
         surface_is_ancestor(surf, parent)) {
         wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
                                "invalid subsurface or parent surface");
@@ -353,6 +353,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             surf->has_buffer = true;
         } else {
             surf->has_buffer = false;
+            surf->sent_output_enter = false;
             if (surf->vk_tex) {
                 if (surf->vk_tex_owned && s->vk) {
                     swm_vk_retire_texture(s->vk, surf->vk_tex);
@@ -634,6 +635,16 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_output_send_scale(res, int_scale);
         wl_output_send_done(res);
     }
+
+    /* Notify already-mapped surfaces owned by this client that bound wl_output late */
+    struct swm_surface *surf;
+    wl_list_for_each(surf, &s->surfaces, link) {
+        if (surf->has_buffer && surf->resource &&
+            wl_resource_get_client(surf->resource) == client) {
+            wl_surface_send_enter(surf->resource, res);
+            surf->sent_output_enter = true;
+        }
+    }
 }
 
 /* ---------- wl_seat (Keyboard & Pointer) ---------- */
@@ -765,17 +776,6 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
     }
 }
 
-static struct swm_seat_client *find_seat_for_client(struct swm_server *s,
-                                                    struct wl_client *client) {
-    struct swm_seat_client *sc;
-    wl_list_for_each(sc, &s->seat_clients, link) {
-        if (wl_resource_get_client(sc->seat) == client) {
-            return sc;
-        }
-    }
-    return NULL;
-}
-
 static struct wl_resource *active_kb_surface_res(struct swm_server *s) {
     if (s->layer_kb_focus && s->layer_kb_focus->surface) {
         return s->layer_kb_focus->surface->resource;
@@ -789,24 +789,29 @@ static struct wl_resource *active_kb_surface_res(struct swm_server *s) {
 static void send_kb_enter_surface(struct swm_server *s, struct wl_resource *surf_res) {
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
-    struct swm_seat_client *sc = find_seat_for_client(s, c);
-    if (sc && sc->keyboard) {
-        struct wl_array keys;
-        wl_array_init(&keys);
-        uint32_t serial = wl_display_next_serial(s->display);
-        wl_keyboard_send_enter(sc->keyboard, serial, surf_res, &keys);
-        wl_keyboard_send_modifiers(sc->keyboard, serial, s->mods_depressed,
-                                   s->mods_latched, s->mods_locked, s->mods_group);
-        wl_array_release(&keys);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct wl_array keys;
+    wl_array_init(&keys);
+    struct swm_seat_client *sc;
+    wl_list_for_each(sc, &s->seat_clients, link) {
+        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
+            wl_keyboard_send_enter(sc->keyboard, serial, surf_res, &keys);
+            wl_keyboard_send_modifiers(sc->keyboard, serial, s->mods_depressed,
+                                       s->mods_latched, s->mods_locked, s->mods_group);
+        }
     }
+    wl_array_release(&keys);
 }
 
 static void send_kb_leave_surface(struct swm_server *s, struct wl_resource *surf_res) {
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
-    struct swm_seat_client *sc = find_seat_for_client(s, c);
-    if (sc && sc->keyboard) {
-        wl_keyboard_send_leave(sc->keyboard, wl_display_next_serial(s->display), surf_res);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_seat_client *sc;
+    wl_list_for_each(sc, &s->seat_clients, link) {
+        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
+            wl_keyboard_send_leave(sc->keyboard, serial, surf_res);
+        }
     }
 }
 
@@ -820,6 +825,9 @@ void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_su
     if (old_res != new_res) {
         send_kb_leave_surface(s, old_res);
         send_kb_enter_surface(s, new_res);
+        if (new_res) {
+            swm_data_send_selection(s, wl_resource_get_client(new_res));
+        }
     }
     swm_schedule_redraw(s);
 }
@@ -851,10 +859,12 @@ void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uin
     struct wl_resource *surf_res = active_kb_surface_res(s);
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
-    struct swm_seat_client *sc = find_seat_for_client(s, c);
-    if (sc && sc->keyboard) {
-        wl_keyboard_send_key(sc->keyboard, wl_display_next_serial(s->display),
-                             time_ms, key, state);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_seat_client *sc;
+    wl_list_for_each(sc, &s->seat_clients, link) {
+        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
+            wl_keyboard_send_key(sc->keyboard, serial, time_ms, key, state);
+        }
     }
 }
 
@@ -862,11 +872,14 @@ void swm_seat_send_modifiers(struct swm_server *s) {
     struct wl_resource *surf_res = active_kb_surface_res(s);
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
-    struct swm_seat_client *sc = find_seat_for_client(s, c);
-    if (sc && sc->keyboard) {
-        wl_keyboard_send_modifiers(sc->keyboard, wl_display_next_serial(s->display),
-                                   s->mods_depressed, s->mods_latched,
-                                   s->mods_locked, s->mods_group);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_seat_client *sc;
+    wl_list_for_each(sc, &s->seat_clients, link) {
+        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
+            wl_keyboard_send_modifiers(sc->keyboard, serial,
+                                       s->mods_depressed, s->mods_latched,
+                                       s->mods_locked, s->mods_group);
+        }
     }
 }
 
@@ -938,29 +951,42 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 
     if (old_res != new_res) {
         if (old_res) {
-            struct swm_seat_client *sc = find_seat_for_client(s, wl_resource_get_client(old_res));
-            if (sc && sc->pointer) {
-                wl_pointer_send_leave(sc->pointer, wl_display_next_serial(s->display), old_res);
-                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            struct wl_client *old_c = wl_resource_get_client(old_res);
+            uint32_t serial = wl_display_next_serial(s->display);
+            struct swm_seat_client *sc;
+            wl_list_for_each(sc, &s->seat_clients, link) {
+                if (wl_resource_get_client(sc->seat) == old_c && sc->pointer) {
+                    wl_pointer_send_leave(sc->pointer, serial, old_res);
+                    if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+                }
             }
         }
         if (new_res) {
-            struct swm_seat_client *sc = find_seat_for_client(s, wl_resource_get_client(new_res));
-            if (sc && sc->pointer) {
-                wl_pointer_send_enter(sc->pointer, wl_display_next_serial(s->display),
-                                      new_res, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
-                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            struct wl_client *new_c = wl_resource_get_client(new_res);
+            uint32_t serial = wl_display_next_serial(s->display);
+            wl_fixed_t fx = wl_fixed_from_double(sx);
+            wl_fixed_t fy = wl_fixed_from_double(sy);
+            struct swm_seat_client *sc;
+            wl_list_for_each(sc, &s->seat_clients, link) {
+                if (wl_resource_get_client(sc->seat) == new_c && sc->pointer) {
+                    wl_pointer_send_enter(sc->pointer, serial, new_res, fx, fy);
+                    if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+                }
             }
         }
         return;
     }
 
     if (new_res) {
-        struct swm_seat_client *sc = find_seat_for_client(s, wl_resource_get_client(new_res));
-        if (sc && sc->pointer) {
-            wl_pointer_send_motion(sc->pointer, time_ms,
-                                   wl_fixed_from_double(sx), wl_fixed_from_double(sy));
-            if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+        struct wl_client *new_c = wl_resource_get_client(new_res);
+        wl_fixed_t fx = wl_fixed_from_double(sx);
+        wl_fixed_t fy = wl_fixed_from_double(sy);
+        struct swm_seat_client *sc;
+        wl_list_for_each(sc, &s->seat_clients, link) {
+            if (wl_resource_get_client(sc->seat) == new_c && sc->pointer) {
+                wl_pointer_send_motion(sc->pointer, time_ms, fx, fy);
+                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            }
         }
     }
 }
@@ -1009,11 +1035,14 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
     }
     struct wl_resource *ptr_res = active_ptr_surface_res(s);
     if (ptr_res) {
-        struct swm_seat_client *sc = find_seat_for_client(s, wl_resource_get_client(ptr_res));
-        if (sc && sc->pointer) {
-            wl_pointer_send_button(sc->pointer, wl_display_next_serial(s->display),
-                                   time_ms, button, state);
-            if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+        struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
+        uint32_t serial = wl_display_next_serial(s->display);
+        struct swm_seat_client *sc;
+        wl_list_for_each(sc, &s->seat_clients, link) {
+            if (wl_resource_get_client(sc->seat) == ptr_c && sc->pointer) {
+                wl_pointer_send_button(sc->pointer, serial, time_ms, button, state);
+                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            }
         }
     }
 }
@@ -1022,10 +1051,14 @@ void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms,
                            uint32_t axis, double value) {
     struct wl_resource *ptr_res = active_ptr_surface_res(s);
     if (ptr_res) {
-        struct swm_seat_client *sc = find_seat_for_client(s, wl_resource_get_client(ptr_res));
-        if (sc && sc->pointer) {
-            wl_pointer_send_axis(sc->pointer, time_ms, axis, wl_fixed_from_double(value));
-            if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+        struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
+        wl_fixed_t fv = wl_fixed_from_double(value);
+        struct swm_seat_client *sc;
+        wl_list_for_each(sc, &s->seat_clients, link) {
+            if (wl_resource_get_client(sc->seat) == ptr_c && sc->pointer) {
+                wl_pointer_send_axis(sc->pointer, time_ms, axis, fv);
+                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            }
         }
     }
 }

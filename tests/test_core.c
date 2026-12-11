@@ -681,6 +681,44 @@ static void test_v06_csd_pointer_geometry_offset(void) {
     printf("[PASS] v0.6 CSD window_geometry surface-local pointer alignment\n");
 }
 
+static void test_v061_audit_regressions(void) {
+    /* S4: swm_surface_has_role detects unassigned xdg_surface_bound */
+    struct swm_surface surf;
+    memset(&surf, 0, sizeof(surf));
+    assert(!swm_surface_has_role(&surf));
+    surf.xdg_surface_bound = true;
+    assert(swm_surface_has_role(&surf));
+
+    /* S6: pathological 2KB control-char title must not truncate IPC JSON closing tokens */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    swm_config_init_defaults(&s.config);
+    swm_layout_init(&s.layout, 1920.0, 1080.0, 1.0);
+
+    char evil_title[2049];
+    memset(evil_title, '\x01', 2048);
+    evil_title[2048] = '\0';
+
+    struct swm_view v = {
+        .mapped = true,
+        .app_id = "evil-app",
+        .title = evil_title,
+    };
+    swm_layout_add_view(&s.layout, &v);
+    swm_layout_recompute(&s.layout);
+
+    char json[8192];
+    size_t len = swm_ipc_format_state(&s, json, sizeof(json));
+    assert(len > 32 && len < sizeof(json));
+    assert(strstr(json, "\"workspaces\":[") != NULL);
+    assert(len >= 3 && strcmp(json + len - 3, "]}\n") == 0);
+
+    swm_layout_remove_view(&s.layout, &v);
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    printf("[PASS] v0.6.1 audit regressions (S4 role guard, S6 IPC JSON title cap)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -694,7 +732,8 @@ int main(void) {
     test_v04_drm_config_and_mod_auto();
     test_v05_ipc_socket_and_json();
     test_v06_csd_pointer_geometry_offset();
+    test_v061_audit_regressions();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.6 tests passed!\n");
+    printf("All scrollwm v0.6.1 tests passed!\n");
     return 0;
 }

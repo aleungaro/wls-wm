@@ -140,6 +140,11 @@ struct swm_surface {
     struct swm_layer_surface *layer_surface;
 };
 
+static inline bool swm_surface_has_role(const struct swm_surface *surf) {
+    return surf && (surf->xdg_surface_bound || surf->view || surf->popup ||
+                    surf->layer_surface || surf->subsurface_res);
+}
+
 /* ---------- Scrollable Tiling Layout (2D Canvas: Workspaces x Columns) ---------- */
 
 enum swm_center_mode {

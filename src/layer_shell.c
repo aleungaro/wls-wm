@@ -295,7 +295,7 @@ static void shell_get_layer_surface(struct wl_client *client, struct wl_resource
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
     (void)output_res;
 
-    if (!surf || surf->view || surf->layer_surface) {
+    if (!surf || swm_surface_has_role(surf)) {
         wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ROLE,
                                "wl_surface already has a role");
         return;

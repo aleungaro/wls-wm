@@ -380,11 +380,27 @@ static void apply_positioner(struct swm_popup *p, const struct swm_positioner *p
     p->screen_y = py + (double)ry;
 }
 
+static bool popup_descends_from_view(const struct swm_popup *p, const struct swm_view *view) {
+    int guard = 0;
+    for (const struct swm_popup *cur = p; cur && guard < SWM_MAX_POPUPS; cur = cur->parent_popup, guard++) {
+        if (cur->parent_view == view) return true;
+    }
+    return false;
+}
+
+static bool popup_descends_from_popup(const struct swm_popup *p, const struct swm_popup *ancestor) {
+    int guard = 0;
+    for (const struct swm_popup *cur = p->parent_popup; cur && guard < SWM_MAX_POPUPS; cur = cur->parent_popup, guard++) {
+        if (cur == ancestor) return true;
+    }
+    return false;
+}
+
 static void dismiss_child_popups_of_view(struct swm_server *s, struct swm_view *view) {
     struct swm_popup *p, *tmp;
     wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
-        if (p->parent_view == view) {
-            p->parent_view = NULL;
+        if (popup_descends_from_view(p, view)) {
+            if (p->parent_view == view) p->parent_view = NULL;
             p->mapped = false;
             if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
             if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
@@ -395,8 +411,8 @@ static void dismiss_child_popups_of_view(struct swm_server *s, struct swm_view *
 static void dismiss_child_popups_of_popup(struct swm_server *s, struct swm_popup *parent) {
     struct swm_popup *p, *tmp;
     wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
-        if (p->parent_popup == parent) {
-            p->parent_popup = NULL;
+        if (popup_descends_from_popup(p, parent)) {
+            if (p->parent_popup == parent) p->parent_popup = NULL;
             p->mapped = false;
             if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
             if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
@@ -434,7 +450,7 @@ void swm_popups_dismiss_all(struct swm_server *s) {
 
 struct swm_popup *swm_popup_at(struct swm_server *s, double x, double y,
                                double *out_sx, double *out_sy) {
-    if (!s) return NULL;
+    if (!s || wl_list_empty(&s->popups)) return NULL;
     swm_popups_update_positions(s);
     struct swm_popup *p;
     wl_list_for_each_reverse(p, &s->popups, link) {
@@ -674,7 +690,7 @@ static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const
     struct swm_view *view = wl_resource_get_user_data(r);
     if (!view) return;
     free(view->title);
-    view->title = title ? strdup(title) : NULL;
+    view->title = title ? strndup(title, 512) : NULL;
     if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *app_id) {
@@ -682,7 +698,7 @@ static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, cons
     struct swm_view *view = wl_resource_get_user_data(r);
     if (!view) return;
     free(view->app_id);
-    view->app_id = app_id ? strdup(app_id) : NULL;
+    view->app_id = app_id ? strndup(app_id, 512) : NULL;
     if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r,
@@ -878,8 +894,15 @@ static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *
         parent_view = pxs->view;
         parent_popup = pxs->popup;
     } else {
-        /* Fallback when layer-shell or parentless popup passes NULL parent */
-        parent_view = swm_layout_focused_view(&xs->server->layout);
+        /* Security (S3): only allow NULL parent fallback to the same client's focused view */
+        struct swm_view *foc = swm_layout_focused_view(&xs->server->layout);
+        if (!foc || !foc->surface || !foc->surface->resource ||
+            wl_resource_get_client(foc->surface->resource) != client) {
+            wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                                   "popup without parent requires same-client focused view");
+            return;
+        }
+        parent_view = foc;
     }
 
     int popup_count = 0;
@@ -995,8 +1018,7 @@ static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource
                                     uint32_t id, struct wl_resource *surface_res) {
     struct swm_server *s = wl_resource_get_user_data(res);
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
-    if (!surf || surf->xdg_surface_bound || surf->view || surf->popup ||
-        surf->layer_surface || surf->subsurface_res) {
+    if (!surf || swm_surface_has_role(surf)) {
         wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
                                "wl_surface already has a role");
         return;

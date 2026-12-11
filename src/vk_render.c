@@ -1725,15 +1725,62 @@ static void draw_popups(VkCommandBuffer cmd, struct swm_vk *vk,
     }
 }
 
+static void set_clamped_scissor(VkCommandBuffer cmd, const struct swm_vk *vk,
+                                float sx, float sy, float sw, float sh) {
+    int32_t max_w = (int32_t)vk->swap_extent.width;
+    int32_t max_h = (int32_t)vk->swap_extent.height;
+    int32_t x0 = (int32_t)floorf(sx);
+    int32_t y0 = (int32_t)floorf(sy);
+    int32_t x1 = (int32_t)ceilf(sx + sw);
+    int32_t y1 = (int32_t)ceilf(sy + sh);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x0 > max_w) x0 = max_w;
+    if (y0 > max_h) y0 = max_h;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > max_h) y1 = max_h;
+    VkRect2D sc = {
+        .offset = { x0, y0 },
+        .extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) },
+    };
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+}
+
+static bool surface_needs_dmabuf_barrier(const struct swm_server *s,
+                                         const struct swm_surface *surf) {
+    const struct swm_surface *root = surf;
+    for (int guard = 0; root->parent && guard < 16; guard++) {
+        root = root->parent;
+    }
+    if (root->view) {
+        return root->view->mapped && swm_layout_is_view_visible(&s->layout, root->view);
+    }
+    if (root->popup) {
+        return root->popup->mapped;
+    }
+    if (root->layer_surface) {
+        return root->layer_surface->mapped;
+    }
+    return false;
+}
+
 static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
                                     struct swm_server *s, bool acquire) {
     if (vk->has_foreign_queue_ext) {
         VkImageMemoryBarrier img_bars[64];
         uint32_t cnt = 0;
+        VkPipelineStageFlags src_stg = acquire
+            ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        VkPipelineStageFlags dst_stg = acquire
+            ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
         struct swm_surface *surf;
         wl_list_for_each(surf, &s->surfaces, link) {
             if (!surf->vk_tex || !surf->vk_tex->is_dmabuf) continue;
-            if (cnt >= 64) break;
+            if (!surface_needs_dmabuf_barrier(s, surf)) continue;
+
             img_bars[cnt++] = (VkImageMemoryBarrier){
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .srcAccessMask = acquire ? 0u : VK_ACCESS_SHADER_READ_BIT,
@@ -1745,13 +1792,13 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
                 .image = surf->vk_tex->image,
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             };
+            if (cnt == 64) {
+                vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, cnt, img_bars);
+                cnt = 0;
+            }
         }
         if (cnt > 0) {
-            vkCmdPipelineBarrier(
-                cmd,
-                acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                acquire ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                0, 0, NULL, 0, NULL, cnt, img_bars);
+            vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, cnt, img_bars);
         }
     }
     if (acquire) {
@@ -1893,9 +1940,12 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                 float sh = (float)(v->h * l->scale * zoom);
                 float r = (float)(l->corner_radius * l->scale * zoom);
 
+                bool clip_sub = !wl_list_empty(&v->surface->subsurfaces);
+                if (clip_sub) set_clamped_scissor(cmd, vk, sx, sy, sw, sh);
                 draw_surface_tree(cmd, vk, v->surface,
                                   v->has_geom, v->geom_x, v->geom_y, v->geom_w, v->geom_h,
                                   sx, sy, sw, sh, vw, vh, scale, zoom, r, 0);
+                if (clip_sub) vkCmdSetScissor(cmd, 0, 1, &scissor);
 
                 /* Analytical SDF focus ring around active window */
                 if (v == focused_view && vk->dummy_tex) {
@@ -1926,9 +1976,12 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
             float sh = (float)(fv->h * scale);
             float r = (float)(l->corner_radius * scale);
 
+            bool clip_sub = !wl_list_empty(&fv->surface->subsurfaces);
+            if (clip_sub) set_clamped_scissor(cmd, vk, sx, sy, sw, sh);
             draw_surface_tree(cmd, vk, fv->surface,
                               fv->has_geom, fv->geom_x, fv->geom_y, fv->geom_w, fv->geom_h,
                               sx, sy, sw, sh, vw, vh, scale, 1.0f, r, 0);
+            if (clip_sub) vkCmdSetScissor(cmd, 0, 1, &scissor);
 
             if (vk->dummy_tex && (fv == focused_view || fv->sticky)) {
                 float bw = (float)(l->focus_ring_w * scale);

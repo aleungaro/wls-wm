@@ -72,10 +72,15 @@ static void jb_append_bool(struct json_buf *jb, bool b) {
     jb_append(jb, b ? "true" : "false");
 }
 
+#define SWM_IPC_MAX_STR_BYTES 256
+
 static void jb_append_str(struct json_buf *jb, const char *s) {
     jb_append(jb, "\"");
     if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p && jb->len + 7 < jb->cap; p++) {
+        size_t emitted = 0;
+        for (const unsigned char *p = (const unsigned char *)s;
+             *p && emitted < SWM_IPC_MAX_STR_BYTES && jb->len + 7 < jb->cap;
+             p++, emitted++) {
             unsigned char c = *p;
             if (c == '"')       jb_append(jb, "\\\"");
             else if (c == '\\') jb_append(jb, "\\\\");

@@ -29,6 +29,17 @@ struct swm_data_device {
     struct wl_list link; /* server->data_devices */
 };
 
+static bool client_has_seat_focus(const struct swm_server *s, const struct wl_client *client) {
+    if (!s || !client) return false;
+    if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+        return wl_resource_get_client(s->layer_kb_focus->surface->resource) == client;
+    }
+    if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
+        return wl_resource_get_client(s->keyboard_focus->surface->resource) == client;
+    }
+    return false;
+}
+
 /* ---------- wl_data_offer ---------- */
 
 static void offer_resource_destroy(struct wl_resource *res) {
@@ -46,8 +57,8 @@ static void offer_accept(struct wl_client *c, struct wl_resource *r,
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
     struct swm_data_offer *offer = wl_resource_get_user_data(r);
-    (void)c;
-    if (offer && offer->source && offer->source->resource && mime) {
+    if (offer && offer->source && offer->source->resource && offer->source->server && mime &&
+        client_has_seat_focus(offer->source->server, c)) {
         wl_data_source_send_send(offer->source->resource, mime, fd);
     }
     /* Wayland duplicated the fd when transmitting; compositor must close its copy */
@@ -199,9 +210,17 @@ static void device_start_drag(struct wl_client *c, struct wl_resource *r,
 static void device_set_selection(struct wl_client *c, struct wl_resource *r,
                                  struct wl_resource *source_res, uint32_t serial) {
     struct swm_data_device *dd = wl_resource_get_user_data(r);
-    (void)c; (void)serial;
+    (void)serial;
     if (!dd || !dd->server) return;
     struct swm_server *s = dd->server;
+
+    /* Security (S1): only the focused client may claim or clear the clipboard */
+    if (!client_has_seat_focus(s, c)) {
+        if (source_res) {
+            wl_data_source_send_cancelled(source_res);
+        }
+        return;
+    }
 
     struct swm_data_source *next = source_res ? wl_resource_get_user_data(source_res) : NULL;
     if (s->selection_source == next) return;
@@ -211,7 +230,9 @@ static void device_set_selection(struct wl_client *c, struct wl_resource *r,
     }
     s->selection_source = next;
 
-    if (s->keyboard_focus && s->keyboard_focus->surface) {
+    if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+        swm_data_send_selection(s, wl_resource_get_client(s->layer_kb_focus->surface->resource));
+    } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
         swm_data_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
     }
 }
