@@ -2,19 +2,133 @@
 #include "xdg-shell-server-protocol.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ---------- xdg_positioner (minimal stub) ---------- */
+#define SWM_MAX_POPUPS 64
 
-static void pos_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
-static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
+struct swm_positioner {
+    int32_t width;
+    int32_t height;
+    int32_t anchor_x;
+    int32_t anchor_y;
+    int32_t anchor_w;
+    int32_t anchor_h;
+    uint32_t anchor;
+    uint32_t gravity;
+    uint32_t constraint_adj;
+    int32_t offset_x;
+    int32_t offset_y;
+    bool has_size;
+    bool has_anchor_rect;
+};
+
+struct swm_xdg_surface {
+    struct swm_server *server;
+    struct swm_surface *surface;
+    struct wl_resource *resource;
+    struct wl_listener surface_destroy;
+    struct swm_view *view;
+    struct swm_popup *popup;
+    int32_t geom_x, geom_y, geom_w, geom_h;
+    bool has_geom;
+};
+
+/* ---------- xdg_positioner ---------- */
+
+static void positioner_resource_destroy(struct wl_resource *res) {
+    struct swm_positioner *pos = wl_resource_get_user_data(res);
+    free(pos);
+}
+
+static void pos_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                               "positioner size must be positive");
+        return;
+    }
+    pos->width = w;
+    pos->height = h;
+    pos->has_size = true;
+}
+
 static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r,
-                                int32_t x, int32_t y, int32_t w, int32_t h) {}
-static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {}
-static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {}
-static void pos_set_constraint_adj(struct wl_client *c, struct wl_resource *r, uint32_t adj) {}
-static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {}
+                                int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    if (w < 0 || h < 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                               "positioner anchor rect size must be non-negative");
+        return;
+    }
+    pos->anchor_x = x;
+    pos->anchor_y = y;
+    pos->anchor_w = w;
+    pos->anchor_h = h;
+    pos->has_anchor_rect = true;
+}
+
+static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    if (!xdg_positioner_anchor_is_valid(a, 1)) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                               "invalid anchor value");
+        return;
+    }
+    pos->anchor = a;
+}
+
+static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    if (!xdg_positioner_gravity_is_valid(g, 1)) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                               "invalid gravity value");
+        return;
+    }
+    pos->gravity = g;
+}
+
+static void pos_set_constraint_adj(struct wl_client *c, struct wl_resource *r, uint32_t adj) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    pos->constraint_adj = adj;
+}
+
+static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
+    (void)c;
+    struct swm_positioner *pos = wl_resource_get_user_data(r);
+    if (!pos) return;
+    pos->offset_x = x;
+    pos->offset_y = y;
+}
+
+static void pos_set_reactive(struct wl_client *c, struct wl_resource *r) {
+    (void)c; (void)r;
+}
+
+static void pos_set_parent_size(struct wl_client *c, struct wl_resource *r,
+                                int32_t pw, int32_t ph) {
+    (void)c; (void)r; (void)pw; (void)ph;
+}
+
+static void pos_set_parent_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
 
 static const struct xdg_positioner_interface positioner_impl = {
     .destroy = pos_destroy,
@@ -24,17 +138,422 @@ static const struct xdg_positioner_interface positioner_impl = {
     .set_gravity = pos_set_gravity,
     .set_constraint_adjustment = pos_set_constraint_adj,
     .set_offset = pos_set_offset,
+    .set_reactive = pos_set_reactive,
+    .set_parent_size = pos_set_parent_size,
+    .set_parent_configure = pos_set_parent_configure,
 };
 
-/* ---------- xdg_popup (minimal stub) ---------- */
+/* ---------- Popup Positioning & Lifecycle Helpers ---------- */
 
-static void popup_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+static bool popup_parent_screen_origin(const struct swm_popup *p, double *out_x, double *out_y) {
+    if (p->parent_popup) {
+        *out_x = p->parent_popup->screen_x;
+        *out_y = p->parent_popup->screen_y;
+        return true;
+    }
+    if (p->parent_view) {
+        const struct swm_view *v = p->parent_view;
+        const struct swm_layout *l = &p->server->layout;
+        if (v->fullscreen) {
+            *out_x = 0.0;
+            *out_y = 0.0;
+        } else if (v->floating) {
+            *out_x = v->x;
+            *out_y = v->y;
+        } else if (v->column && v->column->ws) {
+            const struct swm_workspace *ws = v->column->ws;
+            double ws_y = (double)ws->index * l->viewport_h - l->cam_y.pos;
+            *out_x = v->x - ws->cam_x.pos;
+            *out_y = v->y + ws_y;
+        } else {
+            *out_x = v->x;
+            *out_y = v->y;
+        }
+        return true;
+    }
+    *out_x = 0.0;
+    *out_y = 0.0;
+    return false;
+}
+
+static uint32_t flip_anchor_x(uint32_t a) {
+    switch (a) {
+    case XDG_POSITIONER_ANCHOR_LEFT:         return XDG_POSITIONER_ANCHOR_RIGHT;
+    case XDG_POSITIONER_ANCHOR_RIGHT:        return XDG_POSITIONER_ANCHOR_LEFT;
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT:     return XDG_POSITIONER_ANCHOR_TOP_RIGHT;
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:    return XDG_POSITIONER_ANCHOR_TOP_LEFT;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:  return XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
+    default: return a;
+    }
+}
+
+static uint32_t flip_anchor_y(uint32_t a) {
+    switch (a) {
+    case XDG_POSITIONER_ANCHOR_TOP:          return XDG_POSITIONER_ANCHOR_BOTTOM;
+    case XDG_POSITIONER_ANCHOR_BOTTOM:       return XDG_POSITIONER_ANCHOR_TOP;
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT:     return XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:  return XDG_POSITIONER_ANCHOR_TOP_LEFT;
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:    return XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT;
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return XDG_POSITIONER_ANCHOR_TOP_RIGHT;
+    default: return a;
+    }
+}
+
+static uint32_t flip_gravity_x(uint32_t g) {
+    switch (g) {
+    case XDG_POSITIONER_GRAVITY_LEFT:         return XDG_POSITIONER_GRAVITY_RIGHT;
+    case XDG_POSITIONER_GRAVITY_RIGHT:        return XDG_POSITIONER_GRAVITY_LEFT;
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT:     return XDG_POSITIONER_GRAVITY_TOP_RIGHT;
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:    return XDG_POSITIONER_GRAVITY_TOP_LEFT;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:  return XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: return XDG_POSITIONER_GRAVITY_BOTTOM_LEFT;
+    default: return g;
+    }
+}
+
+static uint32_t flip_gravity_y(uint32_t g) {
+    switch (g) {
+    case XDG_POSITIONER_GRAVITY_TOP:          return XDG_POSITIONER_GRAVITY_BOTTOM;
+    case XDG_POSITIONER_GRAVITY_BOTTOM:       return XDG_POSITIONER_GRAVITY_TOP;
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT:     return XDG_POSITIONER_GRAVITY_BOTTOM_LEFT;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:  return XDG_POSITIONER_GRAVITY_TOP_LEFT;
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:    return XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT;
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: return XDG_POSITIONER_GRAVITY_TOP_RIGHT;
+    default: return g;
+    }
+}
+
+static void eval_positioner_xy(const struct swm_positioner *pos,
+                               uint32_t anchor, uint32_t gravity,
+                               int32_t w, int32_t h,
+                               int32_t *out_rx, int32_t *out_ry) {
+    int32_t ax, ay;
+    switch (anchor) {
+    case XDG_POSITIONER_ANCHOR_LEFT:
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+        ax = pos->anchor_x;
+        break;
+    case XDG_POSITIONER_ANCHOR_RIGHT:
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+        ax = pos->anchor_x + pos->anchor_w;
+        break;
+    default:
+        ax = pos->anchor_x + pos->anchor_w / 2;
+        break;
+    }
+
+    switch (anchor) {
+    case XDG_POSITIONER_ANCHOR_TOP:
+    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+        ay = pos->anchor_y;
+        break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
+        ay = pos->anchor_y + pos->anchor_h;
+        break;
+    default:
+        ay = pos->anchor_y + pos->anchor_h / 2;
+        break;
+    }
+
+    int32_t rx, ry;
+    switch (gravity) {
+    case XDG_POSITIONER_GRAVITY_LEFT:
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+        rx = ax - w;
+        break;
+    case XDG_POSITIONER_GRAVITY_RIGHT:
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+        rx = ax;
+        break;
+    default:
+        rx = ax - w / 2;
+        break;
+    }
+
+    switch (gravity) {
+    case XDG_POSITIONER_GRAVITY_TOP:
+    case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+        ry = ay - h;
+        break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT:
+        ry = ay;
+        break;
+    default:
+        ry = ay - h / 2;
+        break;
+    }
+
+    *out_rx = rx + pos->offset_x;
+    *out_ry = ry + pos->offset_y;
+}
+
+static void apply_positioner(struct swm_popup *p, const struct swm_positioner *pos) {
+    int32_t w = pos->width > 0 ? pos->width : 200;
+    int32_t h = pos->height > 0 ? pos->height : 120;
+    if (w > SWM_MAX_BUFFER_DIM) w = SWM_MAX_BUFFER_DIM;
+    if (h > SWM_MAX_BUFFER_DIM) h = SWM_MAX_BUFFER_DIM;
+
+    int32_t rx = 0, ry = 0;
+    eval_positioner_xy(pos, pos->anchor, pos->gravity, w, h, &rx, &ry);
+
+    swm_popups_update_positions(p->server);
+    double px = 0.0, py = 0.0;
+    popup_parent_screen_origin(p, &px, &py);
+
+    const struct swm_layout *l = &p->server->layout;
+    double min_x = l->strut_left;
+    double max_x = l->viewport_w - l->strut_right;
+    double min_y = l->strut_top;
+    double max_y = l->viewport_h - l->strut_bottom;
+    if (max_x <= min_x + 32.0) { min_x = 0.0; max_x = l->viewport_w; }
+    if (max_y <= min_y + 32.0) { min_y = 0.0; max_y = l->viewport_h; }
+
+    double sx = px + (double)rx;
+    double sy = py + (double)ry;
+
+    /* 1. Flip if constrained and requested */
+    if ((pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) &&
+        (sx < min_x || sx + (double)w > max_x)) {
+        int32_t frx = 0, fry = 0;
+        eval_positioner_xy(pos, flip_anchor_x(pos->anchor), flip_gravity_x(pos->gravity),
+                           w, h, &frx, &fry);
+        double fsx = px + (double)frx;
+        if (fsx >= min_x && fsx + (double)w <= max_x) {
+            rx = frx;
+            sx = fsx;
+        }
+    }
+    if ((pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y) &&
+        (sy < min_y || sy + (double)h > max_y)) {
+        int32_t frx = 0, fry = 0;
+        eval_positioner_xy(pos, flip_anchor_y(pos->anchor), flip_gravity_y(pos->gravity),
+                           w, h, &frx, &fry);
+        double fsy = py + (double)fry;
+        if (fsy >= min_y && fsy + (double)h <= max_y) {
+            ry = fry;
+            sy = fsy;
+        }
+    }
+
+    /* 2. Slide within viewport bounds */
+    if (pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
+        if (sx + (double)w > max_x) sx = max_x - (double)w;
+        if (sx < min_x) sx = min_x;
+        rx = (int32_t)llround(sx - px);
+    }
+    if (pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) {
+        if (sy + (double)h > max_y) sy = max_y - (double)h;
+        if (sy < min_y) sy = min_y;
+        ry = (int32_t)llround(sy - py);
+    }
+
+    /* 3. Resize if still overflowing and requested */
+    if ((pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) &&
+        sx + (double)w > max_x) {
+        int32_t avail = (int32_t)(max_x - sx);
+        if (avail < 16) avail = 16;
+        if (avail < w) w = avail;
+    }
+    if ((pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y) &&
+        sy + (double)h > max_y) {
+        int32_t avail = (int32_t)(max_y - sy);
+        if (avail < 16) avail = 16;
+        if (avail < h) h = avail;
+    }
+
+    p->rel_x = rx;
+    p->rel_y = ry;
+    p->w = w;
+    p->h = h;
+    p->screen_x = px + (double)rx;
+    p->screen_y = py + (double)ry;
+}
+
+static void dismiss_child_popups_of_view(struct swm_server *s, struct swm_view *view) {
+    struct swm_popup *p, *tmp;
+    wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
+        if (p->parent_view == view) {
+            p->parent_view = NULL;
+            p->mapped = false;
+            if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+            if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
+        }
+    }
+}
+
+static void dismiss_child_popups_of_popup(struct swm_server *s, struct swm_popup *parent) {
+    struct swm_popup *p, *tmp;
+    wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
+        if (p->parent_popup == parent) {
+            p->parent_popup = NULL;
+            p->mapped = false;
+            if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+            if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
+        }
+    }
+}
+
+void swm_popups_update_positions(struct swm_server *s) {
+    if (!s) return;
+    struct swm_popup *p;
+    wl_list_for_each(p, &s->popups, link) {
+        double px = 0.0, py = 0.0;
+        popup_parent_screen_origin(p, &px, &py);
+        p->screen_x = px + (double)p->rel_x;
+        p->screen_y = py + (double)p->rel_y;
+    }
+}
+
+void swm_popups_dismiss_all(struct swm_server *s) {
+    if (!s) return;
+    bool changed = false;
+    struct swm_popup *p, *tmp;
+    wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
+        if (p->mapped) changed = true;
+        p->mapped = false;
+        if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+        if (p->xdg_popup) {
+            xdg_popup_send_popup_done(p->xdg_popup);
+        }
+    }
+    if (changed) {
+        swm_schedule_redraw(s);
+    }
+}
+
+struct swm_popup *swm_popup_at(struct swm_server *s, double x, double y,
+                               double *out_sx, double *out_sy) {
+    if (!s) return NULL;
+    swm_popups_update_positions(s);
+    struct swm_popup *p;
+    wl_list_for_each_reverse(p, &s->popups, link) {
+        if (!p->mapped || !p->surface) continue;
+        double pw = (double)(p->w > 0 ? p->w : p->surface->width);
+        double ph = (double)(p->h > 0 ? p->h : p->surface->height);
+        if (pw <= 0.0 || ph <= 0.0) continue;
+        if (x >= p->screen_x && x <= p->screen_x + pw &&
+            y >= p->screen_y && y <= p->screen_y + ph) {
+            double gx = p->has_geom ? (double)p->geom_x : 0.0;
+            double gy = p->has_geom ? (double)p->geom_y : 0.0;
+            if (out_sx) *out_sx = (x - p->screen_x) + gx;
+            if (out_sy) *out_sy = (y - p->screen_y) + gy;
+            return p;
+        }
+    }
+    return NULL;
+}
+
+void swm_popup_commit(struct swm_popup *p) {
+    if (!p || !p->server || !p->surface) return;
+    struct swm_server *s = p->server;
+
+    if (!p->configured) {
+        p->configured = true;
+        if (p->xdg_popup && p->xdg_surface) {
+            xdg_popup_send_configure(p->xdg_popup, p->rel_x, p->rel_y, p->w, p->h);
+            uint32_t serial = wl_display_next_serial(s->display);
+            xdg_surface_send_configure(p->xdg_surface, serial);
+        }
+        return;
+    }
+
+    if (p->surface->has_buffer) {
+        if (!p->mapped) {
+            p->mapped = true;
+            swm_popups_update_positions(s);
+        }
+        swm_schedule_redraw(s);
+    } else if (p->mapped) {
+        p->mapped = false;
+        if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+        swm_schedule_redraw(s);
+    }
+}
+
+/* ---------- xdg_popup ---------- */
+
+static void destroy_popup_state(struct swm_popup *p) {
+    if (!p) return;
+    struct swm_server *s = p->server;
+    if (s) {
+        dismiss_child_popups_of_popup(s, p);
+        if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+    }
+    if (p->xdg_popup) {
+        wl_resource_set_user_data(p->xdg_popup, NULL);
+        p->xdg_popup = NULL;
+    }
+    if (p->surface && p->surface->popup == p) {
+        p->surface->popup = NULL;
+    }
+    wl_list_remove(&p->link);
+    free(p);
+    if (s) swm_schedule_redraw(s);
+}
+
+static void popup_resource_destroy(struct wl_resource *res) {
+    struct swm_popup *p = wl_resource_get_user_data(res);
+    if (!p) return;
+    p->xdg_popup = NULL;
+    if (p->xdg_surface) {
+        struct swm_xdg_surface *xs = wl_resource_get_user_data(p->xdg_surface);
+        if (xs && xs->popup == p) {
+            xs->popup = NULL;
+        }
+    }
+    destroy_popup_state(p);
+}
+
+static void popup_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
 static void popup_grab(struct wl_client *c, struct wl_resource *r,
-                       struct wl_resource *seat, uint32_t serial) {}
+                       struct wl_resource *seat, uint32_t serial) {
+    (void)c; (void)seat; (void)serial;
+    struct swm_popup *p = wl_resource_get_user_data(r);
+    if (!p) return;
+    if (p->mapped) {
+        wl_resource_post_error(r, XDG_POPUP_ERROR_INVALID_GRAB,
+                               "cannot grab an already-mapped popup");
+        return;
+    }
+    p->grabbed = true;
+}
+
+static void popup_reposition(struct wl_client *c, struct wl_resource *r,
+                             struct wl_resource *pos_res, uint32_t token) {
+    (void)c;
+    struct swm_popup *p = wl_resource_get_user_data(r);
+    struct swm_positioner *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
+    if (!p || !pos || !p->xdg_surface) return;
+
+    apply_positioner(p, pos);
+    if (wl_resource_get_version(r) >= XDG_POPUP_REPOSITIONED_SINCE_VERSION) {
+        xdg_popup_send_repositioned(r, token);
+    }
+    xdg_popup_send_configure(r, p->rel_x, p->rel_y, p->w, p->h);
+    uint32_t serial = wl_display_next_serial(p->server->display);
+    xdg_surface_send_configure(p->xdg_surface, serial);
+    swm_schedule_redraw(p->server);
+}
 
 static const struct xdg_popup_interface popup_impl = {
     .destroy = popup_destroy,
     .grab = popup_grab,
+    .reposition = popup_reposition,
 };
 
 /* ---------- xdg_toplevel ---------- */
@@ -111,56 +630,80 @@ void swm_view_close(struct swm_view *view) {
     }
 }
 
-static void toplevel_resource_destroy(struct wl_resource *res) {
-    struct swm_view *view = wl_resource_get_user_data(res);
-    if (!view) return;
-
+static void detach_view_from_server(struct swm_view *view) {
+    if (!view || !view->server) return;
     struct swm_server *s = view->server;
+    dismiss_child_popups_of_view(s, view);
     if (s->pointer_focus == view) s->pointer_focus = NULL;
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
     if (s->drag_view == view) {
         s->drag_view = NULL;
         s->drag_mode = SWM_DRAG_NONE;
     }
-
-    swm_layout_remove_view(&s->layout, view);
-    swm_configure_all_views(s);
-    struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
-    if (next_foc && s->keyboard_focus != next_foc) {
-        swm_seat_set_keyboard_focus(s, next_foc);
+    if (view->column || view->floating) {
+        swm_layout_remove_view(&s->layout, view);
+        swm_configure_all_views(s);
+        struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
+        if (next_foc && s->keyboard_focus != next_foc) {
+            swm_seat_set_keyboard_focus(s, next_foc);
+        }
     }
+}
 
+static void toplevel_resource_destroy(struct wl_resource *res) {
+    struct swm_view *view = wl_resource_get_user_data(res);
+    if (!view) return;
+
+    struct swm_server *s = view->server;
+    detach_view_from_server(view);
     view->xdg_toplevel = NULL;
     swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 }
 
 static void toplevel_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     wl_resource_destroy(r);
 }
 static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r,
-                                struct wl_resource *parent) {}
+                                struct wl_resource *parent) {
+    (void)c; (void)r; (void)parent;
+}
 static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *title) {
+    (void)c;
     struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view) return;
     free(view->title);
     view->title = title ? strdup(title) : NULL;
     if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *app_id) {
+    (void)c;
     struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view) return;
     free(view->app_id);
     view->app_id = app_id ? strdup(app_id) : NULL;
     if (view->server) swm_ipc_mark_dirty(view->server);
 }
 static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r,
                                       struct wl_resource *seat, uint32_t serial,
-                                      int32_t x, int32_t y) {}
+                                      int32_t x, int32_t y) {
+    (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
+}
 static void toplevel_move(struct wl_client *c, struct wl_resource *r,
-                          struct wl_resource *seat, uint32_t serial) {}
+                          struct wl_resource *seat, uint32_t serial) {
+    (void)c; (void)r; (void)seat; (void)serial;
+}
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
-                            struct wl_resource *seat, uint32_t serial, uint32_t edges) {}
-static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
-static void toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
+                            struct wl_resource *seat, uint32_t serial, uint32_t edges) {
+    (void)c; (void)r; (void)seat; (void)serial; (void)edges;
+}
+static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
+static void toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
 static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
     struct swm_view *view = wl_resource_get_user_data(r);
     (void)c;
@@ -198,7 +741,9 @@ static void toplevel_unset_fullscreen(struct wl_client *c, struct wl_resource *r
     swm_ipc_mark_dirty(view->server);
     swm_schedule_redraw(view->server);
 }
-static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {}
+static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {
+    (void)c; (void)r;
+}
 
 static const struct xdg_toplevel_interface toplevel_impl = {
     .destroy = toplevel_destroy,
@@ -219,90 +764,199 @@ static const struct xdg_toplevel_interface toplevel_impl = {
 
 /* ---------- xdg_surface ---------- */
 
+static void on_xdg_surface_wl_destroy(struct wl_listener *listener, void *data) {
+    struct swm_xdg_surface *xs = wl_container_of(listener, xs, surface_destroy);
+    (void)data;
+    wl_list_remove(&xs->surface_destroy.link);
+    wl_list_init(&xs->surface_destroy.link);
+    xs->surface = NULL;
+}
+
 static void xdg_surface_resource_destroy(struct wl_resource *res) {
-    struct swm_view *view = wl_resource_get_user_data(res);
-    if (!view) return;
+    struct swm_xdg_surface *xs = wl_resource_get_user_data(res);
+    if (!xs) return;
 
-    struct swm_server *s = view->server;
-    if (s->pointer_focus == view) s->pointer_focus = NULL;
-    if (s->keyboard_focus == view) s->keyboard_focus = NULL;
-    if (s->drag_view == view) {
-        s->drag_view = NULL;
-        s->drag_mode = SWM_DRAG_NONE;
+    wl_list_remove(&xs->surface_destroy.link);
+    if (xs->surface) {
+        xs->surface->xdg_surface_bound = false;
     }
-    if (view->column || view->floating) {
-        swm_layout_remove_view(&s->layout, view);
-        swm_configure_all_views(s);
-        struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
-        if (next_foc && s->keyboard_focus != next_foc) {
-            swm_seat_set_keyboard_focus(s, next_foc);
+
+    if (xs->view) {
+        struct swm_view *view = xs->view;
+        detach_view_from_server(view);
+        if (view->xdg_toplevel) {
+            wl_resource_set_user_data(view->xdg_toplevel, NULL);
+            view->xdg_toplevel = NULL;
         }
+        if (view->xdg_decoration) {
+            wl_resource_set_user_data(view->xdg_decoration, NULL);
+            view->xdg_decoration = NULL;
+        }
+        if (view->surface && view->surface->view == view) {
+            view->surface->view = NULL;
+        }
+        free(view->title);
+        free(view->app_id);
+        free(view);
     }
 
-    /* Detach child resources if client destroyed xdg_surface out-of-order */
-    if (view->xdg_toplevel) {
-        wl_resource_set_user_data(view->xdg_toplevel, NULL);
-        view->xdg_toplevel = NULL;
+    if (xs->popup) {
+        xs->popup->xdg_surface = NULL;
+        destroy_popup_state(xs->popup);
     }
-    if (view->xdg_decoration) {
-        wl_resource_set_user_data(view->xdg_decoration, NULL);
-        view->xdg_decoration = NULL;
-    }
-    if (view->surface) {
-        view->surface->view = NULL;
-    }
-    free(view->title);
-    free(view->app_id);
-    free(view);
+
+    free(xs);
 }
 
 static void xdg_surface_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     wl_resource_destroy(r);
 }
 
 static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resource *res,
                                      uint32_t id) {
-    struct swm_view *view = wl_resource_get_user_data(res);
-    if (!view || view->xdg_toplevel) {
+    struct swm_xdg_surface *xs = wl_resource_get_user_data(res);
+    if (!xs || !xs->surface || xs->view || xs->popup) {
         wl_resource_post_error(res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
-                               "xdg_surface already has a toplevel role");
+                               "xdg_surface already has a role");
+        return;
+    }
+    struct swm_view *view = calloc(1, sizeof(*view));
+    if (!view) {
+        wl_client_post_no_memory(client);
         return;
     }
     struct wl_resource *top = wl_resource_create(client, &xdg_toplevel_interface,
                                                  wl_resource_get_version(res), id);
     if (!top) {
+        free(view);
         wl_client_post_no_memory(client);
         return;
     }
+
+    view->server = xs->server;
+    view->surface = xs->surface;
+    view->xdg_surface = res;
     view->xdg_toplevel = top;
+    view->geom_x = xs->geom_x;
+    view->geom_y = xs->geom_y;
+    view->geom_w = xs->geom_w;
+    view->geom_h = xs->geom_h;
+    view->has_geom = xs->has_geom;
+    wl_list_init(&view->link);
+
+    xs->view = view;
+    xs->surface->view = view;
     wl_resource_set_implementation(top, &toplevel_impl, view, toplevel_resource_destroy);
 }
 
 static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *res,
-                                  uint32_t id, struct wl_resource *parent,
-                                  struct wl_resource *positioner) {
-    struct wl_resource *pop = wl_resource_create(client, &xdg_popup_interface,
-                                                 wl_resource_get_version(res), id);
-    if (!pop) {
+                                  uint32_t id, struct wl_resource *parent_res,
+                                  struct wl_resource *pos_res) {
+    struct swm_xdg_surface *xs = wl_resource_get_user_data(res);
+    if (!xs || !xs->surface || xs->view || xs->popup) {
+        wl_resource_post_error(res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
+                               "xdg_surface already has a role");
+        return;
+    }
+    struct swm_positioner *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
+    if (!pos || !pos->has_size || !pos->has_anchor_rect) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POSITIONER,
+                               "incomplete xdg_positioner");
+        return;
+    }
+
+    struct swm_view *parent_view = NULL;
+    struct swm_popup *parent_popup = NULL;
+    if (parent_res) {
+        struct swm_xdg_surface *pxs = wl_resource_get_user_data(parent_res);
+        if (!pxs || (!pxs->view && !pxs->popup)) {
+            wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                                   "invalid popup parent");
+            return;
+        }
+        parent_view = pxs->view;
+        parent_popup = pxs->popup;
+    } else {
+        /* Fallback when layer-shell or parentless popup passes NULL parent */
+        parent_view = swm_layout_focused_view(&xs->server->layout);
+    }
+
+    int popup_count = 0;
+    struct swm_popup *iter;
+    wl_list_for_each(iter, &xs->server->popups, link) {
+        popup_count++;
+    }
+    if (popup_count >= SWM_MAX_POPUPS) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(pop, &popup_impl, NULL, NULL);
+
+    struct swm_popup *p = calloc(1, sizeof(*p));
+    if (!p) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct wl_resource *pop = wl_resource_create(client, &xdg_popup_interface,
+                                                 wl_resource_get_version(res), id);
+    if (!pop) {
+        free(p);
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    p->server = xs->server;
+    p->surface = xs->surface;
+    p->xdg_surface = res;
+    p->xdg_popup = pop;
+    p->parent_view = parent_view;
+    p->parent_popup = parent_popup;
+    p->geom_x = xs->geom_x;
+    p->geom_y = xs->geom_y;
+    p->geom_w = xs->geom_w;
+    p->geom_h = xs->geom_h;
+    p->has_geom = xs->has_geom;
+
+    /* Append at tail so list stays back-to-front (parents precede children) */
+    wl_list_insert(xs->server->popups.prev, &p->link);
+    apply_positioner(p, pos);
+
+    xs->popup = p;
+    xs->surface->popup = p;
+    wl_resource_set_implementation(pop, &popup_impl, p, popup_resource_destroy);
 }
 
 static void xdg_surface_set_window_geometry(struct wl_client *client, struct wl_resource *res,
                                             int32_t x, int32_t y, int32_t w, int32_t h) {
-    struct swm_view *view = wl_resource_get_user_data(res);
-    view->geom_x = x;
-    view->geom_y = y;
-    view->geom_w = w;
-    view->geom_h = h;
-    view->has_geom = true;
+    (void)client;
+    struct swm_xdg_surface *xs = wl_resource_get_user_data(res);
+    if (!xs || w <= 0 || h <= 0) return;
+
+    xs->geom_x = x;
+    xs->geom_y = y;
+    xs->geom_w = w;
+    xs->geom_h = h;
+    xs->has_geom = true;
+
+    if (xs->view) {
+        xs->view->geom_x = x;
+        xs->view->geom_y = y;
+        xs->view->geom_w = w;
+        xs->view->geom_h = h;
+        xs->view->has_geom = true;
+    }
+    if (xs->popup) {
+        xs->popup->geom_x = x;
+        xs->popup->geom_y = y;
+        xs->popup->geom_w = w;
+        xs->popup->geom_h = h;
+        xs->popup->has_geom = true;
+    }
 }
 
 static void xdg_surface_ack_configure(struct wl_client *client, struct wl_resource *res,
                                       uint32_t serial) {
-    (void)serial;
+    (void)client; (void)res; (void)serial;
 }
 
 static const struct xdg_surface_interface xdg_surface_impl = {
@@ -316,52 +970,63 @@ static const struct xdg_surface_interface xdg_surface_impl = {
 /* ---------- xdg_wm_base ---------- */
 
 static void wm_base_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     wl_resource_destroy(r);
 }
 
 static void wm_base_create_positioner(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id) {
-    struct wl_resource *p = wl_resource_create(client, &xdg_positioner_interface,
-                                               wl_resource_get_version(res), id);
-    if (!p) {
+    struct swm_positioner *pos = calloc(1, sizeof(*pos));
+    if (!pos) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(p, &positioner_impl, NULL, NULL);
+    struct wl_resource *p = wl_resource_create(client, &xdg_positioner_interface,
+                                               wl_resource_get_version(res), id);
+    if (!p) {
+        free(pos);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(p, &positioner_impl, pos, positioner_resource_destroy);
 }
 
 static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource *res,
                                     uint32_t id, struct wl_resource *surface_res) {
     struct swm_server *s = wl_resource_get_user_data(res);
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
-    if (!surf || surf->view || surf->layer_surface) {
+    if (!surf || surf->xdg_surface_bound || surf->view || surf->popup ||
+        surf->layer_surface || surf->subsurface_res) {
         wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
                                "wl_surface already has a role");
         return;
     }
 
-    struct swm_view *view = calloc(1, sizeof(*view));
-    if (!view) {
+    struct swm_xdg_surface *xs = calloc(1, sizeof(*xs));
+    if (!xs) {
         wl_client_post_no_memory(client);
         return;
     }
     struct wl_resource *xres = wl_resource_create(client, &xdg_surface_interface,
                                                   wl_resource_get_version(res), id);
     if (!xres) {
-        free(view);
+        free(xs);
         wl_client_post_no_memory(client);
         return;
     }
-    view->server = s;
-    view->surface = surf;
-    view->xdg_surface = xres;
-    wl_list_init(&view->link);
-    surf->view = view;
+    xs->server = s;
+    xs->surface = surf;
+    xs->resource = xres;
+    xs->surface_destroy.notify = on_xdg_surface_wl_destroy;
+    wl_resource_add_destroy_listener(surface_res, &xs->surface_destroy);
+    surf->xdg_surface_bound = true;
 
-    wl_resource_set_implementation(xres, &xdg_surface_impl, view, xdg_surface_resource_destroy);
+    wl_resource_set_implementation(xres, &xdg_surface_impl, xs, xdg_surface_resource_destroy);
 }
 
-static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
+static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
 
 static const struct xdg_wm_base_interface wm_base_impl = {
     .destroy = wm_base_destroy,
@@ -371,7 +1036,7 @@ static const struct xdg_wm_base_interface wm_base_impl = {
 };
 
 static void bind_wm_base(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    uint32_t v = version < 2 ? version : 2;
+    uint32_t v = version < 3 ? version : 3;
     struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, (int)v, id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -390,13 +1055,15 @@ static void deco_resource_destroy(struct wl_resource *res) {
 }
 
 static void deco_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     wl_resource_destroy(r);
 }
 static void deco_set_mode(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
-    (void)mode;
+    (void)c; (void)mode;
     zxdg_toplevel_decoration_v1_send_configure(r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 static void deco_unset_mode(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     zxdg_toplevel_decoration_v1_send_configure(r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
@@ -407,11 +1074,13 @@ static const struct zxdg_toplevel_decoration_v1_interface toplevel_deco_impl = {
 };
 
 static void deco_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
     wl_resource_destroy(r);
 }
 
 static void deco_mgr_get_toplevel_decoration(struct wl_client *client, struct wl_resource *res,
                                              uint32_t id, struct wl_resource *toplevel_res) {
+    (void)res;
     struct swm_view *view = wl_resource_get_user_data(toplevel_res);
     struct wl_resource *d = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
     if (!d) {
@@ -430,6 +1099,7 @@ static const struct zxdg_decoration_manager_v1_interface deco_mgr_impl = {
 
 static void bind_decoration_mgr(struct wl_client *client, void *data,
                                 uint32_t version, uint32_t id) {
+    (void)version;
     struct wl_resource *res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface, 1, id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -439,7 +1109,8 @@ static void bind_decoration_mgr(struct wl_client *client, void *data,
 }
 
 bool swm_xdg_shell_init(struct swm_server *s) {
-    s->xdg_wm_base_global = wl_global_create(s->display, &xdg_wm_base_interface, 2,
+    wl_list_init(&s->popups);
+    s->xdg_wm_base_global = wl_global_create(s->display, &xdg_wm_base_interface, 3,
                                              s, bind_wm_base);
     s->xdg_decoration_global = wl_global_create(s->display,
                                                 &zxdg_decoration_manager_v1_interface, 1,

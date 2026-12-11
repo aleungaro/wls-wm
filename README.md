@@ -11,6 +11,7 @@ Pairs natively with [scrolltb](../scrolltb), a lean macOS-inspired top bar.
 - **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), and interactive `Mod+Right-Drag` resize.
 - **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), and a built-in bitmap hotkey overlay (`Mod+F1`).
 - **Shelves, HiDPI & IPC** — `wlr-layer-shell`, `wp_fractional_scale_v1`, `wp_viewporter`, startup `exec = ...` commands, and a `0600` Unix domain socket NDJSON IPC (`$SCROLLWM_SOCKET`) with the `scrollwm-msg` CLI.
+- **Browser & Desktop App Ready (`v0.6`)** — `wl_data_device_manager` (v3) Wayland clipboard, recursive `wl_subsurface` compositing, `xdg_popup` + `xdg_positioner` (v3) menus/dropdowns with viewport flip/slide/resize clamping, `wl_surface.enter(wl_output)`, `Y_INVERT` DMA-BUF support, and CSD `window_geometry` UV cropping + pointer alignment.
 
 ## Dependencies
 
@@ -67,6 +68,10 @@ SWM_VK_VALIDATION=1 ./build/scrollwm -c ./config.nested.conf
 ./build/scrollwm-msg action focus-workspace 1
 ./build/scrollwm-msg action maximize-column
 ```
+
+### 5. Running Native Wayland Browsers
+- **Firefox**: runs natively on Wayland out of the box (`MOZ_ENABLE_WAYLAND=1 firefox`).
+- **Chrome / Chromium / Electron**: since `scrollwm` is pure Wayland (no XWayland), launch with `--ozone-platform=wayland` or add `--ozone-platform-hint=auto` to `~/.config/chrome-flags.conf`.
 
 ## Configuration
 

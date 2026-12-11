@@ -27,19 +27,86 @@ static const struct wl_region_interface region_impl = {
     .subtract = region_subtract,
 };
 
-/* ---------- Minimal wl_subsurface / wl_subcompositor stub ---------- */
+/* ---------- wl_subsurface / wl_subcompositor ---------- */
+
+static void detach_subsurface(struct swm_surface *surf) {
+    if (!surf) return;
+    if (surf->parent) {
+        wl_list_remove(&surf->sub_link);
+        wl_list_init(&surf->sub_link);
+        surf->parent = NULL;
+    }
+}
+
+static void subsurface_resource_destroy(struct wl_resource *res) {
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    if (!surf) return;
+    if (surf->subsurface_res == res) {
+        surf->subsurface_res = NULL;
+    }
+    detach_subsurface(surf);
+    if (surf->server) swm_schedule_redraw(surf->server);
+}
 
 static void subsurface_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
     wl_resource_destroy(res);
 }
+
 static void subsurface_set_position(struct wl_client *client, struct wl_resource *res,
-                                    int32_t x, int32_t y) {}
+                                    int32_t x, int32_t y) {
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    (void)client;
+    if (!surf) return;
+    if (x < -SWM_MAX_BUFFER_DIM) x = -SWM_MAX_BUFFER_DIM;
+    if (x > SWM_MAX_BUFFER_DIM)  x = SWM_MAX_BUFFER_DIM;
+    if (y < -SWM_MAX_BUFFER_DIM) y = -SWM_MAX_BUFFER_DIM;
+    if (y > SWM_MAX_BUFFER_DIM)  y = SWM_MAX_BUFFER_DIM;
+    surf->pending_sub_x = x;
+    surf->pending_sub_y = y;
+    surf->sub_pos_dirty = true;
+}
+
 static void subsurface_place_above(struct wl_client *client, struct wl_resource *res,
-                                   struct wl_resource *sibling) {}
+                                   struct wl_resource *sibling_res) {
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    struct swm_surface *sib = wl_resource_get_user_data(sibling_res);
+    (void)client;
+    if (!surf || !surf->parent || !sib || sib == surf) return;
+    if (sib == surf->parent) {
+        wl_list_remove(&surf->sub_link);
+        wl_list_insert(&surf->parent->subsurfaces, &surf->sub_link);
+    } else if (sib->parent == surf->parent) {
+        wl_list_remove(&surf->sub_link);
+        wl_list_insert(&sib->sub_link, &surf->sub_link);
+    } else {
+        wl_resource_post_error(res, WL_SUBSURFACE_ERROR_BAD_SURFACE, "not a sibling surface");
+    }
+}
+
 static void subsurface_place_below(struct wl_client *client, struct wl_resource *res,
-                                   struct wl_resource *sibling) {}
-static void subsurface_set_sync(struct wl_client *client, struct wl_resource *res) {}
-static void subsurface_set_desync(struct wl_client *client, struct wl_resource *res) {}
+                                   struct wl_resource *sibling_res) {
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    struct swm_surface *sib = wl_resource_get_user_data(sibling_res);
+    (void)client;
+    if (!surf || !surf->parent || !sib || sib == surf) return;
+    if (sib == surf->parent) {
+        wl_list_remove(&surf->sub_link);
+        wl_list_insert(&surf->parent->subsurfaces, &surf->sub_link);
+    } else if (sib->parent == surf->parent) {
+        wl_list_remove(&surf->sub_link);
+        wl_list_insert(sib->sub_link.prev, &surf->sub_link);
+    } else {
+        wl_resource_post_error(res, WL_SUBSURFACE_ERROR_BAD_SURFACE, "not a sibling surface");
+    }
+}
+
+static void subsurface_set_sync(struct wl_client *client, struct wl_resource *res) {
+    (void)client; (void)res;
+}
+static void subsurface_set_desync(struct wl_client *client, struct wl_resource *res) {
+    (void)client; (void)res;
+}
 
 static const struct wl_subsurface_interface subsurface_impl = {
     .destroy = subsurface_destroy,
@@ -51,19 +118,40 @@ static const struct wl_subsurface_interface subsurface_impl = {
 };
 
 static void subcompositor_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
     wl_resource_destroy(res);
 }
 
+static bool surface_is_ancestor(const struct swm_surface *ancestor, const struct swm_surface *node) {
+    int guard = 0;
+    for (const struct swm_surface *cur = node; cur && guard < 32; cur = cur->parent, guard++) {
+        if (cur == ancestor) return true;
+    }
+    return false;
+}
+
 static void subcompositor_get_subsurface(struct wl_client *client, struct wl_resource *res,
-                                         uint32_t id, struct wl_resource *surface,
-                                         struct wl_resource *parent) {
+                                         uint32_t id, struct wl_resource *surface_res,
+                                         struct wl_resource *parent_res) {
+    struct swm_surface *surf = wl_resource_get_user_data(surface_res);
+    struct swm_surface *parent = wl_resource_get_user_data(parent_res);
+    if (!surf || !parent || surf == parent ||
+        surf->view || surf->popup || surf->layer_surface || surf->subsurface_res ||
+        surface_is_ancestor(surf, parent)) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                               "invalid subsurface or parent surface");
+        return;
+    }
     struct wl_resource *sub = wl_resource_create(client, &wl_subsurface_interface,
                                                  wl_resource_get_version(res), id);
     if (!sub) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(sub, &subsurface_impl, NULL, NULL);
+    surf->subsurface_res = sub;
+    surf->parent = parent;
+    wl_list_insert(parent->subsurfaces.prev, &surf->sub_link);
+    wl_resource_set_implementation(sub, &subsurface_impl, surf, subsurface_resource_destroy);
 }
 
 static const struct wl_subcompositor_interface subcompositor_impl = {
@@ -159,8 +247,21 @@ static void surface_resource_destroy(struct wl_resource *res) {
         wl_resource_set_user_data(surf->viewport_res, NULL);
         surf->viewport_res = NULL;
     }
+    if (surf->subsurface_res) {
+        wl_resource_set_user_data(surf->subsurface_res, NULL);
+        surf->subsurface_res = NULL;
+    }
+    detach_subsurface(surf);
+    struct swm_surface *child, *child_tmp;
+    wl_list_for_each_safe(child, child_tmp, &surf->subsurfaces, sub_link) {
+        detach_subsurface(child);
+    }
+
     if (surf->view) {
         surf->view->surface = NULL;
+    }
+    if (surf->popup) {
+        surf->popup->surface = NULL;
     }
     if (surf->layer_surface) {
         surf->layer_surface->surface = NULL;
@@ -249,8 +350,16 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         surf->current_buffer = next_buf;
         if (next_buf) {
             wl_resource_add_destroy_listener(next_buf, &surf->current_buf_destroy);
-        } else if (!surf->vk_tex_owned) {
-            surf->vk_tex = NULL;
+            surf->has_buffer = true;
+        } else {
+            surf->has_buffer = false;
+            if (surf->vk_tex) {
+                if (surf->vk_tex_owned && s->vk) {
+                    swm_vk_retire_texture(s->vk, surf->vk_tex);
+                }
+                surf->vk_tex = NULL;
+                surf->vk_tex_owned = false;
+            }
         }
         surf->has_pending_buffer = false;
         surf->buffer_dirty = true;
@@ -279,6 +388,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 surf->width = w;
                 surf->height = h;
                 surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
+                surf->is_y_inverted = false;
 
                 if (s->vk) {
                     swm_vk_upload_shm(s->vk, surf, data, (uint32_t)w, (uint32_t)h,
@@ -297,6 +407,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 surf->height = (int32_t)dma->height;
                 /* FourCC XRGB8888 / XBGR8888 have opaque alpha */
                 surf->is_opaque = (dma->format == 0x34325258u || dma->format == 0x34324258u);
+                surf->is_y_inverted = (dma->flags & 1u) != 0;
                 if (s->vk) {
                     swm_vk_import_dmabuf(s->vk, surf, dma);
                 }
@@ -305,9 +416,34 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         surf->buffer_dirty = false;
     }
 
+    /* Latch pending subsurface positions for self and direct children */
+    if (surf->sub_pos_dirty) {
+        surf->sub_x = surf->pending_sub_x;
+        surf->sub_y = surf->pending_sub_y;
+        surf->sub_pos_dirty = false;
+    }
+    struct swm_surface *sub;
+    wl_list_for_each(sub, &surf->subsurfaces, sub_link) {
+        if (sub->sub_pos_dirty) {
+            sub->sub_x = sub->pending_sub_x;
+            sub->sub_y = sub->pending_sub_y;
+            sub->sub_pos_dirty = false;
+        }
+    }
+
+    /* Notify wl_surface.enter(wl_output) once when first buffer commits */
+    if (surf->has_buffer && !surf->sent_output_enter) {
+        swm_surface_send_output_enter(surf);
+    }
+
     /* Handle wlr-layer-shell surface lifecycle */
     if (surf->layer_surface) {
         swm_layer_surface_commit(surf->layer_surface);
+    }
+
+    /* Handle xdg_popup lifecycle */
+    if (surf->popup) {
+        swm_popup_commit(surf->popup);
     }
 
     /* Handle xdg_toplevel lifecycle */
@@ -321,7 +457,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             swm_layout_apply_view_rules(&s->layout, &s->config, view);
             view->configured = true;
             swm_view_configure(view);
-        } else if (surf->current_buffer && !view->mapped) {
+        } else if (surf->has_buffer && !view->mapped) {
             view->mapped = true;
             fprintf(stderr, "[scrollwm] mapped view (%dx%d, app_id=%s, title=%s)\n",
                     surf->width, surf->height,
@@ -335,7 +471,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             swm_configure_all_views(s);
             swm_seat_set_keyboard_focus(s, view);
             swm_ipc_mark_dirty(s);
-        } else if (!surf->current_buffer && view->mapped) {
+        } else if (!surf->has_buffer && view->mapped) {
             view->mapped = false;
             if (s->drag_view == view) {
                 s->drag_view = NULL;
@@ -392,6 +528,8 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     surf->server = s;
     surf->resource = surf_res;
     surf->buffer_scale = 1;
+    wl_list_init(&surf->subsurfaces);
+    wl_list_init(&surf->sub_link);
     surf->pending_buf_destroy.notify = on_pending_buf_destroy;
     surf->current_buf_destroy.notify = on_current_buf_destroy;
     wl_list_init(&surf->pending_buf_destroy.link);
@@ -432,13 +570,38 @@ static void bind_compositor(struct wl_client *client, void *data,
 
 /* ---------- wl_output ---------- */
 
+struct swm_output_res {
+    struct wl_resource *resource;
+    struct wl_list link;
+};
+
+static void output_resource_destroy(struct wl_resource *res) {
+    struct swm_output_res *out = wl_resource_get_user_data(res);
+    if (!out) return;
+    wl_list_remove(&out->link);
+    free(out);
+}
+
 static void output_release(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
     wl_resource_destroy(res);
 }
 
 static const struct wl_output_interface output_impl = {
     .release = output_release,
 };
+
+void swm_surface_send_output_enter(struct swm_surface *surf) {
+    if (!surf || !surf->resource || !surf->server) return;
+    struct wl_client *c = wl_resource_get_client(surf->resource);
+    struct swm_output_res *out;
+    wl_list_for_each(out, &surf->server->outputs, link) {
+        if (wl_resource_get_client(out->resource) == c) {
+            wl_surface_send_enter(surf->resource, out->resource);
+            surf->sent_output_enter = true;
+        }
+    }
+}
 
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct swm_server *s = data;
@@ -448,7 +611,15 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(res, &output_impl, s, NULL);
+    struct swm_output_res *out = calloc(1, sizeof(*out));
+    if (!out) {
+        wl_resource_destroy(res);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    out->resource = res;
+    wl_list_insert(&s->outputs, &out->link);
+    wl_resource_set_implementation(res, &output_impl, out, output_resource_destroy);
 
     double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
     int32_t w = (int32_t)llround(s->layout.viewport_w * sc);
@@ -670,6 +841,7 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
 
     if (!s->layer_kb_focus && view && view->surface) {
         send_kb_enter_surface(s, view->surface->resource);
+        swm_data_send_selection(s, wl_resource_get_client(view->surface->resource));
     }
     swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
@@ -699,6 +871,9 @@ void swm_seat_send_modifiers(struct swm_server *s) {
 }
 
 static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
+    if (s->popup_ptr_focus && s->popup_ptr_focus->surface) {
+        return s->popup_ptr_focus->surface->resource;
+    }
     if (s->layer_ptr_focus && s->layer_ptr_focus->surface) {
         return s->layer_ptr_focus->surface->resource;
     }
@@ -737,21 +912,26 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
     }
 
     double sx = 0.0, sy = 0.0;
-    struct swm_layer_surface *ls_hit = swm_layer_surface_at(s, x, y, &sx, &sy);
+    struct swm_popup *pop_hit = swm_popup_at(s, x, y, &sx, &sy);
+    struct swm_layer_surface *ls_hit = NULL;
     struct swm_view *view_hit = NULL;
 
-    /* Layer surfaces in TOP (2) and OVERLAY (3) sit above windows */
-    if (!ls_hit || ls_hit->layer < 2) {
-        double vsx = 0.0, vsy = 0.0;
-        view_hit = swm_layout_view_at(&s->layout, x, y, &vsx, &vsy);
-        if (view_hit) {
-            ls_hit = NULL;
-            sx = vsx;
-            sy = vsy;
+    if (!pop_hit) {
+        ls_hit = swm_layer_surface_at(s, x, y, &sx, &sy);
+        /* Layer surfaces in TOP (2) and OVERLAY (3) sit above windows */
+        if (!ls_hit || ls_hit->layer < 2) {
+            double vsx = 0.0, vsy = 0.0;
+            view_hit = swm_layout_view_at(&s->layout, x, y, &vsx, &vsy);
+            if (view_hit) {
+                ls_hit = NULL;
+                sx = vsx;
+                sy = vsy;
+            }
         }
     }
 
     struct wl_resource *old_res = active_ptr_surface_res(s);
+    s->popup_ptr_focus = pop_hit;
     s->layer_ptr_focus = ls_hit;
     s->pointer_focus = view_hit;
     struct wl_resource *new_res = active_ptr_surface_res(s);
@@ -810,7 +990,12 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         return;
     }
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (s->layer_ptr_focus) {
+        if (!s->popup_ptr_focus && !wl_list_empty(&s->popups)) {
+            swm_popups_dismiss_all(s);
+        }
+        if (s->popup_ptr_focus) {
+            /* Click inside active popup: forward directly without stealing focus */
+        } else if (s->layer_ptr_focus) {
             if (s->layer_ptr_focus->kb_interactivity != 0) {
                 swm_seat_set_layer_keyboard_focus(s, s->layer_ptr_focus);
             }
@@ -891,11 +1076,10 @@ bool swm_wl_core_init(struct swm_server *s) {
         return false;
     }
 
+    /* wl_display_init_shm already advertises ARGB8888 and XRGB8888 */
     if (wl_display_init_shm(s->display) < 0) {
         return false;
     }
-    wl_display_add_shm_format(s->display, WL_SHM_FORMAT_ARGB8888);
-    wl_display_add_shm_format(s->display, WL_SHM_FORMAT_XRGB8888);
 
     s->compositor_global = wl_global_create(s->display, &wl_compositor_interface, 4,
                                             s, bind_compositor);

@@ -5,6 +5,7 @@ layout(push_constant) uniform PushConstants {
     vec2 viewport;    // output width, height in physical pixels
     vec2 radius_bw;   // x = corner radius (px), y = border width (px, 0 = filled/textured)
     vec4 color;       // RGBA color (mode 1) or tint/alpha (mode 0)
+    vec4 uv_rect;     // u0, v0, du, dv (supports CSD window_geometry crop & Y_INVERT)
     uint mode;        // 0 = textured surface, 1 = SDF rect/ring
     uint opaque;      // 1 = force alpha=1.0 (XRGB/XBGR formats)
     uint pad0;
@@ -30,6 +31,6 @@ void main() {
     vec2 ndc = (pos_px / pc.viewport) * 2.0 - 1.0;
 
     gl_Position = vec4(ndc, 0.0, 1.0);
-    v_uv = uv;
+    v_uv = pc.uv_rect.xy + uv * pc.uv_rect.zw;
     v_local_px = uv * pc.rect.zw;
 }

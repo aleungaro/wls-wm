@@ -312,6 +312,15 @@ static bool try_direct_scanout(struct drm_backend *drm) {
     if (!fs || !fs->mapped || !fs->surface || !fs->surface->current_buffer) {
         return false;
     }
+    /* Subsurfaces, Y-inverted buffers, CSD crops, or active popups need Vulkan composition */
+    if (!wl_list_empty(&fs->surface->subsurfaces) || fs->surface->is_y_inverted ||
+        (fs->has_geom && (fs->geom_x != 0 || fs->geom_y != 0))) {
+        return false;
+    }
+    struct swm_popup *pop;
+    wl_list_for_each(pop, &s->popups, link) {
+        if (pop->mapped) return false;
+    }
     if (!swm_buffer_is_dmabuf(fs->surface->current_buffer)) {
         return false;
     }

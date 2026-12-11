@@ -141,10 +141,10 @@ void swm_layer_surface_commit(struct swm_layer_surface *ls) {
     }
 
     bool mapped_changed = false;
-    if (ls->surface->current_buffer && !ls->mapped) {
+    if (ls->surface->has_buffer && !ls->mapped) {
         ls->mapped = true;
         mapped_changed = true;
-    } else if (!ls->surface->current_buffer && ls->mapped) {
+    } else if (!ls->surface->has_buffer && ls->mapped) {
         ls->mapped = false;
         mapped_changed = true;
         if (s->layer_kb_focus == ls) {

@@ -264,6 +264,7 @@ int main(int argc, char **argv) {
     swm_layout_apply_config(&server.layout, &server.config);
 
     if (!swm_wl_core_init(&server) ||
+        !swm_data_device_init(&server) ||
         !swm_xdg_shell_init(&server) ||
         !swm_layer_shell_init(&server) ||
         !swm_protocols_ext_init(&server) ||

@@ -42,6 +42,7 @@ CORE_SRCS := \
 	$(SRC)/spring.c \
 	$(SRC)/layout.c \
 	$(SRC)/wl_core.c \
+	$(SRC)/data_device.c \
 	$(SRC)/xdg_shell.c \
 	$(SRC)/layer_shell.c \
 	$(SRC)/protocols_ext.c \

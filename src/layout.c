@@ -1039,8 +1039,10 @@ struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, doubl
     if (!l->overview_active && l->overview_zoom.pos > 0.95) {
         struct swm_view *fs = swm_layout_fullscreen_view(l);
         if (fs) {
-            if (out_sx) *out_sx = screen_x;
-            if (out_sy) *out_sy = screen_y;
+            double gx = fs->has_geom ? (double)fs->geom_x : 0.0;
+            double gy = fs->has_geom ? (double)fs->geom_y : 0.0;
+            if (out_sx) *out_sx = screen_x + gx;
+            if (out_sy) *out_sy = screen_y + gy;
             return fs;
         }
     }
@@ -1052,8 +1054,10 @@ struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, doubl
             if (!swm_layout_is_view_visible(l, fv)) continue;
             if (screen_x >= fv->x && screen_x <= fv->x + fv->w &&
                 screen_y >= fv->y && screen_y <= fv->y + fv->h) {
-                if (out_sx) *out_sx = screen_x - fv->x;
-                if (out_sy) *out_sy = screen_y - fv->y;
+                double gx = fv->has_geom ? (double)fv->geom_x : 0.0;
+                double gy = fv->has_geom ? (double)fv->geom_y : 0.0;
+                if (out_sx) *out_sx = (screen_x - fv->x) + gx;
+                if (out_sy) *out_sy = (screen_y - fv->y) + gy;
                 return fv;
             }
         }
@@ -1080,8 +1084,10 @@ struct swm_view *swm_layout_view_at(struct swm_layout *l, double screen_x, doubl
             struct swm_view *v;
             wl_list_for_each(v, &col->views, link) {
                 if (local_y >= v->y && local_y <= v->y + v->h) {
-                    if (out_sx) *out_sx = world_x - v->x;
-                    if (out_sy) *out_sy = local_y - v->y;
+                    double gx = v->has_geom ? (double)v->geom_x : 0.0;
+                    double gy = v->has_geom ? (double)v->geom_y : 0.0;
+                    if (out_sx) *out_sx = (world_x - v->x) + gx;
+                    if (out_sy) *out_sy = (local_y - v->y) + gy;
                     return v;
                 }
             }

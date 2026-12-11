@@ -7,6 +7,7 @@ layout(push_constant) uniform PushConstants {
     vec2 viewport;    // output width, height in physical pixels
     vec2 radius_bw;   // x = corner radius (px), y = border width (px)
     vec4 color;       // RGBA color (mode 1) or tint (mode 0)
+    vec4 uv_rect;     // u0, v0, du, dv
     uint mode;        // 0 = textured surface, 1 = SDF rect/ring
     uint opaque;      // 1 = force alpha=1.0 (XRGB/XBGR)
     uint pad0;

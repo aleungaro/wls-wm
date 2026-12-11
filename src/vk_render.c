@@ -29,6 +29,7 @@ struct swm_push_constants {
     float viewport[2];  /* width, height in physical px */
     float radius_bw[2]; /* corner radius, border width */
     float color[4];     /* RGBA */
+    float uv_rect[4];   /* u0, v0, du, dv (CSD window_geometry crop & Y_INVERT) */
     uint32_t mode;      /* 0 = textured surface, 1 = SDF rect/ring */
     uint32_t opaque;    /* 1 = force alpha=1.0 */
     uint32_t pad0;
@@ -1612,26 +1613,115 @@ static void draw_quad(VkCommandBuffer cmd, struct swm_vk *vk,
     vkCmdDraw(cmd, 6, 1, 0, 0);
 }
 
+static void compute_surface_uv(const struct swm_surface *surf,
+                               bool has_geom, int32_t gx, int32_t gy, int32_t gw, int32_t gh,
+                               float out_uv[4]) {
+    float u0 = 0.0f, v0 = 0.0f, du = 1.0f, dv = 1.0f;
+    if (surf && has_geom && gw > 0 && gh > 0 && surf->width > 0 && surf->height > 0) {
+        double bscale = surf->buffer_scale > 0 ? (double)surf->buffer_scale : 1.0;
+        double bw = (surf->has_vp_dst && surf->vp_dst_w > 0)
+            ? (double)surf->vp_dst_w : ((double)surf->width / bscale);
+        double bh = (surf->has_vp_dst && surf->vp_dst_h > 0)
+            ? (double)surf->vp_dst_h : ((double)surf->height / bscale);
+        if (bw > 0.0 && bh > 0.0) {
+            double x0 = (double)gx / bw;
+            double y0 = (double)gy / bh;
+            double x1 = (double)(gx + gw) / bw;
+            double y1 = (double)(gy + gh) / bh;
+            if (x0 < 0.0) x0 = 0.0;
+            if (y0 < 0.0) y0 = 0.0;
+            if (x1 > 1.0) x1 = 1.0;
+            if (y1 > 1.0) y1 = 1.0;
+            if (x1 > x0 + 1e-4 && y1 > y0 + 1e-4) {
+                u0 = (float)x0;
+                v0 = (float)y0;
+                du = (float)(x1 - x0);
+                dv = (float)(y1 - y0);
+            }
+        }
+    }
+    if (surf && surf->is_y_inverted) {
+        v0 = v0 + dv;
+        dv = -dv;
+    }
+    out_uv[0] = u0;
+    out_uv[1] = v0;
+    out_uv[2] = du;
+    out_uv[3] = dv;
+}
+
+static void draw_surface_tree(VkCommandBuffer cmd, struct swm_vk *vk,
+                              const struct swm_surface *surf,
+                              bool has_geom, int32_t gx, int32_t gy, int32_t gw, int32_t gh,
+                              float sx, float sy, float sw, float sh,
+                              float vw, float vh, float scale, float zoom,
+                              float radius, int depth) {
+    if (!surf || depth > 8) return;
+    if (surf->vk_tex) {
+        struct swm_push_constants pc = {
+            .rect = { sx, sy, sw, sh },
+            .viewport = { vw, vh },
+            .radius_bw = { radius, 0.0f },
+            .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .mode = 0,
+            .opaque = surf->is_opaque ? 1u : 0u,
+        };
+        compute_surface_uv(surf, has_geom, gx, gy, gw, gh, pc.uv_rect);
+        draw_quad(cmd, vk, surf->vk_tex->desc_set, &pc);
+    }
+
+    if (depth >= 8) return;
+    float ox = has_geom ? (float)gx : 0.0f;
+    float oy = has_geom ? (float)gy : 0.0f;
+    const struct swm_surface *sub;
+    wl_list_for_each(sub, &surf->subsurfaces, sub_link) {
+        double bscale = sub->buffer_scale > 0 ? (double)sub->buffer_scale : 1.0;
+        double lw = (sub->has_vp_dst && sub->vp_dst_w > 0)
+            ? (double)sub->vp_dst_w : ((double)sub->width / bscale);
+        double lh = (sub->has_vp_dst && sub->vp_dst_h > 0)
+            ? (double)sub->vp_dst_h : ((double)sub->height / bscale);
+        float sub_sx = sx + ((float)sub->sub_x - ox) * scale * zoom;
+        float sub_sy = sy + ((float)sub->sub_y - oy) * scale * zoom;
+        float sub_sw = (float)(lw * (double)scale * (double)zoom);
+        float sub_sh = (float)(lh * (double)scale * (double)zoom);
+        draw_surface_tree(cmd, vk, sub, false, 0, 0, 0, 0,
+                          sub_sx, sub_sy, sub_sw, sub_sh,
+                          vw, vh, scale, zoom, 0.0f, depth + 1);
+    }
+}
+
 static void draw_layer_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
                                 struct swm_server *s, uint32_t min_layer, uint32_t max_layer,
                                 float vw, float vh, float scale) {
     for (uint32_t layer = min_layer; layer <= max_layer; layer++) {
         struct swm_layer_surface *ls;
         wl_list_for_each(ls, &s->layer_surfaces, link) {
-            if (!ls->mapped || ls->layer != layer || !ls->surface || !ls->surface->vk_tex) {
+            if (!ls->mapped || ls->layer != layer || !ls->surface) {
                 continue;
             }
-            struct swm_push_constants pc = {
-                .rect = { (float)(ls->x * scale), (float)(ls->y * scale),
-                          (float)(ls->w * scale), (float)(ls->h * scale) },
-                .viewport = { vw, vh },
-                .radius_bw = { 0.0f, 0.0f },
-                .color = { 1.0f, 1.0f, 1.0f, 1.0f },
-                .mode = 0,
-                .opaque = ls->surface->is_opaque ? 1u : 0u,
-            };
-            draw_quad(cmd, vk, ls->surface->vk_tex->desc_set, &pc);
+            draw_surface_tree(cmd, vk, ls->surface, false, 0, 0, 0, 0,
+                              (float)(ls->x * scale), (float)(ls->y * scale),
+                              (float)(ls->w * scale), (float)(ls->h * scale),
+                              vw, vh, scale, 1.0f, 0.0f, 0);
         }
+    }
+}
+
+static void draw_popups(VkCommandBuffer cmd, struct swm_vk *vk,
+                        struct swm_server *s, float vw, float vh, float scale) {
+    if (wl_list_empty(&s->popups)) return;
+    swm_popups_update_positions(s);
+    struct swm_popup *p;
+    wl_list_for_each(p, &s->popups, link) {
+        if (!p->mapped || !p->surface) continue;
+        double pw = (double)(p->w > 0 ? p->w : p->surface->width);
+        double ph = (double)(p->h > 0 ? p->h : p->surface->height);
+        if (pw <= 0.0 || ph <= 0.0) continue;
+        draw_surface_tree(cmd, vk, p->surface,
+                          p->has_geom, p->geom_x, p->geom_y, p->geom_w, p->geom_h,
+                          (float)(p->screen_x * scale), (float)(p->screen_y * scale),
+                          (float)(pw * scale), (float)(ph * scale),
+                          vw, vh, scale, 1.0f, 0.0f, 0);
     }
 }
 
@@ -1725,17 +1815,13 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     struct swm_view *fs_view = (!l->overview_active && zoom > 0.98f)
         ? swm_layout_fullscreen_view(l) : NULL;
 
-    if (fs_view && fs_view->mapped && fs_view->surface && fs_view->surface->vk_tex) {
+    if (fs_view && fs_view->mapped && fs_view->surface) {
         /* Dedicated fullscreen fast path: full output, zero gaps, zero wasted draws */
-        struct swm_push_constants pc = {
-            .rect = { 0.0f, 0.0f, vw, vh },
-            .viewport = { vw, vh },
-            .radius_bw = { 0.0f, 0.0f },
-            .color = { 1.0f, 1.0f, 1.0f, 1.0f },
-            .mode = 0,
-            .opaque = fs_view->surface->is_opaque ? 1u : 0u,
-        };
-        draw_quad(cmd, vk, fs_view->surface->vk_tex->desc_set, &pc);
+        draw_surface_tree(cmd, vk, fs_view->surface,
+                          fs_view->has_geom, fs_view->geom_x, fs_view->geom_y,
+                          fs_view->geom_w, fs_view->geom_h,
+                          0.0f, 0.0f, vw, vh, vw, vh, scale, 1.0f, 0.0f, 0);
+        draw_popups(cmd, vk, s, vw, vh, scale);
         goto draw_overlay;
     }
 
@@ -1807,17 +1893,9 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                 float sh = (float)(v->h * l->scale * zoom);
                 float r = (float)(l->corner_radius * l->scale * zoom);
 
-                if (v->surface->vk_tex) {
-                    struct swm_push_constants pc = {
-                        .rect = { sx, sy, sw, sh },
-                        .viewport = { vw, vh },
-                        .radius_bw = { r, 0.0f },
-                        .color = { 1.0f, 1.0f, 1.0f, 1.0f },
-                        .mode = 0,
-                        .opaque = v->surface->is_opaque ? 1u : 0u,
-                    };
-                    draw_quad(cmd, vk, v->surface->vk_tex->desc_set, &pc);
-                }
+                draw_surface_tree(cmd, vk, v->surface,
+                                  v->has_geom, v->geom_x, v->geom_y, v->geom_w, v->geom_h,
+                                  sx, sy, sw, sh, vw, vh, scale, zoom, r, 0);
 
                 /* Analytical SDF focus ring around active window */
                 if (v == focused_view && vk->dummy_tex) {
@@ -1848,17 +1926,9 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
             float sh = (float)(fv->h * scale);
             float r = (float)(l->corner_radius * scale);
 
-            if (fv->surface->vk_tex) {
-                struct swm_push_constants pc = {
-                    .rect = { sx, sy, sw, sh },
-                    .viewport = { vw, vh },
-                    .radius_bw = { r, 0.0f },
-                    .color = { 1.0f, 1.0f, 1.0f, 1.0f },
-                    .mode = 0,
-                    .opaque = fv->surface->is_opaque ? 1u : 0u,
-                };
-                draw_quad(cmd, vk, fv->surface->vk_tex->desc_set, &pc);
-            }
+            draw_surface_tree(cmd, vk, fv->surface,
+                              fv->has_geom, fv->geom_x, fv->geom_y, fv->geom_w, fv->geom_h,
+                              sx, sy, sw, sh, vw, vh, scale, 1.0f, r, 0);
 
             if (vk->dummy_tex && (fv == focused_view || fv->sticky)) {
                 float bw = (float)(l->focus_ring_w * scale);
@@ -1881,8 +1951,12 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
         }
     }
 
-    /* 1c. wlr-layer-shell TOP (2) and OVERLAY (3) shelves, bars, and launchers */
-    draw_layer_surfaces(cmd, vk, s, 2, 3, vw, vh, scale);
+    /* 1c. wlr-layer-shell TOP (2) shelves, then XDG popups, then OVERLAY (3) launchers */
+    draw_layer_surfaces(cmd, vk, s, 2, 2, vw, vh, scale);
+    if (!l->overview_active && zoom > 0.90f) {
+        draw_popups(cmd, vk, s, vw, vh, scale);
+    }
+    draw_layer_surfaces(cmd, vk, s, 3, 3, vw, vh, scale);
 
     /* 2. Ephemeral 2D spatial minimap (horizontal column pills + vertical workspace pills) */
     if (l->minimap_alpha > 0.01 && vk->dummy_tex) {
@@ -1981,6 +2055,7 @@ draw_overlay:
             .viewport = { vw, vh },
             .radius_bw = { r, 0.0f },
             .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .uv_rect = { 0.0f, 0.0f, 1.0f, 1.0f },
             .mode = 0,
             .opaque = 0,
         };
@@ -2008,6 +2083,7 @@ draw_overlay:
             .viewport = { vw, vh },
             .radius_bw = { 0.0f, 0.0f },
             .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .uv_rect = { 0.0f, 0.0f, 1.0f, 1.0f },
             .mode = 0,
             .opaque = 0,
         };

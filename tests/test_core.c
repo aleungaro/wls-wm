@@ -647,6 +647,40 @@ static void test_overlay_truncation_safety(void) {
     printf("[PASS] overlay formatting truncation safety (tiny buffers under ASan)\n");
 }
 
+static void test_v06_csd_pointer_geometry_offset(void) {
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+
+    struct swm_view v = {
+        .mapped = true,
+        .has_geom = true,
+        .geom_x = 20,
+        .geom_y = 24,
+        .geom_w = 948,
+        .geom_h = 1056,
+    };
+    swm_layout_add_view(&l, &v);
+    swm_layout_recompute(&l);
+
+    /* Clicking top-left of tile (v.x, v.y) must report surface-local (geom_x, geom_y) */
+    double sx = -1.0, sy = -1.0;
+    struct swm_view *hit = swm_layout_view_at(&l, v.x + 10.0, v.y + 15.0, &sx, &sy);
+    assert(hit == &v);
+    assert(fabs(sx - 30.0) < 1e-6);
+    assert(fabs(sy - 39.0) < 1e-6);
+
+    /* Same check for fullscreen view */
+    swm_layout_set_fullscreen(&l, &v, true);
+    hit = swm_layout_view_at(&l, 5.0, 6.0, &sx, &sy);
+    assert(hit == &v);
+    assert(fabs(sx - 25.0) < 1e-6);
+    assert(fabs(sy - 30.0) < 1e-6);
+
+    swm_layout_remove_view(&l, &v);
+    swm_layout_finish(&l);
+    printf("[PASS] v0.6 CSD window_geometry surface-local pointer alignment\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -659,7 +693,8 @@ int main(void) {
     test_remember_rule_workspace_uaf_regression();
     test_v04_drm_config_and_mod_auto();
     test_v05_ipc_socket_and_json();
+    test_v06_csd_pointer_geometry_offset();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.5 tests passed!\n");
+    printf("All scrollwm v0.6 tests passed!\n");
     return 0;
 }

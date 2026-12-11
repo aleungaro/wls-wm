@@ -120,7 +120,7 @@ static void create_dmabuf_common(struct wl_client *client, struct wl_resource *p
         ? (uint64_t)p->dma->offsets[0] + (uint64_t)p->dma->strides[0] * (uint64_t)height
         : 0;
     bool valid = (p->dma->n_planes == 1 && p->dma->fds[0] >= 0 &&
-                  flags == 0u &&
+                  (flags & ~(uint32_t)ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) == 0u &&
                   width > 0 && height > 0 &&
                   width <= SWM_MAX_BUFFER_DIM && height <= SWM_MAX_BUFFER_DIM &&
                   dmabuf_format_supported(format) &&

@@ -12,7 +12,9 @@ struct swm_server;
 struct swm_config;
 struct swm_surface;
 struct swm_view;
+struct swm_popup;
 struct swm_layer_surface;
+struct swm_data_source;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -100,13 +102,25 @@ struct swm_surface {
     /* Committed current state */
     struct wl_resource *current_buffer;
     struct wl_listener current_buf_destroy;
+    bool has_buffer;
     int32_t width;
     int32_t height;
     int32_t buffer_scale;
     bool is_opaque;
+    bool is_y_inverted;
+    bool sent_output_enter;
     bool buffer_dirty;
     uint64_t last_frame_done_ns;
     struct wl_list frame_cbs;
+
+    /* Subsurface hierarchy (ordered back-to-front in parent->subsurfaces) */
+    struct swm_surface *parent;
+    struct wl_resource *subsurface_res;
+    struct wl_list subsurfaces;
+    struct wl_list sub_link;
+    int32_t sub_x, sub_y;
+    int32_t pending_sub_x, pending_sub_y;
+    bool sub_pos_dirty;
 
     /* Renderer texture cache (owned by surface if vk_tex_owned, else borrowed from swm_dmabuf) */
     struct swm_vk_texture *vk_tex;
@@ -119,8 +133,10 @@ struct swm_surface {
     int32_t vp_dst_h;
     bool has_vp_dst;
 
-    /* Optional role back-pointers (mutually exclusive: view OR layer_surface) */
+    /* Optional role back-pointers (mutually exclusive: view OR popup OR layer_surface OR subsurface) */
+    bool xdg_surface_bound;
     struct swm_view *view;
+    struct swm_popup *popup;
     struct swm_layer_surface *layer_surface;
 };
 
@@ -181,6 +197,27 @@ struct swm_view {
     double y;
     double w;
     double h;
+};
+
+/* ---------- XDG Popups (Menus, Omnibox Dropdowns, Tooltips) ---------- */
+
+struct swm_popup {
+    struct swm_server *server;
+    struct swm_surface *surface;
+    struct wl_resource *xdg_surface;
+    struct wl_resource *xdg_popup;
+    struct swm_view *parent_view;
+    struct swm_popup *parent_popup;
+    struct wl_list link; /* swm_server.popups (back-to-front) */
+
+    int32_t rel_x, rel_y;
+    int32_t w, h;
+    int32_t geom_x, geom_y, geom_w, geom_h;
+    bool has_geom;
+    double screen_x, screen_y;
+    bool configured;
+    bool mapped;
+    bool grabbed;
 };
 
 /* ---------- Layer Shell Surfaces (External Shelves: Waybar, Fuzzel, Eww) ---------- */
@@ -538,6 +575,7 @@ struct swm_server {
     struct wl_global *subcompositor_global;
     struct wl_global *output_global;
     struct wl_global *seat_global;
+    struct wl_global *data_device_mgr_global;
     struct wl_global *xdg_wm_base_global;
     struct wl_global *xdg_decoration_global;
     struct wl_global *layer_shell_global;
@@ -547,9 +585,12 @@ struct swm_server {
 
     /* Active objects */
     struct wl_list surfaces;
+    struct wl_list popups;
     struct wl_list layer_surfaces;
     struct wl_list seat_clients;
+    struct wl_list data_devices;
     struct wl_list outputs;
+    struct swm_data_source *selection_source;
 
     /* Keyboard state (XKB) */
     struct xkb_context *xkb_ctx;
@@ -567,6 +608,7 @@ struct swm_server {
     double pointer_y;
     struct swm_view *pointer_focus;
     struct swm_view *keyboard_focus;
+    struct swm_popup *popup_ptr_focus;
     struct swm_layer_surface *layer_kb_focus;
     struct swm_layer_surface *layer_ptr_focus;
 
@@ -622,11 +664,21 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t button, uint32_t state);
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
+void swm_surface_send_output_enter(struct swm_surface *surf);
+
+/* data_device.c (wl_data_device_manager v3 clipboard) */
+bool swm_data_device_init(struct swm_server *s);
+void swm_data_send_selection(struct swm_server *s, struct wl_client *client);
 
 /* xdg_shell.c */
 bool swm_xdg_shell_init(struct swm_server *s);
 void swm_view_configure(struct swm_view *view);
 void swm_view_close(struct swm_view *view);
+void swm_popup_commit(struct swm_popup *popup);
+struct swm_popup *swm_popup_at(struct swm_server *s, double x, double y,
+                               double *out_sx, double *out_sy);
+void swm_popups_update_positions(struct swm_server *s);
+void swm_popups_dismiss_all(struct swm_server *s);
 
 /* layer_shell.c */
 bool swm_layer_shell_init(struct swm_server *s);
