@@ -11,10 +11,19 @@ static int32_t clamp_margin(int32_t m) {
     return m;
 }
 
-static bool layer_allows_exclusive_kb(uint32_t layer) {
+static bool layer_allows_exclusive_kb(const struct swm_layer_surface *ls) {
+    if (!ls || !ls->surface) return false;
     /* Per wlr-layer-shell spec, EXCLUSIVE keyboard focus is only valid on TOP & OVERLAY */
-    return layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP ||
-           layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    if (ls->layer != ZWLR_LAYER_SHELL_V1_LAYER_TOP &&
+        ls->layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
+        return false;
+    }
+    /* Reject tiny (< 16x16) surfaces from silently trapping EXCLUSIVE keyboard focus (WS5) */
+    if (ls->w < 16.0 || ls->h < 16.0 ||
+        ls->surface->width < 16 || ls->surface->height < 16) {
+        return false;
+    }
+    return true;
 }
 
 static void layer_surface_configure(struct swm_layer_surface *ls, uint32_t w, uint32_t h) {
@@ -158,13 +167,13 @@ void swm_layer_surface_commit(struct swm_layer_surface *ls) {
 
     if (ls->mapped &&
         ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
-        layer_allows_exclusive_kb(ls->layer)) {
+        layer_allows_exclusive_kb(ls)) {
         swm_seat_set_layer_keyboard_focus(s, ls);
     } else if (s->layer_kb_focus == ls &&
                (!ls->mapped ||
                 ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE ||
                 (ls->kb_interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE &&
-                 !layer_allows_exclusive_kb(ls->layer)))) {
+                 !layer_allows_exclusive_kb(ls)))) {
         swm_seat_set_layer_keyboard_focus(s, NULL);
     }
 }
@@ -176,7 +185,7 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
     for (int i = 0; i < 4; i++) {
         struct swm_layer_surface *ls;
         wl_list_for_each(ls, &s->layer_surfaces, link) {
-            if (!ls->mapped || ls->layer != order[i]) continue;
+            if (!ls->mapped || !ls->surface || ls->layer != order[i]) continue;
             if (x >= ls->x && x <= ls->x + ls->w && y >= ls->y && y <= ls->y + ls->h) {
                 if (out_sx) *out_sx = x - ls->x;
                 if (out_sy) *out_sy = y - ls->y;

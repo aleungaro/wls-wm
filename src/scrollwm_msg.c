@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -26,17 +27,34 @@ static bool find_socket_path(char *out, size_t cap) {
     }
 
     const char *xdg = getenv("XDG_RUNTIME_DIR");
-    const char *dir_path = (xdg && xdg[0] != '\0') ? xdg : "/tmp";
+    bool use_tmp = (!xdg || xdg[0] == '\0');
+    const char *dir_path = use_tmp ? "/tmp" : xdg;
     DIR *dir = opendir(dir_path);
     if (!dir) return false;
+
+    uid_t my_uid = geteuid();
+    char prefix[48];
+    if (use_tmp) {
+        snprintf(prefix, sizeof(prefix), "scrollwm-%u-", (unsigned)my_uid);
+    } else {
+        snprintf(prefix, sizeof(prefix), "scrollwm-");
+    }
+    size_t prefix_len = strlen(prefix);
 
     struct dirent *ent;
     bool found = false;
     while ((ent = readdir(dir)) != NULL) {
         size_t n = strlen(ent->d_name);
-        if (strncmp(ent->d_name, "scrollwm-", 9) == 0 && n > 14 &&
+        if (strncmp(ent->d_name, prefix, prefix_len) == 0 && n > prefix_len + 5 &&
             strcmp(ent->d_name + n - 5, ".sock") == 0) {
-            snprintf(out, cap, "%s/%s", dir_path, ent->d_name);
+            char candidate[256];
+            int wn = snprintf(candidate, sizeof(candidate), "%s/%s", dir_path, ent->d_name);
+            if (wn < 0 || (size_t)wn >= sizeof(candidate)) continue;
+            struct stat st;
+            if (lstat(candidate, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != my_uid) {
+                continue;
+            }
+            snprintf(out, cap, "%s", candidate);
             found = true;
             break;
         }
@@ -93,6 +111,16 @@ int main(int argc, char **argv) {
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         fprintf(stderr, "scrollwm-msg: connect(%s): %s\n", sock_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    struct ucred cred = { .pid = 0, .uid = (uid_t)-1, .gid = (gid_t)-1 };
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred_len != sizeof(cred) || cred.uid != geteuid()) {
+        fprintf(stderr, "scrollwm-msg: refusing socket owned by uid %u\n",
+                (unsigned)cred.uid);
         close(fd);
         return 1;
     }

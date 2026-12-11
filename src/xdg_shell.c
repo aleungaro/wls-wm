@@ -224,24 +224,30 @@ static uint32_t flip_gravity_y(uint32_t g) {
     }
 }
 
+static int32_t clamp_pos_coord(int64_t v) {
+    if (v < -(int64_t)SWM_MAX_BUFFER_DIM) return -SWM_MAX_BUFFER_DIM;
+    if (v > (int64_t)SWM_MAX_BUFFER_DIM)  return SWM_MAX_BUFFER_DIM;
+    return (int32_t)v;
+}
+
 static void eval_positioner_xy(const struct swm_positioner *pos,
                                uint32_t anchor, uint32_t gravity,
                                int32_t w, int32_t h,
                                int32_t *out_rx, int32_t *out_ry) {
-    int32_t ax, ay;
+    int64_t ax, ay;
     switch (anchor) {
     case XDG_POSITIONER_ANCHOR_LEFT:
     case XDG_POSITIONER_ANCHOR_TOP_LEFT:
     case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
-        ax = pos->anchor_x;
+        ax = (int64_t)pos->anchor_x;
         break;
     case XDG_POSITIONER_ANCHOR_RIGHT:
     case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
     case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
-        ax = pos->anchor_x + pos->anchor_w;
+        ax = (int64_t)pos->anchor_x + (int64_t)pos->anchor_w;
         break;
     default:
-        ax = pos->anchor_x + pos->anchor_w / 2;
+        ax = (int64_t)pos->anchor_x + (int64_t)pos->anchor_w / 2;
         break;
     }
 
@@ -249,24 +255,24 @@ static void eval_positioner_xy(const struct swm_positioner *pos,
     case XDG_POSITIONER_ANCHOR_TOP:
     case XDG_POSITIONER_ANCHOR_TOP_LEFT:
     case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
-        ay = pos->anchor_y;
+        ay = (int64_t)pos->anchor_y;
         break;
     case XDG_POSITIONER_ANCHOR_BOTTOM:
     case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
     case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT:
-        ay = pos->anchor_y + pos->anchor_h;
+        ay = (int64_t)pos->anchor_y + (int64_t)pos->anchor_h;
         break;
     default:
-        ay = pos->anchor_y + pos->anchor_h / 2;
+        ay = (int64_t)pos->anchor_y + (int64_t)pos->anchor_h / 2;
         break;
     }
 
-    int32_t rx, ry;
+    int64_t rx, ry;
     switch (gravity) {
     case XDG_POSITIONER_GRAVITY_LEFT:
     case XDG_POSITIONER_GRAVITY_TOP_LEFT:
     case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
-        rx = ax - w;
+        rx = ax - (int64_t)w;
         break;
     case XDG_POSITIONER_GRAVITY_RIGHT:
     case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
@@ -274,7 +280,7 @@ static void eval_positioner_xy(const struct swm_positioner *pos,
         rx = ax;
         break;
     default:
-        rx = ax - w / 2;
+        rx = ax - (int64_t)w / 2;
         break;
     }
 
@@ -282,7 +288,7 @@ static void eval_positioner_xy(const struct swm_positioner *pos,
     case XDG_POSITIONER_GRAVITY_TOP:
     case XDG_POSITIONER_GRAVITY_TOP_LEFT:
     case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
-        ry = ay - h;
+        ry = ay - (int64_t)h;
         break;
     case XDG_POSITIONER_GRAVITY_BOTTOM:
     case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
@@ -290,12 +296,12 @@ static void eval_positioner_xy(const struct swm_positioner *pos,
         ry = ay;
         break;
     default:
-        ry = ay - h / 2;
+        ry = ay - (int64_t)h / 2;
         break;
     }
 
-    *out_rx = rx + pos->offset_x;
-    *out_ry = ry + pos->offset_y;
+    *out_rx = clamp_pos_coord(rx + (int64_t)pos->offset_x);
+    *out_ry = clamp_pos_coord(ry + (int64_t)pos->offset_y);
 }
 
 static void apply_positioner(struct swm_popup *p, const struct swm_positioner *pos) {
@@ -350,12 +356,12 @@ static void apply_positioner(struct swm_popup *p, const struct swm_positioner *p
     if (pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
         if (sx + (double)w > max_x) sx = max_x - (double)w;
         if (sx < min_x) sx = min_x;
-        rx = (int32_t)llround(sx - px);
+        rx = clamp_pos_coord((int64_t)llround(sx - px));
     }
     if (pos->constraint_adj & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) {
         if (sy + (double)h > max_y) sy = max_y - (double)h;
         if (sy < min_y) sy = min_y;
-        ry = (int32_t)llround(sy - py);
+        ry = clamp_pos_coord((int64_t)llround(sy - py));
     }
 
     /* 3. Resize if still overflowing and requested */
@@ -743,6 +749,10 @@ static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
     struct swm_view *view = wl_resource_get_user_data(r);
     (void)c; (void)output;
     if (!view || !view->server) return;
+    /* Only allow the currently focused, mapped view to enter fullscreen (WS8) */
+    if (!view->mapped || view != view->server->keyboard_focus) {
+        return;
+    }
     swm_layout_set_fullscreen(&view->server->layout, view, true);
     swm_configure_all_views(view->server);
     swm_ipc_mark_dirty(view->server);
@@ -1102,8 +1112,12 @@ static void deco_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
 
 static void deco_mgr_get_toplevel_decoration(struct wl_client *client, struct wl_resource *res,
                                              uint32_t id, struct wl_resource *toplevel_res) {
-    (void)res;
     struct swm_view *view = wl_resource_get_user_data(toplevel_res);
+    if (view && view->xdg_decoration) {
+        wl_resource_post_error(res, ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED,
+                               "xdg_toplevel already has a decoration object");
+        return;
+    }
     struct wl_resource *d = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
     if (!d) {
         wl_client_post_no_memory(client);

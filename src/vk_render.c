@@ -20,8 +20,11 @@
 struct swm_vk_shm_upload {
     VkImage dst_image;
     VkDeviceSize src_offset;
+    uint32_t x;
+    uint32_t y;
     uint32_t width;
     uint32_t height;
+    bool is_partial;
 };
 
 struct swm_push_constants {
@@ -45,6 +48,7 @@ struct swm_vk_texture {
     uint32_t height;
     VkFormat format;
     bool is_dmabuf;
+    bool initialized;
     struct swm_vk_texture *retire_next;
 };
 
@@ -225,13 +229,27 @@ static void record_pending_shm_uploads(VkCommandBuffer cmd, struct swm_vk *vk, u
     if (vk->pending_upload_count == 0 || !vk->staging_buf[fi]) return;
     for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
         const struct swm_vk_shm_upload *u = &vk->pending_uploads[i];
-        transition_image(cmd, u->dst_image,
-                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        /* Preserve prior image contents on partial damage updates (GP3) and enforce
+         * WAR dependency against prior frame's fragment shader reads (GP10). */
+        if (u->is_partial) {
+            transition_image(cmd, u->dst_image,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT);
+        } else {
+            transition_image(cmd, u->dst_image,
+                             VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
         VkBufferImageCopy region = {
             .bufferOffset = u->src_offset,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { (int32_t)u->x, (int32_t)u->y, 0 },
             .imageExtent = { u->width, u->height, 1 },
         };
         vkCmdCopyBufferToImage(cmd, vk->staging_buf[fi], u->dst_image,
@@ -314,6 +332,8 @@ static void prepare_frame_slot(struct swm_vk *vk) {
 
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex) {
     if (!vk || !tex) return;
+    /* Wait on this slot's 2-frame-old fence and drain prior retirements first (GP1) */
+    prepare_frame_slot(vk);
     uint32_t slot = vk->frame_idx % MAX_FRAMES_IN_FLIGHT;
     tex->retire_next = vk->retire_ring[slot];
     vk->retire_ring[slot] = tex;
@@ -722,14 +742,16 @@ static struct swm_vk_texture *create_2d_texture(struct swm_vk *vk, uint32_t w, u
 
 bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
                        const void *pixels, uint32_t width, uint32_t height,
-                       uint32_t stride, uint32_t shm_format) {
+                       uint32_t stride, uint32_t shm_format,
+                       int32_t dmg_x, int32_t dmg_y, int32_t dmg_w, int32_t dmg_h,
+                       bool full_damage) {
     (void)shm_format;
     if (!vk || !surf || !pixels || width == 0 || height == 0 ||
         width > SWM_MAX_BUFFER_DIM || height > SWM_MAX_BUFFER_DIM) {
         return false;
     }
-    uint64_t row_bytes64 = (uint64_t)width * 4ULL;
-    if ((uint64_t)stride < row_bytes64) {
+    uint64_t full_row_bytes64 = (uint64_t)width * 4ULL;
+    if ((uint64_t)stride < full_row_bytes64) {
         return false;
     }
 
@@ -744,63 +766,101 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
         surf->vk_tex = NULL;
         surf->vk_tex_owned = false;
     }
+    bool newly_created = false;
     if (!surf->vk_tex) {
         surf->vk_tex = create_2d_texture(vk, width, height, fmt);
         if (!surf->vk_tex) return false;
         surf->vk_tex_owned = true;
+        newly_created = true;
+    }
+
+    /* Resolve upload region (full upload for new/uninitialized textures, partial rows/rect on damage) */
+    uint32_t ux = 0, uy = 0, uw = width, uh = height;
+    bool is_partial = false;
+    if (!newly_created && surf->vk_tex->initialized && !full_damage &&
+        dmg_w > 0 && dmg_h > 0) {
+        int32_t x0 = dmg_x < 0 ? 0 : dmg_x;
+        int32_t y0 = dmg_y < 0 ? 0 : dmg_y;
+        int64_t x1 = (int64_t)dmg_x + (int64_t)dmg_w;
+        int64_t y1 = (int64_t)dmg_y + (int64_t)dmg_h;
+        if (x1 > (int64_t)width)  x1 = (int64_t)width;
+        if (y1 > (int64_t)height) y1 = (int64_t)height;
+        if (x1 > x0 && y1 > y0) {
+            ux = (uint32_t)x0;
+            uy = (uint32_t)y0;
+            uw = (uint32_t)(x1 - x0);
+            uh = (uint32_t)(y1 - y0);
+            if (ux != 0 || uy != 0 || uw != width || uh != height) {
+                is_partial = true;
+            }
+        }
     }
 
     /* Wait on 2-frame-old fence for this slot once per frame (zero stall on active GPU frame) */
     prepare_frame_slot(vk);
     uint32_t fi = vk->frame_idx;
 
-    VkDeviceSize row_bytes = (VkDeviceSize)row_bytes64;
-    VkDeviceSize total_bytes = row_bytes * (VkDeviceSize)height;
+    uint64_t copy_row_bytes64 = (uint64_t)uw * 4ULL;
+    VkDeviceSize row_bytes = (VkDeviceSize)copy_row_bytes64;
+    VkDeviceSize total_bytes = row_bytes * (VkDeviceSize)uh;
 
-    /* Coalesce repeated SHM commits to the same surface within a single frame */
+    /* Coalesce repeated full SHM commits to the same surface within a single frame */
     VkDeviceSize dst_offset = 0;
     bool reused_slot = false;
-    for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
-        if (vk->pending_uploads[i].dst_image == surf->vk_tex->image &&
-            vk->pending_uploads[i].width == width &&
-            vk->pending_uploads[i].height == height) {
-            dst_offset = vk->pending_uploads[i].src_offset;
-            reused_slot = true;
-            break;
+    if (!is_partial) {
+        for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
+            if (vk->pending_uploads[i].dst_image == surf->vk_tex->image &&
+                !vk->pending_uploads[i].is_partial &&
+                vk->pending_uploads[i].width == width &&
+                vk->pending_uploads[i].height == height) {
+                dst_offset = vk->pending_uploads[i].src_offset;
+                reused_slot = true;
+                break;
+            }
         }
     }
 
     if (!reused_slot) {
-        VkDeviceSize aligned = (vk->staging_used[fi] + 15ULL) & ~15ULL;
+        VkDeviceSize staging_used_before = vk->staging_used[fi];
+        VkDeviceSize aligned = (staging_used_before + 15ULL) & ~15ULL;
         if (vk->pending_upload_count >= MAX_PENDING_UPLOADS ||
             !vk->staging_ptr[fi] || aligned + total_bytes > vk->staging_cap[fi]) {
+            VkDeviceSize needed = aligned + total_bytes;
+            VkDeviceSize doubled = vk->staging_cap[fi] * 2ULL;
+            VkDeviceSize grow_cap = needed > doubled ? needed : doubled;
             if (vk->pending_upload_count > 0) {
-                /* Rare overflow (>16 MiB or >64 distinct SHM uploads in one frame) */
+                /* Rare overflow (>staging_cap or >64 distinct SHM uploads in one frame) */
                 flush_pending_uploads_sync(vk, fi);
                 aligned = 0;
             }
-            if (!ensure_staging_slot(vk, fi, total_bytes)) return false;
+            if (!ensure_staging_slot(vk, fi, grow_cap)) return false;
         }
         dst_offset = aligned;
         vk->staging_used[fi] = dst_offset + total_bytes;
         vk->pending_uploads[vk->pending_upload_count++] = (struct swm_vk_shm_upload){
             .dst_image = surf->vk_tex->image,
             .src_offset = dst_offset,
-            .width = width,
-            .height = height,
+            .x = ux,
+            .y = uy,
+            .width = uw,
+            .height = uh,
+            .is_partial = is_partial,
         };
     }
 
     uint8_t *dst = (uint8_t *)vk->staging_ptr[fi] + dst_offset;
-    if ((uint64_t)stride == row_bytes64) {
-        memcpy(dst, pixels, (size_t)total_bytes);
+    const uint8_t *src = (const uint8_t *)pixels +
+                         (size_t)uy * (size_t)stride + (size_t)ux * 4u;
+    if (!is_partial && (uint64_t)stride == copy_row_bytes64) {
+        memcpy(dst, src, (size_t)total_bytes);
     } else {
-        const uint8_t *src = pixels;
-        for (uint32_t y = 0; y < height; y++) {
-            memcpy(dst + (size_t)y * (size_t)row_bytes, src + (size_t)y * (size_t)stride,
+        for (uint32_t row = 0; row < uh; row++) {
+            memcpy(dst + (size_t)row * (size_t)row_bytes,
+                   src + (size_t)row * (size_t)stride,
                    (size_t)row_bytes);
         }
     }
+    surf->vk_tex->initialized = true;
     return true;
 }
 
@@ -1052,7 +1112,8 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height) {
     if (!vk || !rgba_pixels || width == 0 || height == 0) return false;
     struct swm_surface tmp = { .vk_tex = vk->overlay_tex, .vk_tex_owned = true };
-    bool ok = swm_vk_upload_shm(vk, &tmp, rgba_pixels, width, height, width * 4, 0);
+    bool ok = swm_vk_upload_shm(vk, &tmp, rgba_pixels, width, height, width * 4, 0,
+                                0, 0, (int32_t)width, (int32_t)height, true);
     vk->overlay_tex = tmp.vk_tex;
     return ok;
 }
@@ -1234,7 +1295,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
     if (vk->dummy_tex) {
         struct swm_surface tmp = { .vk_tex = vk->dummy_tex, .vk_tex_owned = true };
         uint32_t white = 0xFFFFFFFFu;
-        swm_vk_upload_shm(vk, &tmp, &white, 1, 1, 4, 0);
+        swm_vk_upload_shm(vk, &tmp, &white, 1, 1, 4, 0, 0, 0, 1, 1, true);
     }
 
     return vk;
@@ -1272,7 +1333,7 @@ static void create_fallback_cursor_tex(struct swm_vk *vk) {
     vk->cursor_tex = create_2d_texture(vk, 16, 16, VK_FORMAT_B8G8R8A8_UNORM);
     if (vk->cursor_tex) {
         struct swm_surface tmp = { .vk_tex = vk->cursor_tex, .vk_tex_owned = true };
-        swm_vk_upload_shm(vk, &tmp, pixels, 16, 16, 16 * 4, 0);
+        swm_vk_upload_shm(vk, &tmp, pixels, 16, 16, 16 * 4, 0, 0, 0, 16, 16, true);
     }
 }
 
@@ -1554,7 +1615,7 @@ struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_
     if (vk->dummy_tex) {
         struct swm_surface tmp = { .vk_tex = vk->dummy_tex, .vk_tex_owned = true };
         uint32_t white = 0xFFFFFFFFu;
-        swm_vk_upload_shm(vk, &tmp, &white, 1, 1, 4, 0);
+        swm_vk_upload_shm(vk, &tmp, &white, 1, 1, 4, 0, 0, 0, 1, 1, true);
     }
     create_fallback_cursor_tex(vk);
     return vk;
@@ -1626,8 +1687,8 @@ static void compute_surface_uv(const struct swm_surface *surf,
         if (bw > 0.0 && bh > 0.0) {
             double x0 = (double)gx / bw;
             double y0 = (double)gy / bh;
-            double x1 = (double)(gx + gw) / bw;
-            double y1 = (double)(gy + gh) / bh;
+            double x1 = ((double)gx + (double)gw) / bw;
+            double y1 = ((double)gy + (double)gh) / bh;
             if (x0 < 0.0) x0 = 0.0;
             if (y0 < 0.0) y0 = 0.0;
             if (x1 > 1.0) x1 = 1.0;

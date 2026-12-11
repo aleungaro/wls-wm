@@ -16,6 +16,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <wayland-server-protocol.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -28,6 +29,20 @@ struct seat_dev_entry {
     bool used;
 };
 
+struct li_dev_entry {
+    struct libinput_device *dev;
+    char path[280];
+    bool used;
+};
+
+struct drm_scanout_slot {
+    struct wl_resource *buffer_res;
+    struct swm_dmabuf *dma;
+    uint32_t fb_id;
+    bool buffer_destroyed;
+    struct wl_listener destroy_listener;
+};
+
 struct drm_backend {
     struct swm_backend base;
 
@@ -37,6 +52,7 @@ struct drm_backend {
     bool seat_active;
     bool seat_ready;
     struct seat_dev_entry devs[DRM_MAX_SEAT_DEVS];
+    struct li_dev_entry li_devs[DRM_MAX_SEAT_DEVS];
 
     /* DRM / KMS output state */
     int drm_fd;
@@ -60,6 +76,10 @@ struct drm_backend {
     int scanout_fds[DRM_FB_COUNT];
     uint32_t back_idx;
     bool page_flip_pending;
+
+    /* Active and pending direct-scanout client buffers (SS3 + GP9) */
+    struct drm_scanout_slot scanout_active;
+    struct drm_scanout_slot scanout_pending;
 
     /* Hardware cursor plane (64x64 ARGB8888) */
     struct gbm_bo *cursor_bo;
@@ -255,6 +275,77 @@ static void update_vrr_state(struct drm_backend *drm, bool fullscreen_active) {
 
 /* ---------- Zero-Copy Fullscreen Direct Scanout ---------- */
 
+static void on_scanout_slot_buf_destroy(struct wl_listener *listener, void *data) {
+    struct drm_scanout_slot *slot = wl_container_of(listener, slot, destroy_listener);
+    (void)data;
+    wl_list_remove(&slot->destroy_listener.link);
+    wl_list_init(&slot->destroy_listener.link);
+    slot->buffer_res = NULL;
+    slot->dma = NULL;
+    slot->buffer_destroyed = true;
+}
+
+static void init_scanout_slot(struct drm_scanout_slot *slot) {
+    memset(slot, 0, sizeof(*slot));
+    slot->destroy_listener.notify = on_scanout_slot_buf_destroy;
+    wl_list_init(&slot->destroy_listener.link);
+}
+
+static void release_scanout_slot(struct drm_backend *drm, struct drm_scanout_slot *slot,
+                                 const struct drm_scanout_slot *other) {
+    if (slot->fb_id == 0) return;
+    if (!slot->buffer_destroyed && slot->dma) {
+        wl_list_remove(&slot->destroy_listener.link);
+        wl_list_init(&slot->destroy_listener.link);
+        if (slot->dma->scanout_refs > 0) {
+            slot->dma->scanout_refs--;
+        }
+        if (slot->dma->scanout_refs == 0 && slot->dma->release_pending && slot->buffer_res) {
+            slot->dma->release_pending = false;
+            wl_buffer_send_release(slot->buffer_res);
+        }
+    } else if (slot->buffer_destroyed && drm->drm_fd >= 0) {
+        bool still_held = (other && other->fb_id == slot->fb_id);
+        if (!still_held) {
+            drmModeRmFB(drm->drm_fd, slot->fb_id);
+        }
+    }
+    slot->buffer_res = NULL;
+    slot->dma = NULL;
+    slot->fb_id = 0;
+    slot->buffer_destroyed = false;
+}
+
+static void pin_scanout_slot(struct drm_scanout_slot *slot, struct wl_resource *buf_res,
+                             struct swm_dmabuf *dma, uint32_t fb_id) {
+    slot->buffer_res = buf_res;
+    slot->dma = dma;
+    slot->fb_id = fb_id;
+    slot->buffer_destroyed = false;
+    dma->scanout_refs++;
+    wl_resource_add_destroy_listener(buf_res, &slot->destroy_listener);
+}
+
+static void promote_pending_scanout(struct drm_backend *drm) {
+    release_scanout_slot(drm, &drm->scanout_active, &drm->scanout_pending);
+    if (drm->scanout_pending.fb_id != 0) {
+        drm->scanout_active.buffer_res = drm->scanout_pending.buffer_res;
+        drm->scanout_active.dma = drm->scanout_pending.dma;
+        drm->scanout_active.fb_id = drm->scanout_pending.fb_id;
+        drm->scanout_active.buffer_destroyed = drm->scanout_pending.buffer_destroyed;
+        if (drm->scanout_pending.buffer_res && !drm->scanout_pending.buffer_destroyed) {
+            wl_list_remove(&drm->scanout_pending.destroy_listener.link);
+            wl_list_init(&drm->scanout_pending.destroy_listener.link);
+            wl_resource_add_destroy_listener(drm->scanout_active.buffer_res,
+                                             &drm->scanout_active.destroy_listener);
+        }
+        drm->scanout_pending.buffer_res = NULL;
+        drm->scanout_pending.dma = NULL;
+        drm->scanout_pending.fb_id = 0;
+        drm->scanout_pending.buffer_destroyed = false;
+    }
+}
+
 static uint32_t ensure_dmabuf_drm_fb(struct drm_backend *drm, struct swm_dmabuf *dma) {
     if (dma->drm_fb_id != 0) return dma->drm_fb_id;
     if (dma->drm_scanout_failed || dma->n_planes != 1 || dma->fds[0] < 0) return 0;
@@ -338,7 +429,9 @@ static bool try_direct_scanout(struct drm_backend *drm) {
         dma->drm_scanout_failed = true;
         return false;
     }
+    pin_scanout_slot(&drm->scanout_pending, fs->surface->current_buffer, dma, fb_id);
     drm->page_flip_pending = true;
+    drm->base.present_deferred = true;
     s->host_frame_pending = true;
     return true;
 }
@@ -349,7 +442,11 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
                          unsigned int usec, void *data) {
     struct drm_backend *drm = data;
     (void)fd; (void)frame; (void)sec; (void)usec;
+    promote_pending_scanout(drm);
     drm->page_flip_pending = false;
+    if (drm->seat_active) {
+        drm->base.present_deferred = false;
+    }
     swm_on_host_frame_done(drm->base.server);
 }
 
@@ -373,8 +470,11 @@ static int open_restricted(const char *path, int flags, void *user_data) {
     int fd = -1;
     int dev_id = libseat_open_device(drm->seat, path, &fd);
     if (dev_id < 0 || fd < 0) {
-        fprintf(stderr, "[drm] open_restricted(%s) failed: %s\n", path, strerror(errno));
-        return -errno;
+        int saved = errno;
+        if (dev_id >= 0) libseat_close_device(drm->seat, dev_id);
+        if (fd >= 0) close(fd);
+        fprintf(stderr, "[drm] open_restricted(%s) failed: %s\n", path, strerror(saved));
+        return -(saved ? saved : EIO);
     }
     /* Ensure non-blocking + CLOEXEC regardless of seat backend defaults */
     int fl = fcntl(fd, F_GETFL, 0);
@@ -428,7 +528,50 @@ static void configure_li_device(struct drm_backend *drm, struct libinput_device 
     }
 }
 
-static void scan_input_devices(struct drm_backend *drm) {
+static void add_li_device_dedup(struct drm_backend *drm, const char *path, bool log_new) {
+    if (!drm->li || !path) return;
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (drm->li_devs[i].used && strcmp(drm->li_devs[i].path, path) == 0) {
+            configure_li_device(drm, drm->li_devs[i].dev);
+            return;
+        }
+    }
+    struct libinput_device *dev = libinput_path_add_device(drm->li, path);
+    if (!dev) return;
+
+    configure_li_device(drm, dev);
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (!drm->li_devs[i].used) {
+            drm->li_devs[i].used = true;
+            drm->li_devs[i].dev = libinput_device_ref(dev);
+            snprintf(drm->li_devs[i].path, sizeof(drm->li_devs[i].path), "%s", path);
+            break;
+        }
+    }
+    if (log_new) {
+        bool has_kbd = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD);
+        bool has_ptr = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER);
+        if (has_kbd || has_ptr) {
+            fprintf(stderr, "[drm] input: %s (%s, kbd=%d ptr=%d)\n",
+                    libinput_device_get_name(dev), path,
+                    has_kbd ? 1 : 0, has_ptr ? 1 : 0);
+        }
+    }
+}
+
+static void remove_li_device_entry(struct drm_backend *drm, struct libinput_device *dev) {
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (drm->li_devs[i].used && drm->li_devs[i].dev == dev) {
+            libinput_device_unref(drm->li_devs[i].dev);
+            drm->li_devs[i].dev = NULL;
+            drm->li_devs[i].path[0] = '\0';
+            drm->li_devs[i].used = false;
+            break;
+        }
+    }
+}
+
+static void scan_input_devices(struct drm_backend *drm, bool log_new) {
     if (!drm->li) return;
     DIR *dir = opendir("/dev/input");
     if (!dir) return;
@@ -437,17 +580,7 @@ static void scan_input_devices(struct drm_backend *drm) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
         char path[280];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-        struct libinput_device *dev = libinput_path_add_device(drm->li, path);
-        if (dev) {
-            configure_li_device(drm, dev);
-            bool has_kbd = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD);
-            bool has_ptr = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER);
-            if (has_kbd || has_ptr) {
-                fprintf(stderr, "[drm] input: %s (%s, kbd=%d ptr=%d)\n",
-                        libinput_device_get_name(dev), path,
-                        has_kbd ? 1 : 0, has_ptr ? 1 : 0);
-            }
-        }
+        add_li_device_dedup(drm, path, log_new);
     }
     closedir(dir);
 }
@@ -459,18 +592,21 @@ static int on_inotify_event(int fd, uint32_t mask, void *data) {
     ssize_t len = read(fd, buf, sizeof(buf));
     if (len <= 0 || !drm->li || !drm->seat_active) return 0;
 
+    bool overflow = false;
     ssize_t off = 0;
     while (off < len) {
         struct inotify_event *ev = (struct inotify_event *)(buf + off);
-        if (ev->len > 0 && strncmp(ev->name, "event", 5) == 0) {
+        if (ev->mask & IN_Q_OVERFLOW) {
+            overflow = true;
+        } else if (ev->len > 0 && strncmp(ev->name, "event", 5) == 0) {
             char path[280];
             snprintf(path, sizeof(path), "/dev/input/%s", ev->name);
-            struct libinput_device *dev = libinput_path_add_device(drm->li, path);
-            if (dev) {
-                configure_li_device(drm, dev);
-            }
+            add_li_device_dedup(drm, path, false);
         }
         off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+    }
+    if (overflow) {
+        scan_input_devices(drm, false);
     }
     return 0;
 }
@@ -632,6 +768,9 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
         case LIBINPUT_EVENT_DEVICE_ADDED:
             configure_li_device(drm, libinput_event_get_device(ev));
             break;
+        case LIBINPUT_EVENT_DEVICE_REMOVED:
+            remove_li_device_entry(drm, libinput_event_get_device(ev));
+            break;
         case LIBINPUT_EVENT_KEYBOARD_KEY:
             handle_li_key(drm, libinput_event_get_keyboard_event(ev));
             break;
@@ -675,13 +814,18 @@ static void on_seat_enable(struct libseat *seat, void *data) {
     (void)seat;
     drm->seat_active = true;
     drm->seat_ready = true;
+    drm->base.present_deferred = false;
     if (drm->li) {
         libinput_resume(drm->li);
+        /* Pick up any input devices hotplugged while VT was switched away (SS7) */
+        scan_input_devices(drm, false);
     }
     if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0) {
         uint32_t front = 1u - drm->back_idx;
         drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
                        0, 0, &drm->connector_id, 1, &drm->mode);
+        release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
+        release_scanout_slot(drm, &drm->scanout_active, NULL);
         if (drm->cursor_bo && drm->hw_cursor_ok) {
             uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
             drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, 64, 64);
@@ -697,6 +841,7 @@ static void on_seat_disable(struct libseat *seat, void *data) {
     struct drm_backend *drm = data;
     drm->seat_active = false;
     drm->page_flip_pending = false;
+    drm->base.present_deferred = true;
     drm->base.server->host_frame_pending = false;
     if (drm->li) {
         libinput_suspend(drm->li);
@@ -919,8 +1064,12 @@ static bool drm_has_hw_cursor(struct swm_backend *b) {
 
 static void drm_apply_input_config(struct swm_backend *b) {
     struct drm_backend *drm = (struct drm_backend *)b;
-    /* Re-scan devices to apply updated natural_scroll / tap_to_click / accel_speed */
-    scan_input_devices(drm);
+    /* Reconfigure existing libinput devices in place without re-adding them (SS2) */
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (drm->li_devs[i].used && drm->li_devs[i].dev) {
+            configure_li_device(drm, drm->li_devs[i].dev);
+        }
+    }
 }
 
 static bool drm_present_frame(struct swm_backend *b) {
@@ -928,8 +1077,10 @@ static bool drm_present_frame(struct swm_backend *b) {
     struct swm_server *s = drm->base.server;
 
     if (!drm->seat_active || drm->page_flip_pending || drm->drm_fd < 0) {
+        drm->base.present_deferred = true;
         return false;
     }
+    drm->base.present_deferred = false;
 
     struct swm_view *fs = (!s->layout.overview_active)
         ? swm_layout_fullscreen_view(&s->layout) : NULL;
@@ -954,11 +1105,14 @@ static bool drm_present_frame(struct swm_backend *b) {
         /* Attempt CRTC mode restore on flip error */
         drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
                        0, 0, &drm->connector_id, 1, &drm->mode);
+        release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
+        release_scanout_slot(drm, &drm->scanout_active, NULL);
         return true;
     }
 
     drm->back_idx = (idx + 1u) % DRM_FB_COUNT;
     drm->page_flip_pending = true;
+    drm->base.present_deferred = true;
     s->host_frame_pending = true;
     return true;
 }
@@ -969,7 +1123,17 @@ static void drm_destroy(struct swm_backend *b) {
     if (drm->inotify_ev) wl_event_source_remove(drm->inotify_ev);
     if (drm->inotify_fd >= 0) close(drm->inotify_fd);
     if (drm->li_ev) wl_event_source_remove(drm->li_ev);
+    for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
+        if (drm->li_devs[i].used && drm->li_devs[i].dev) {
+            libinput_device_unref(drm->li_devs[i].dev);
+            drm->li_devs[i].dev = NULL;
+            drm->li_devs[i].used = false;
+        }
+    }
     if (drm->li) libinput_unref(drm->li);
+
+    release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
+    release_scanout_slot(drm, &drm->scanout_active, NULL);
 
     if (drm->drm_ev) wl_event_source_remove(drm->drm_ev);
     if (drm->drm_fd >= 0) {
@@ -1021,6 +1185,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->drm_fd = -1;
     drm->drm_dev_id = -1;
     drm->inotify_fd = -1;
+    init_scanout_slot(&drm->scanout_active);
+    init_scanout_slot(&drm->scanout_pending);
     for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
         drm->scanout_fds[i] = -1;
     }
@@ -1052,6 +1218,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         int fd = -1;
         int dev_id = libseat_open_device(drm->seat, path, &fd);
         if (dev_id < 0 || fd < 0) continue;
+        int fdfl = fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
 
         drm->drm_fd = fd;
         drm->drm_dev_id = dev_id;
@@ -1114,7 +1282,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     /* Initialize libinput path backend + inotify hotplug */
     drm->li = libinput_path_create_context(&li_iface, drm);
     if (drm->li) {
-        scan_input_devices(drm);
+        scan_input_devices(drm, true);
         libinput_dispatch(drm->li);
         struct libinput_event *init_ev;
         while ((init_ev = libinput_get_event(drm->li)) != NULL) {

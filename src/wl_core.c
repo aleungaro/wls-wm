@@ -122,10 +122,34 @@ static void subcompositor_destroy(struct wl_client *client, struct wl_resource *
     wl_resource_destroy(res);
 }
 
+#define SWM_MAX_SUBSURFACE_DEPTH 16
+
+static int surface_nesting_depth(const struct swm_surface *node) {
+    int depth = 0;
+    for (const struct swm_surface *cur = node; cur && cur->parent; cur = cur->parent) {
+        depth++;
+        if (depth >= SWM_MAX_SUBSURFACE_DEPTH) break;
+    }
+    return depth;
+}
+
+static int surface_subtree_height(const struct swm_surface *node, int limit) {
+    if (!node || limit <= 0) return 0;
+    int max_h = 0;
+    struct swm_surface *child;
+    wl_list_for_each(child, &node->subsurfaces, sub_link) {
+        int h = 1 + surface_subtree_height(child, limit - 1);
+        if (h > max_h) max_h = h;
+        if (max_h >= limit) return limit;
+    }
+    return max_h;
+}
+
 static bool surface_is_ancestor(const struct swm_surface *ancestor, const struct swm_surface *node) {
     int guard = 0;
-    for (const struct swm_surface *cur = node; cur && guard < 32; cur = cur->parent, guard++) {
+    for (const struct swm_surface *cur = node; cur; cur = cur->parent, guard++) {
         if (cur == ancestor) return true;
+        if (guard >= SWM_MAX_SUBSURFACE_DEPTH) return true; /* fail closed on excessive depth */
     }
     return false;
 }
@@ -137,7 +161,8 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     struct swm_surface *parent = wl_resource_get_user_data(parent_res);
     if (!surf || !parent || surf == parent ||
         swm_surface_has_role(surf) ||
-        surface_is_ancestor(surf, parent)) {
+        surface_is_ancestor(surf, parent) ||
+        surface_nesting_depth(parent) + 1 + surface_subtree_height(surf, SWM_MAX_SUBSURFACE_DEPTH) >= SWM_MAX_SUBSURFACE_DEPTH) {
         wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
                                "invalid subsurface or parent surface");
         return;
@@ -264,7 +289,20 @@ static void surface_resource_destroy(struct wl_resource *res) {
         surf->popup->surface = NULL;
     }
     if (surf->layer_surface) {
-        surf->layer_surface->surface = NULL;
+        struct swm_layer_surface *ls = surf->layer_surface;
+        struct swm_server *s = surf->server;
+        ls->surface = NULL;
+        ls->mapped = false;
+        if (s) {
+            if (s->layer_kb_focus == ls) {
+                swm_seat_set_layer_keyboard_focus(s, NULL);
+            }
+            if (s->layer_ptr_focus == ls) {
+                s->layer_ptr_focus = NULL;
+            }
+            swm_layer_arrange(s);
+            swm_schedule_redraw(s);
+        }
     }
 
     wl_list_remove(&surf->link);
@@ -286,16 +324,57 @@ static void surface_attach(struct wl_client *client, struct wl_resource *res,
     surf->has_pending_buffer = true;
 }
 
+static void accumulate_damage_rect(struct swm_surface *surf,
+                                   int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+    if (x2 <= 0 || y2 <= 0 || x1 >= SWM_MAX_BUFFER_DIM || y1 >= SWM_MAX_BUFFER_DIM) {
+        return;
+    }
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > SWM_MAX_BUFFER_DIM) x2 = SWM_MAX_BUFFER_DIM;
+    if (y2 > SWM_MAX_BUFFER_DIM) y2 = SWM_MAX_BUFFER_DIM;
+    if (x2 <= x1 || y2 <= y1) return;
+
+    if (!surf->pending_dmg_has_rect) {
+        surf->pending_dmg_x1 = (int32_t)x1;
+        surf->pending_dmg_y1 = (int32_t)y1;
+        surf->pending_dmg_x2 = (int32_t)x2;
+        surf->pending_dmg_y2 = (int32_t)y2;
+        surf->pending_dmg_has_rect = true;
+    } else {
+        if ((int32_t)x1 < surf->pending_dmg_x1) surf->pending_dmg_x1 = (int32_t)x1;
+        if ((int32_t)y1 < surf->pending_dmg_y1) surf->pending_dmg_y1 = (int32_t)y1;
+        if ((int32_t)x2 > surf->pending_dmg_x2) surf->pending_dmg_x2 = (int32_t)x2;
+        if ((int32_t)y2 > surf->pending_dmg_y2) surf->pending_dmg_y2 = (int32_t)y2;
+    }
+}
+
 static void surface_damage(struct wl_client *client, struct wl_resource *res,
                            int32_t x, int32_t y, int32_t w, int32_t h) {
     struct swm_surface *surf = wl_resource_get_user_data(res);
+    (void)client;
+    if (!surf || w <= 0 || h <= 0) return;
     surf->pending_damaged = true;
+    if (surf->has_vp_dst) {
+        surf->pending_dmg_full = true;
+        return;
+    }
+    int64_t sc = surf->buffer_scale > 0 ? (int64_t)surf->buffer_scale : 1;
+    int64_t x1 = (int64_t)x * sc;
+    int64_t y1 = (int64_t)y * sc;
+    int64_t x2 = ((int64_t)x + (int64_t)w) * sc;
+    int64_t y2 = ((int64_t)y + (int64_t)h) * sc;
+    accumulate_damage_rect(surf, x1, y1, x2, y2);
 }
 
 static void surface_damage_buffer(struct wl_client *client, struct wl_resource *res,
                                   int32_t x, int32_t y, int32_t w, int32_t h) {
     struct swm_surface *surf = wl_resource_get_user_data(res);
+    (void)client;
+    if (!surf || w <= 0 || h <= 0) return;
     surf->pending_damaged = true;
+    accumulate_damage_rect(surf, (int64_t)x, (int64_t)y,
+                           (int64_t)x + (int64_t)w, (int64_t)y + (int64_t)h);
 }
 
 static void surface_frame(struct wl_client *client, struct wl_resource *res, uint32_t callback_id) {
@@ -334,23 +413,50 @@ static void surface_set_buffer_scale(struct wl_client *client, struct wl_resourc
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     struct swm_surface *surf = wl_resource_get_user_data(res);
     struct swm_server *s = surf->server;
+    (void)client;
 
+    bool visual_change = false;
+    bool had_frame_cbs = !wl_list_empty(&surf->pending_frame_cbs);
     wl_list_insert_list(surf->frame_cbs.prev, &surf->pending_frame_cbs);
     wl_list_init(&surf->pending_frame_cbs);
+
+    int32_t dmg_x1 = surf->pending_dmg_x1;
+    int32_t dmg_y1 = surf->pending_dmg_y1;
+    int32_t dmg_x2 = surf->pending_dmg_x2;
+    int32_t dmg_y2 = surf->pending_dmg_y2;
+    bool dmg_has_rect = surf->pending_dmg_has_rect;
+    bool dmg_full = surf->pending_dmg_full;
+    surf->pending_dmg_has_rect = false;
+    surf->pending_dmg_full = false;
+    surf->pending_dmg_x1 = surf->pending_dmg_y1 = 0;
+    surf->pending_dmg_x2 = surf->pending_dmg_y2 = 0;
 
     if (surf->has_pending_buffer) {
         struct wl_resource *next_buf = surf->pending_buffer;
         detach_pending_buffer(surf);
 
         if (surf->current_buffer && surf->current_buffer != next_buf) {
-            wl_buffer_send_release(surf->current_buffer);
+            struct swm_dmabuf *old_dma = swm_dmabuf_from_resource(surf->current_buffer);
+            if (old_dma && old_dma->scanout_refs > 0) {
+                /* Defer wl_buffer.release until KMS page flip retires this scanout buffer */
+                old_dma->release_pending = true;
+            } else {
+                wl_buffer_send_release(surf->current_buffer);
+            }
         }
         detach_current_buffer(surf);
+        /* Clear non-owned (DMA-BUF) texture pointer immediately before upload/import (WS3) */
+        if (!surf->vk_tex_owned) {
+            surf->vk_tex = NULL;
+        }
 
         surf->current_buffer = next_buf;
         if (next_buf) {
             wl_resource_add_destroy_listener(next_buf, &surf->current_buf_destroy);
             surf->has_buffer = true;
+            if (!dmg_has_rect) {
+                dmg_full = true;
+            }
         } else {
             surf->has_buffer = false;
             surf->sent_output_enter = false;
@@ -364,8 +470,10 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
         surf->has_pending_buffer = false;
         surf->buffer_dirty = true;
+        visual_change = true;
     } else if (surf->pending_damaged) {
         surf->buffer_dirty = true;
+        visual_change = true;
     }
     surf->pending_damaged = false;
 
@@ -392,8 +500,24 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 surf->is_y_inverted = false;
 
                 if (s->vk) {
+                    int32_t dx = 0, dy = 0, dw = w, dh = h;
+                    bool full = dmg_full || !dmg_has_rect;
+                    if (!full) {
+                        if (dmg_x1 < 0) dmg_x1 = 0;
+                        if (dmg_y1 < 0) dmg_y1 = 0;
+                        if (dmg_x2 > w) dmg_x2 = w;
+                        if (dmg_y2 > h) dmg_y2 = h;
+                        if (dmg_x2 > dmg_x1 && dmg_y2 > dmg_y1) {
+                            dx = dmg_x1;
+                            dy = dmg_y1;
+                            dw = dmg_x2 - dmg_x1;
+                            dh = dmg_y2 - dmg_y1;
+                        } else {
+                            full = true;
+                        }
+                    }
                     swm_vk_upload_shm(s->vk, surf, data, (uint32_t)w, (uint32_t)h,
-                                      (uint32_t)stride, fmt);
+                                      (uint32_t)stride, fmt, dx, dy, dw, dh, full);
                 }
             }
             wl_shm_buffer_end_access(shm);
@@ -422,6 +546,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         surf->sub_x = surf->pending_sub_x;
         surf->sub_y = surf->pending_sub_y;
         surf->sub_pos_dirty = false;
+        visual_change = true;
     }
     struct swm_surface *sub;
     wl_list_for_each(sub, &surf->subsurfaces, sub_link) {
@@ -429,6 +554,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             sub->sub_x = sub->pending_sub_x;
             sub->sub_y = sub->pending_sub_y;
             sub->sub_pos_dirty = false;
+            visual_change = true;
         }
     }
 
@@ -439,11 +565,18 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
 
     /* Handle wlr-layer-shell surface lifecycle */
     if (surf->layer_surface) {
+        if (surf->layer_surface->pending_dirty || !surf->layer_surface->configured ||
+            surf->layer_surface->mapped != surf->has_buffer) {
+            visual_change = true;
+        }
         swm_layer_surface_commit(surf->layer_surface);
     }
 
     /* Handle xdg_popup lifecycle */
     if (surf->popup) {
+        if (!surf->popup->configured || surf->popup->mapped != surf->has_buffer) {
+            visual_change = true;
+        }
         swm_popup_commit(surf->popup);
     }
 
@@ -451,15 +584,30 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     if (surf->view && surf->view->xdg_toplevel) {
         struct swm_view *view = surf->view;
         if (!view->configured) {
-            /* Initial commit without buffer: place in layout and send initial configure */
-            if (!view->column && !view->floating) {
-                swm_layout_add_view(&s->layout, view);
+            /* Initial commit without buffer: compute initial tile size without inserting into layout/focus (WS4) */
+            if (view->w <= 0.0 || view->h <= 0.0) {
+                double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+                double margin = swm_snap_px(s->layout.outer_margin, sc);
+                double usable_w = swm_snap_px(s->layout.viewport_w - s->layout.strut_left -
+                                              s->layout.strut_right - 2.0 * margin, sc);
+                double usable_h = swm_snap_px(s->layout.viewport_h - s->layout.strut_top -
+                                              s->layout.strut_bottom - 2.0 * margin, sc);
+                if (usable_w < 160.0) usable_w = 160.0;
+                if (usable_h < 100.0) usable_h = 100.0;
+                double frac = 0.5;
+                if (s->layout.width_preset_count > 1 && !s->layout.width_presets[1].is_px) {
+                    frac = s->layout.width_presets[1].value;
+                }
+                double init_w = swm_snap_px(usable_w * frac, sc);
+                if (init_w < 160.0) init_w = 160.0;
+                view->w = init_w;
+                view->h = usable_h;
             }
-            swm_layout_apply_view_rules(&s->layout, &s->config, view);
             view->configured = true;
             swm_view_configure(view);
         } else if (surf->has_buffer && !view->mapped) {
             view->mapped = true;
+            visual_change = true;
             fprintf(stderr, "[scrollwm] mapped view (%dx%d, app_id=%s, title=%s)\n",
                     surf->width, surf->height,
                     view->app_id ? view->app_id : "",
@@ -474,6 +622,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             swm_ipc_mark_dirty(s);
         } else if (!surf->has_buffer && view->mapped) {
             view->mapped = false;
+            visual_change = true;
             if (s->drag_view == view) {
                 s->drag_view = NULL;
                 s->drag_mode = SWM_DRAG_NONE;
@@ -485,7 +634,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
     }
 
-    swm_schedule_redraw(s);
+    if (visual_change) {
+        swm_schedule_redraw(s);
+    } else if (had_frame_cbs || !wl_list_empty(&surf->frame_cbs)) {
+        swm_schedule_frame_done_only(s);
+    }
 }
 
 static const struct wl_surface_interface surface_impl = {
@@ -658,10 +811,7 @@ static const struct wl_keyboard_interface keyboard_impl = {
 };
 
 static void keyboard_resource_destroy(struct wl_resource *res) {
-    struct swm_seat_client *sc = wl_resource_get_user_data(res);
-    if (sc && sc->keyboard == res) {
-        sc->keyboard = NULL;
-    }
+    wl_list_remove(wl_resource_get_link(res));
 }
 
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
@@ -678,10 +828,7 @@ static const struct wl_pointer_interface pointer_impl = {
 };
 
 static void pointer_resource_destroy(struct wl_resource *res) {
-    struct swm_seat_client *sc = wl_resource_get_user_data(res);
-    if (sc && sc->pointer == res) {
-        sc->pointer = NULL;
-    }
+    wl_list_remove(wl_resource_get_link(res));
 }
 
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -692,7 +839,10 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
         wl_client_post_no_memory(client);
         return;
     }
-    sc->pointer = ptr;
+    wl_list_init(wl_resource_get_link(ptr));
+    if (sc) {
+        wl_list_insert(&sc->pointers, wl_resource_get_link(ptr));
+    }
     wl_resource_set_implementation(ptr, &pointer_impl, sc, pointer_resource_destroy);
 }
 
@@ -708,7 +858,10 @@ static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource 
         wl_client_post_no_memory(client);
         return;
     }
-    sc->keyboard = kbd;
+    wl_list_init(wl_resource_get_link(kbd));
+    if (sc) {
+        wl_list_insert(&sc->keyboards, wl_resource_get_link(kbd));
+    }
     wl_resource_set_implementation(kbd, &keyboard_impl, sc, keyboard_resource_destroy);
 
     if (s && s->xkb_keymap_fd >= 0) {
@@ -718,13 +871,20 @@ static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource 
     if (wl_resource_get_version(kbd) >= 4) {
         wl_keyboard_send_repeat_info(kbd, 35, 250);
     }
-    /* If this client owns the currently focused view, deliver enter immediately */
-    if (s && s->keyboard_focus && s->keyboard_focus->surface &&
-        wl_resource_get_client(s->keyboard_focus->surface->resource) == client) {
+    /* If this client owns the currently focused surface, deliver enter immediately */
+    struct wl_resource *foc_res = NULL;
+    if (s) {
+        if (s->layer_kb_focus && s->layer_kb_focus->surface) {
+            foc_res = s->layer_kb_focus->surface->resource;
+        } else if (s->keyboard_focus && s->keyboard_focus->surface) {
+            foc_res = s->keyboard_focus->surface->resource;
+        }
+    }
+    if (foc_res && wl_resource_get_client(foc_res) == client) {
         struct wl_array keys;
         wl_array_init(&keys);
         uint32_t serial = wl_display_next_serial(s->display);
-        wl_keyboard_send_enter(kbd, serial, s->keyboard_focus->surface->resource, &keys);
+        wl_keyboard_send_enter(kbd, serial, foc_res, &keys);
         wl_keyboard_send_modifiers(kbd, serial, s->mods_depressed, s->mods_latched,
                                    s->mods_locked, s->mods_group);
         wl_array_release(&keys);
@@ -746,8 +906,17 @@ static const struct wl_seat_interface seat_impl = {
 static void seat_resource_destroy(struct wl_resource *res) {
     struct swm_seat_client *sc = wl_resource_get_user_data(res);
     if (!sc) return;
-    if (sc->keyboard) wl_resource_set_user_data(sc->keyboard, NULL);
-    if (sc->pointer) wl_resource_set_user_data(sc->pointer, NULL);
+    struct wl_resource *r, *tmp;
+    wl_resource_for_each_safe(r, tmp, &sc->keyboards) {
+        wl_resource_set_user_data(r, NULL);
+        wl_list_remove(wl_resource_get_link(r));
+        wl_list_init(wl_resource_get_link(r));
+    }
+    wl_resource_for_each_safe(r, tmp, &sc->pointers) {
+        wl_resource_set_user_data(r, NULL);
+        wl_list_remove(wl_resource_get_link(r));
+        wl_list_init(wl_resource_get_link(r));
+    }
     wl_list_remove(&sc->link);
     free(sc);
 }
@@ -767,6 +936,8 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
         return;
     }
     sc->seat = res;
+    wl_list_init(&sc->keyboards);
+    wl_list_init(&sc->pointers);
     wl_list_insert(&s->seat_clients, &sc->link);
     wl_resource_set_implementation(res, &seat_impl, sc, seat_resource_destroy);
 
@@ -794,10 +965,13 @@ static void send_kb_enter_surface(struct swm_server *s, struct wl_resource *surf
     wl_array_init(&keys);
     struct swm_seat_client *sc;
     wl_list_for_each(sc, &s->seat_clients, link) {
-        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
-            wl_keyboard_send_enter(sc->keyboard, serial, surf_res, &keys);
-            wl_keyboard_send_modifiers(sc->keyboard, serial, s->mods_depressed,
-                                       s->mods_latched, s->mods_locked, s->mods_group);
+        if (wl_resource_get_client(sc->seat) == c) {
+            struct wl_resource *kbd;
+            wl_resource_for_each(kbd, &sc->keyboards) {
+                wl_keyboard_send_enter(kbd, serial, surf_res, &keys);
+                wl_keyboard_send_modifiers(kbd, serial, s->mods_depressed,
+                                           s->mods_latched, s->mods_locked, s->mods_group);
+            }
         }
     }
     wl_array_release(&keys);
@@ -809,8 +983,11 @@ static void send_kb_leave_surface(struct swm_server *s, struct wl_resource *surf
     uint32_t serial = wl_display_next_serial(s->display);
     struct swm_seat_client *sc;
     wl_list_for_each(sc, &s->seat_clients, link) {
-        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
-            wl_keyboard_send_leave(sc->keyboard, serial, surf_res);
+        if (wl_resource_get_client(sc->seat) == c) {
+            struct wl_resource *kbd;
+            wl_resource_for_each(kbd, &sc->keyboards) {
+                wl_keyboard_send_leave(kbd, serial, surf_res);
+            }
         }
     }
 }
@@ -833,6 +1010,9 @@ void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_su
 }
 
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
+    if (view && !view->mapped) {
+        view = NULL;
+    }
     struct swm_view *prev = s->keyboard_focus;
     if (prev == view) {
         return;
@@ -862,8 +1042,11 @@ void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uin
     uint32_t serial = wl_display_next_serial(s->display);
     struct swm_seat_client *sc;
     wl_list_for_each(sc, &s->seat_clients, link) {
-        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
-            wl_keyboard_send_key(sc->keyboard, serial, time_ms, key, state);
+        if (wl_resource_get_client(sc->seat) == c) {
+            struct wl_resource *kbd;
+            wl_resource_for_each(kbd, &sc->keyboards) {
+                wl_keyboard_send_key(kbd, serial, time_ms, key, state);
+            }
         }
     }
 }
@@ -875,10 +1058,13 @@ void swm_seat_send_modifiers(struct swm_server *s) {
     uint32_t serial = wl_display_next_serial(s->display);
     struct swm_seat_client *sc;
     wl_list_for_each(sc, &s->seat_clients, link) {
-        if (wl_resource_get_client(sc->seat) == c && sc->keyboard) {
-            wl_keyboard_send_modifiers(sc->keyboard, serial,
-                                       s->mods_depressed, s->mods_latched,
-                                       s->mods_locked, s->mods_group);
+        if (wl_resource_get_client(sc->seat) == c) {
+            struct wl_resource *kbd;
+            wl_resource_for_each(kbd, &sc->keyboards) {
+                wl_keyboard_send_modifiers(kbd, serial,
+                                           s->mods_depressed, s->mods_latched,
+                                           s->mods_locked, s->mods_group);
+            }
         }
     }
 }
@@ -955,9 +1141,12 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
             uint32_t serial = wl_display_next_serial(s->display);
             struct swm_seat_client *sc;
             wl_list_for_each(sc, &s->seat_clients, link) {
-                if (wl_resource_get_client(sc->seat) == old_c && sc->pointer) {
-                    wl_pointer_send_leave(sc->pointer, serial, old_res);
-                    if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+                if (wl_resource_get_client(sc->seat) == old_c) {
+                    struct wl_resource *ptr;
+                    wl_resource_for_each(ptr, &sc->pointers) {
+                        wl_pointer_send_leave(ptr, serial, old_res);
+                        if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                    }
                 }
             }
         }
@@ -968,9 +1157,12 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
             wl_fixed_t fy = wl_fixed_from_double(sy);
             struct swm_seat_client *sc;
             wl_list_for_each(sc, &s->seat_clients, link) {
-                if (wl_resource_get_client(sc->seat) == new_c && sc->pointer) {
-                    wl_pointer_send_enter(sc->pointer, serial, new_res, fx, fy);
-                    if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+                if (wl_resource_get_client(sc->seat) == new_c) {
+                    struct wl_resource *ptr;
+                    wl_resource_for_each(ptr, &sc->pointers) {
+                        wl_pointer_send_enter(ptr, serial, new_res, fx, fy);
+                        if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                    }
                 }
             }
         }
@@ -983,9 +1175,12 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
         wl_fixed_t fy = wl_fixed_from_double(sy);
         struct swm_seat_client *sc;
         wl_list_for_each(sc, &s->seat_clients, link) {
-            if (wl_resource_get_client(sc->seat) == new_c && sc->pointer) {
-                wl_pointer_send_motion(sc->pointer, time_ms, fx, fy);
-                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            if (wl_resource_get_client(sc->seat) == new_c) {
+                struct wl_resource *ptr;
+                wl_resource_for_each(ptr, &sc->pointers) {
+                    wl_pointer_send_motion(ptr, time_ms, fx, fy);
+                    if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                }
             }
         }
     }
@@ -1039,9 +1234,12 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         uint32_t serial = wl_display_next_serial(s->display);
         struct swm_seat_client *sc;
         wl_list_for_each(sc, &s->seat_clients, link) {
-            if (wl_resource_get_client(sc->seat) == ptr_c && sc->pointer) {
-                wl_pointer_send_button(sc->pointer, serial, time_ms, button, state);
-                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            if (wl_resource_get_client(sc->seat) == ptr_c) {
+                struct wl_resource *ptr;
+                wl_resource_for_each(ptr, &sc->pointers) {
+                    wl_pointer_send_button(ptr, serial, time_ms, button, state);
+                    if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                }
             }
         }
     }
@@ -1055,9 +1253,12 @@ void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms,
         wl_fixed_t fv = wl_fixed_from_double(value);
         struct swm_seat_client *sc;
         wl_list_for_each(sc, &s->seat_clients, link) {
-            if (wl_resource_get_client(sc->seat) == ptr_c && sc->pointer) {
-                wl_pointer_send_axis(sc->pointer, time_ms, axis, fv);
-                if (wl_resource_get_version(sc->pointer) >= 5) wl_pointer_send_frame(sc->pointer);
+            if (wl_resource_get_client(sc->seat) == ptr_c) {
+                struct wl_resource *ptr;
+                wl_resource_for_each(ptr, &sc->pointers) {
+                    wl_pointer_send_axis(ptr, time_ms, axis, fv);
+                    if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                }
             }
         }
     }

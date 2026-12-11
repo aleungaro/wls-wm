@@ -78,6 +78,8 @@ struct swm_dmabuf {
     uint32_t drm_fb_id;
     int drm_fd;
     bool drm_scanout_failed;
+    int scanout_refs;
+    bool release_pending;
 };
 
 /* ---------- Wayland Surface ---------- */
@@ -97,6 +99,9 @@ struct swm_surface {
     struct wl_listener pending_buf_destroy;
     bool has_pending_buffer;
     bool pending_damaged;
+    int32_t pending_dmg_x1, pending_dmg_y1, pending_dmg_x2, pending_dmg_y2;
+    bool pending_dmg_has_rect;
+    bool pending_dmg_full;
     struct wl_list pending_frame_cbs;
 
     /* Committed current state */
@@ -295,6 +300,7 @@ struct swm_layout {
     /* Floating & sticky PiP windows (z-ordered front-to-back, head = topmost) */
     struct wl_list floating_views;
     struct swm_view *focused_floating;
+    struct swm_view *cached_fullscreen_view;
 
     /* Exclusive struts reserved by wlr-layer-shell shelves */
     double strut_top;
@@ -405,6 +411,7 @@ struct swm_backend {
     const struct swm_backend_ops *ops;
     struct swm_server *server;
     bool is_drm;
+    bool present_deferred;
 };
 
 /* ---------- Config & Keybindings ---------- */
@@ -558,8 +565,8 @@ const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg
 
 struct swm_seat_client {
     struct wl_resource *seat;
-    struct wl_resource *keyboard;
-    struct wl_resource *pointer;
+    struct wl_list keyboards;
+    struct wl_list pointers;
     struct wl_list link;
 };
 
@@ -638,6 +645,8 @@ struct swm_server {
     /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
     bool needs_redraw;
+    bool frame_done_pending;
+    bool animating;
     bool configure_pending;
     bool host_frame_pending;
     uint64_t last_frame_ns;
@@ -718,7 +727,9 @@ int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
                                 uint64_t *out_mods, int max_mods);
 bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
                        const void *pixels, uint32_t width, uint32_t height,
-                       uint32_t stride, uint32_t shm_format);
+                       uint32_t stride, uint32_t shm_format,
+                       int32_t dmg_x, int32_t dmg_y, int32_t dmg_w, int32_t dmg_h,
+                       bool full_damage);
 bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
                           struct swm_dmabuf *dma);
 bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
@@ -741,6 +752,7 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
 
 /* main.c */
 void swm_schedule_redraw(struct swm_server *s);
+void swm_schedule_frame_done_only(struct swm_server *s);
 void swm_on_host_frame_done(struct swm_server *s);
 void swm_spawn_cmd(struct swm_server *s, const char *cmd);
 

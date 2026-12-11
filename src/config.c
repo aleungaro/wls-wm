@@ -70,7 +70,7 @@ static const char *DEFAULT_CONFIG_TEXT =
     "edge = top-left, toggle-overview\n"
     "\n"
     "# Startup applications\n"
-    "exec = /home/ungaro/Projects/scrolltb/build/scrolltb\n"
+    "# exec = scrolltb\n"
     "\n"
     "# Keybindings\n"
     "bind = Mod+Return,         spawn niri-term\n"
@@ -851,6 +851,7 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
 
 bool swm_config_reload(struct swm_config *cfg) {
     if (!cfg->path) {
+        swm_config_free(cfg);
         return swm_config_load_auto(cfg, NULL);
     }
     char *saved_path = strdup(cfg->path);

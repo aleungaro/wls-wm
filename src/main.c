@@ -83,6 +83,28 @@ static int on_signal(int sig, void *data) {
     return 0;
 }
 
+static void deliver_frame_done_callbacks(struct swm_server *s, uint64_t now) {
+    uint32_t now_ms = (uint32_t)(now / 1000000ULL);
+    struct swm_surface *surf;
+    wl_list_for_each(surf, &s->surfaces, link) {
+        /* Walk subsurface hierarchy to root surface for visibility throttling (GP5) */
+        const struct swm_surface *root = surf;
+        for (int depth = 0; root->parent && depth < 16; depth++) {
+            root = root->parent;
+        }
+        bool visible = true;
+        if (root->view) {
+            visible = swm_layout_is_view_visible(&s->layout, root->view);
+        } else if (root->popup && root->popup->parent_view) {
+            visible = swm_layout_is_view_visible(&s->layout, root->popup->parent_view);
+        }
+        if (visible || (now - surf->last_frame_done_ns) >= 500000000ULL) {
+            surf->last_frame_done_ns = now;
+            swm_surface_send_frame_done(surf, now_ms);
+        }
+    }
+}
+
 static void render_and_pace(struct swm_server *s) {
     if (!s->running) {
         return;
@@ -96,6 +118,7 @@ static void render_and_pace(struct swm_server *s) {
 
     int next_ms = 0;
     bool animating = swm_layout_tick(&s->layout, dt, now, &next_ms);
+    s->animating = animating;
 
     if (s->needs_redraw || animating) {
         s->needs_redraw = false;
@@ -113,36 +136,39 @@ static void render_and_pace(struct swm_server *s) {
             presented = swm_vk_render_frame(s->vk, s);
         }
         if (!presented) {
-            s->host_frame_pending = false;
             s->needs_redraw = true;
+            if (!s->backend || !s->backend->present_deferred) {
+                s->host_frame_pending = false;
+            }
         }
         if (s->backend && s->backend->ops->request_frame) {
             s->backend->ops->request_frame(s->backend);
         }
 
-        /* Notify visible surfaces immediately; throttle occluded off-screen columns to 2 Hz */
-        uint32_t now_ms = (uint32_t)(now / 1000000ULL);
-        struct swm_surface *surf;
-        wl_list_for_each(surf, &s->surfaces, link) {
-            bool visible = true;
-            if (surf->view) {
-                visible = swm_layout_is_view_visible(&s->layout, surf->view);
-            }
-            if (visible || (now - surf->last_frame_done_ns) >= 500000000ULL) {
-                surf->last_frame_done_ns = now;
-                swm_surface_send_frame_done(surf, now_ms);
-            }
+        /* Only send frame_done when a frame was actually presented (GP4) */
+        if (presented) {
+            s->frame_done_pending = false;
+            deliver_frame_done_callbacks(s, now);
         }
+    } else if (s->frame_done_pending) {
+        /* Frame-callback-only commit: deliver frame_done without GPU recomposite (GP6) */
+        s->frame_done_pending = false;
+        deliver_frame_done_callbacks(s, now);
     }
 
     /*
      * Host VBlank-aligned pacing:
+     * - When DRM backend deferred presentation (inactive seat or pending page flip),
+     *   do NOT 1 kHz busy-poll; on_page_flip / on_seat_enable will wake us (GP4).
      * - If animating & host frame callback is pending, let host VBlank wake us cleanly
      *   (plus a generous 32ms fallback only if host minimizes/occludes our nested window).
      * - If holding minimap (next_ms > 16), sleep exact hold duration (0 GPU frames!).
      * - When completely idle, disarm timer completely (0 CPU wakeups!).
      */
-    if (s->needs_redraw) {
+    if (s->backend && s->backend->present_deferred) {
+        wl_event_source_timer_update(s->frame_timer, 0);
+        s->last_frame_ns = 0;
+    } else if (s->needs_redraw) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
     } else if (animating) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : next_ms);
@@ -163,10 +189,11 @@ static int on_frame_timer(void *data) {
 void swm_on_host_frame_done(struct swm_server *s) {
     if (!s || !s->running) return;
     s->host_frame_pending = false;
-    bool anim_pending = s->layout.cam_y.active || s->layout.overview_zoom.active ||
+    bool anim_pending = s->animating ||
+                        s->layout.cam_y.active || s->layout.overview_zoom.active ||
                         (s->layout.active_ws && s->layout.active_ws->cam_x.active) ||
                         s->layout.minimap_alpha > 0.0;
-    if (s->needs_redraw || anim_pending) {
+    if (s->needs_redraw || anim_pending || s->frame_done_pending) {
         render_and_pace(s);
     }
 }
@@ -175,8 +202,25 @@ void swm_schedule_redraw(struct swm_server *s) {
     if (!s || !s->frame_timer) return;
     if (!s->needs_redraw) {
         s->needs_redraw = true;
+        if (s->backend && s->backend->present_deferred) {
+            return;
+        }
         /* If waiting for host VBlank, arm a 32ms fallback so redraws can never stall */
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+    }
+}
+
+void swm_schedule_frame_done_only(struct swm_server *s) {
+    if (!s || !s->frame_timer) return;
+    if (!s->needs_redraw && !s->frame_done_pending) {
+        s->frame_done_pending = true;
+        if (s->backend && s->backend->present_deferred) {
+            return;
+        }
+        int hz = s->config.output_hz > 0 ? s->config.output_hz : 60;
+        int delay_ms = 1000 / hz;
+        if (delay_ms < 4) delay_ms = 4;
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : delay_ms);
     }
 }
 
@@ -186,8 +230,11 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     if (pid != 0) {
         return;
     }
-    /* Detach child into its own session and restore default signal dispositions */
+    /* Detach child into its own session, unblock signals (SS1), restore defaults */
     setsid();
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigprocmask(SIG_SETMASK, &mask, NULL);
     signal(SIGPIPE, SIG_DFL);
     signal(SIGCHLD, SIG_DFL);
 

@@ -19,7 +19,10 @@ static void dmabuf_buffer_resource_destroy(struct wl_resource *res) {
     struct swm_dmabuf *dma = wl_resource_get_user_data(res);
     if (!dma) return;
     if (dma->drm_fb_id != 0 && dma->drm_fd >= 0) {
-        drmModeRmFB(dma->drm_fd, dma->drm_fb_id);
+        if (dma->scanout_refs == 0) {
+            drmModeRmFB(dma->drm_fd, dma->drm_fb_id);
+        }
+        /* When scanout_refs > 0, drm_backend retains fb_id and calls drmModeRmFB on page flip (SS3) */
         dma->drm_fb_id = 0;
     }
     if (dma->vk_tex && dma->server && dma->server->vk) {

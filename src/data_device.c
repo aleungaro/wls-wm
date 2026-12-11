@@ -147,8 +147,14 @@ static void source_resource_destroy(struct wl_resource *res) {
     struct swm_server *s = src->server;
     if (s && s->selection_source == src) {
         s->selection_source = NULL;
-        if (s->keyboard_focus && s->keyboard_focus->surface) {
-            swm_data_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
+        struct wl_resource *kb_res = NULL;
+        if (s->layer_kb_focus && s->layer_kb_focus->surface) {
+            kb_res = s->layer_kb_focus->surface->resource;
+        } else if (s->keyboard_focus && s->keyboard_focus->surface) {
+            kb_res = s->keyboard_focus->surface->resource;
+        }
+        if (kb_res) {
+            swm_data_send_selection(s, wl_resource_get_client(kb_res));
         }
     }
 
@@ -291,9 +297,8 @@ static void mgr_get_data_device(struct wl_client *client, struct wl_resource *re
     wl_list_insert(&s->data_devices, &dd->link);
     wl_resource_set_implementation(dres, &data_device_impl, dd, device_resource_destroy);
 
-    /* If this client currently holds keyboard focus, deliver active clipboard selection */
-    if (s->keyboard_focus && s->keyboard_focus->surface &&
-        wl_resource_get_client(s->keyboard_focus->surface->resource) == client) {
+    /* If this client currently holds keyboard focus, deliver active clipboard selection (WS9) */
+    if (client_has_seat_focus(s, client)) {
         send_selection_to_device(dd, s->selection_source);
     }
 }

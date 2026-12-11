@@ -44,6 +44,32 @@ static void reindex_workspaces(struct swm_layout *l) {
     }
 }
 
+static void update_fullscreen_cache(struct swm_layout *l) {
+    if (!l) return;
+    struct swm_view *found = NULL;
+    struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (fv->fullscreen && (fv->sticky || fv->float_ws == l->active_ws)) {
+            found = fv;
+            break;
+        }
+    }
+    if (!found && l->active_ws) {
+        struct swm_column *col;
+        wl_list_for_each(col, &l->active_ws->columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (v->fullscreen) {
+                    found = v;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    l->cached_fullscreen_view = found;
+}
+
 static void maintain_dynamic_workspaces(struct swm_layout *l) {
     struct swm_workspace *ws, *tmp;
     wl_list_for_each_safe(ws, tmp, &l->workspaces, link) {
@@ -65,6 +91,7 @@ static void maintain_dynamic_workspaces(struct swm_layout *l) {
     }
 
     reindex_workspaces(l);
+    update_fullscreen_cache(l);
 }
 
 void swm_layout_init(struct swm_layout *l, double vw, double vh, double scale) {
@@ -73,6 +100,7 @@ void swm_layout_init(struct swm_layout *l, double vw, double vh, double scale) {
     l->workspace_count = 0;
     l->active_ws = NULL;
     l->focused_floating = NULL;
+    l->cached_fullscreen_view = NULL;
 
     l->strut_top = 0.0;
     l->strut_bottom = 0.0;
@@ -135,6 +163,7 @@ void swm_layout_finish(struct swm_layout *l) {
     }
     l->workspace_count = 0;
     l->active_ws = NULL;
+    l->cached_fullscreen_view = NULL;
 }
 
 void swm_layout_apply_config(struct swm_layout *l, const struct swm_config *cfg) {
@@ -242,6 +271,7 @@ void swm_layout_recompute(struct swm_layout *l) {
     wl_list_for_each(ws, &l->workspaces, link) {
         recompute_workspace(l, ws);
     }
+    update_fullscreen_cache(l);
 
     /* Keep floating/sticky windows inside viewport bounds after resizes/strut changes */
     double s = l->scale;
@@ -833,22 +863,7 @@ void swm_layout_cycle_width(struct swm_layout *l) {
 
 struct swm_view *swm_layout_fullscreen_view(const struct swm_layout *l) {
     if (!l) return NULL;
-    struct swm_view *fv;
-    wl_list_for_each(fv, &l->floating_views, link) {
-        if (fv->fullscreen && (fv->sticky || fv->float_ws == l->active_ws)) {
-            return fv;
-        }
-    }
-    if (l->active_ws) {
-        struct swm_column *col;
-        wl_list_for_each(col, &l->active_ws->columns, link) {
-            struct swm_view *v;
-            wl_list_for_each(v, &col->views, link) {
-                if (v->fullscreen) return v;
-            }
-        }
-    }
-    return NULL;
+    return l->cached_fullscreen_view;
 }
 
 void swm_layout_set_fullscreen(struct swm_layout *l, struct swm_view *view, bool fullscreen) {

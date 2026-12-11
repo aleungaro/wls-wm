@@ -295,8 +295,8 @@ static void test_config_parser(void) {
     assert(cfg.bind_count == 29);
     assert(cfg.edge_bind_count == 1);
     assert(cfg.rule_count == 2);
-    assert(cfg.autostart_count == 1);
-    assert(strstr(cfg.autostart[0], "scrolltb") != NULL);
+    /* SS5: default bootstrap config must not autostart a hardcoded user path */
+    assert(cfg.autostart_count == 0);
     assert(cfg.binds[0].arg && strcmp(cfg.binds[0].arg, "niri-term") == 0);
 
     unlink(xdg_file);
@@ -719,6 +719,68 @@ static void test_v061_audit_regressions(void) {
     printf("[PASS] v0.6.1 audit regressions (S4 role guard, S6 IPC JSON title cap)\n");
 }
 
+static void test_v062_audit_regressions(void) {
+    /* SS11: swm_config_reload with cfg.path == NULL must not leak under ASan/LSan */
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(cfg.path == NULL);
+    unsetenv("SCROLLWM_CONFIG");
+    unsetenv("XDG_CONFIG_HOME");
+    setenv("HOME", "/nonexistent_scrollwm_home_test", 1);
+    assert(swm_config_reload(&cfg));
+    assert(swm_config_reload(&cfg));
+    assert(cfg.autostart_count == 0);
+    swm_config_free(&cfg);
+
+    /* GP13: cached fullscreen_view tracks set/unset, workspace switch, and view removal */
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+    struct swm_view v1 = { .mapped = true };
+    struct swm_view v2 = { .mapped = true };
+    swm_layout_add_view(&l, &v1);
+    assert(swm_layout_fullscreen_view(&l) == NULL);
+
+    swm_layout_set_fullscreen(&l, &v1, true);
+    assert(swm_layout_fullscreen_view(&l) == &v1);
+    assert(swm_layout_is_view_visible(&l, &v1));
+
+    /* Switch to workspace 1: ws 0's tiled fullscreen view must not bleed into ws 1 */
+    swm_layout_switch_workspace(&l, 1);
+    assert(swm_layout_fullscreen_view(&l) == NULL);
+    swm_layout_add_view(&l, &v2);
+    assert(swm_layout_is_view_visible(&l, &v2));
+
+    /* Switch back to workspace 0: cached fullscreen_view restores to v1 */
+    swm_layout_switch_workspace(&l, -1);
+    assert(swm_layout_fullscreen_view(&l) == &v1);
+
+    /* Removing fullscreen view clears cache immediately */
+    swm_layout_remove_view(&l, &v1);
+    assert(swm_layout_fullscreen_view(&l) == NULL);
+
+    /* GP16: inactive workspace cam_x spring keeps swm_layout_tick reporting animating=true */
+    swm_spring_snap(&l.cam_y, 0.0);
+    swm_spring_snap(&l.overview_zoom, 1.0);
+    l.minimap_alpha = 0.0;
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l.workspaces, link) {
+        swm_spring_snap(&ws->cam_x, 0.0);
+    }
+    struct swm_workspace *inactive_ws = wl_container_of(l.workspaces.prev, inactive_ws, link);
+    if (inactive_ws == l.active_ws && l.workspace_count > 1) {
+        inactive_ws = wl_container_of(l.workspaces.next, inactive_ws, link);
+    }
+    swm_spring_set_target(&inactive_ws->cam_x, 300.0);
+    int next_ms = 0;
+    bool anim = swm_layout_tick(&l, 1.0 / 60.0, swm_now_ns(), &next_ms);
+    assert(anim);
+    assert(next_ms > 0);
+
+    swm_layout_remove_view(&l, &v2);
+    swm_layout_finish(&l);
+    printf("[PASS] v0.6.2 audit regressions (SS5, SS11 reload leak, GP13 fs cache, GP16 anim)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -733,7 +795,8 @@ int main(void) {
     test_v05_ipc_socket_and_json();
     test_v06_csd_pointer_geometry_offset();
     test_v061_audit_regressions();
+    test_v062_audit_regressions();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.6.1 tests passed!\n");
+    printf("All scrollwm v0.6.2 tests passed!\n");
     return 0;
 }
