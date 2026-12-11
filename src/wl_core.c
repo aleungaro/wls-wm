@@ -574,10 +574,6 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     }
 
     /* Handle wlr-layer-shell surface lifecycle */
-    if (surf->lock_surface) {
-        swm_lock_surface_on_wl_destroy(surf->lock_surface);
-        surf->lock_surface = NULL;
-    }
     if (surf->layer_surface) {
         if (surf->layer_surface->pending_dirty || !surf->layer_surface->configured ||
             surf->layer_surface->mapped != surf->has_buffer) {
@@ -1271,25 +1267,7 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         return;
     }
     if (s->layout.overview_active) {
-        if (s->session_lock_active) {
-        struct wl_resource *ptr_res = active_ptr_surface_res(s);
-        if (ptr_res) {
-            struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
-            uint32_t serial = wl_display_next_serial(s->display);
-            struct swm_seat_client *sc;
-            wl_list_for_each(sc, &s->seat_clients, link) {
-                if (wl_resource_get_client(sc->seat) == ptr_c) {
-                    struct wl_resource *ptr;
-                    wl_resource_for_each(ptr, &sc->pointers) {
-                        wl_pointer_send_button(ptr, serial, time_ms, button, state);
-                        if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
-                    }
-                }
-            }
-        }
-        return;
-    }
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             if (s->pointer_focus) {
                 swm_layout_focus_view(&s->layout, s->pointer_focus);
                 swm_seat_set_keyboard_focus(s, s->pointer_focus);
