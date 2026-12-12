@@ -1120,6 +1120,72 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
 
 /* ---------- Init / Resize / Destroy ---------- */
 
+static int score_device_type(VkPhysicalDeviceType type, bool prefer_dgpu) {
+    switch (type) {
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return prefer_dgpu ? 300 : 400;
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return prefer_dgpu ? 500 : 300;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return 200;
+    case VK_PHYSICAL_DEVICE_TYPE_OTHER:          return 100;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU:            return 50;
+    default:                                     return 10;
+    }
+}
+
+static void pick_physical_device(struct swm_vk *vk, bool is_drm) {
+    uint32_t dev_cnt = 0;
+    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, NULL);
+    if (dev_cnt == 0) return;
+
+    VkPhysicalDevice *devs = calloc(dev_cnt, sizeof(*devs));
+    if (!devs) return;
+    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, devs);
+
+    bool prefer_dgpu = getenv("SWM_VK_PREFER_DGPU") != NULL;
+    int best_score = -1;
+    vk->gfx_family = UINT32_MAX;
+
+    for (uint32_t i = 0; i < dev_cnt; i++) {
+        if (is_drm &&
+            (!has_device_ext(devs[i], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
+             !has_device_ext(devs[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))) {
+            continue;
+        }
+        uint32_t qcnt = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, NULL);
+        if (qcnt == 0) continue;
+        VkQueueFamilyProperties *qprops = calloc(qcnt, sizeof(*qprops));
+        if (!qprops) continue;
+        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, qprops);
+
+        uint32_t chosen_q = UINT32_MAX;
+        for (uint32_t q = 0; q < qcnt; q++) {
+            if (!(qprops[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            if (!is_drm) {
+                VkBool32 present = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(devs[i], q, vk->surface, &present);
+                if (!present) continue;
+            }
+            chosen_q = q;
+            break;
+        }
+        free(qprops);
+        if (chosen_q == UINT32_MAX) continue;
+
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        int score = score_device_type(p.deviceType, prefer_dgpu);
+        if (has_device_ext(devs[i], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+            score += 10;
+        }
+        if (score > best_score) {
+            best_score = score;
+            vk->phys_dev = devs[i];
+            vk->gfx_family = chosen_q;
+        }
+    }
+    free(devs);
+}
+
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
                                      uint32_t width, uint32_t height) {
     struct swm_vk *vk = calloc(1, sizeof(*vk));
@@ -1165,35 +1231,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         return NULL;
     }
 
-    uint32_t dev_cnt = 0;
-    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, NULL);
-    if (dev_cnt == 0) {
-        fprintf(stderr, "[vk] no Vulkan physical devices found\n");
-        swm_vk_destroy(vk);
-        return NULL;
-    }
-    VkPhysicalDevice *devs = calloc(dev_cnt, sizeof(*devs));
-    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, devs);
-
-    vk->gfx_family = UINT32_MAX;
-    for (uint32_t i = 0; i < dev_cnt; i++) {
-        uint32_t qcnt = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, NULL);
-        VkQueueFamilyProperties *qprops = calloc(qcnt, sizeof(*qprops));
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, qprops);
-        for (uint32_t q = 0; q < qcnt; q++) {
-            VkBool32 present = VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(devs[i], q, vk->surface, &present);
-            if ((qprops[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
-                vk->phys_dev = devs[i];
-                vk->gfx_family = q;
-                break;
-            }
-        }
-        free(qprops);
-        if (vk->phys_dev != VK_NULL_HANDLE) break;
-    }
-    free(devs);
+    pick_physical_device(vk, false);
 
     if (!vk->phys_dev) {
         fprintf(stderr, "[vk] no suitable graphics+present queue found\n");
@@ -1375,37 +1413,7 @@ struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_
         return NULL;
     }
 
-    uint32_t dev_cnt = 0;
-    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, NULL);
-    if (dev_cnt == 0) {
-        fprintf(stderr, "[vk-drm] no Vulkan physical devices found\n");
-        swm_vk_destroy(vk);
-        return NULL;
-    }
-    VkPhysicalDevice *devs = calloc(dev_cnt, sizeof(*devs));
-    vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, devs);
-
-    vk->gfx_family = UINT32_MAX;
-    for (uint32_t i = 0; i < dev_cnt; i++) {
-        if (!has_device_ext(devs[i], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
-            !has_device_ext(devs[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
-            continue;
-        }
-        uint32_t qcnt = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, NULL);
-        VkQueueFamilyProperties *qprops = calloc(qcnt, sizeof(*qprops));
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcnt, qprops);
-        for (uint32_t q = 0; q < qcnt; q++) {
-            if (qprops[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-                vk->phys_dev = devs[i];
-                vk->gfx_family = q;
-                break;
-            }
-        }
-        free(qprops);
-        if (vk->phys_dev != VK_NULL_HANDLE) break;
-    }
-    free(devs);
+    pick_physical_device(vk, true);
 
     if (!vk->phys_dev) {
         fprintf(stderr, "[vk-drm] no Vulkan GPU with DMA-BUF external memory found\n");
