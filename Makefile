@@ -22,7 +22,11 @@ PROTO_SRCS := \
 	$(BUILD)/fractional-scale-v1-protocol.c \
 	$(BUILD)/viewporter-protocol.c \
 	$(BUILD)/ext-idle-notify-v1-protocol.c \
-	$(BUILD)/ext-session-lock-v1-protocol.c
+	$(BUILD)/ext-session-lock-v1-protocol.c \
+	$(BUILD)/idle-inhibit-unstable-v1-protocol.c \
+	$(BUILD)/cursor-shape-v1-protocol.c \
+	$(BUILD)/xdg-activation-v1-protocol.c \
+	$(BUILD)/primary-selection-unstable-v1-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -33,7 +37,11 @@ PROTO_HDRS := \
 	$(BUILD)/fractional-scale-v1-server-protocol.h \
 	$(BUILD)/viewporter-server-protocol.h \
 	$(BUILD)/ext-idle-notify-v1-server-protocol.h \
-	$(BUILD)/ext-session-lock-v1-server-protocol.h
+	$(BUILD)/ext-session-lock-v1-server-protocol.h \
+	$(BUILD)/idle-inhibit-unstable-v1-server-protocol.h \
+	$(BUILD)/cursor-shape-v1-server-protocol.h \
+	$(BUILD)/xdg-activation-v1-server-protocol.h \
+	$(BUILD)/primary-selection-unstable-v1-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -120,6 +128,30 @@ $(BUILD)/ext-session-lock-v1-server-protocol.h: $(PROTO)/ext-session-lock-v1.xml
 	$(SCANNER) server-header $< $@
 
 $(BUILD)/ext-session-lock-v1-protocol.c: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/idle-inhibit-unstable-v1-server-protocol.h: $(PROTO)/idle-inhibit-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/idle-inhibit-unstable-v1-protocol.c: $(PROTO)/idle-inhibit-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/cursor-shape-v1-server-protocol.h: $(PROTO)/cursor-shape-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/cursor-shape-v1-protocol.c: $(PROTO)/cursor-shape-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/xdg-activation-v1-server-protocol.h: $(PROTO)/xdg-activation-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/xdg-activation-v1-protocol.c: $(PROTO)/xdg-activation-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/primary-selection-unstable-v1-server-protocol.h: $(PROTO)/primary-selection-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/primary-selection-unstable-v1-protocol.c: $(PROTO)/primary-selection-unstable-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
 # --- GLSL -> SPIR-V -> embedded C header ---

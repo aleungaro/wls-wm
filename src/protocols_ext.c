@@ -3,10 +3,23 @@
 #include "viewporter-server-protocol.h"
 #include "ext-idle-notify-v1-server-protocol.h"
 #include "ext-session-lock-v1-server-protocol.h"
+#include "idle-inhibit-unstable-v1-server-protocol.h"
+#include "cursor-shape-v1-server-protocol.h"
+#include "xdg-activation-v1-server-protocol.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Minimal interface symbol required by cursor-shape-v1-protocol.c for get_tablet_tool_v2 */
+const struct wl_interface zwp_tablet_tool_v2_interface = {
+    "zwp_tablet_tool_v2", 1, 0, NULL, 0, NULL,
+};
 
 /* ---------- wp_fractional_scale_v1 ---------- */
 
@@ -194,6 +207,12 @@ static int idle_timer_ms(uint32_t timeout_ms) {
 static int on_idle_timeout(void *data) {
     struct swm_idle_notif *n = data;
     if (!n || !n->resource) return 0;
+    if (swm_idle_is_inhibited(n->server)) {
+        if (n->timer) {
+            wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+        }
+        return 0;
+    }
     if (!n->is_idled) {
         n->is_idled = true;
         ext_idle_notification_v1_send_idled(n->resource);
@@ -390,6 +409,7 @@ static void lock_release_server(struct swm_server *s, struct wl_resource *lock_r
     s->session_lock_active = false;
     s->session_lock_res = NULL;
     swm_seat_sync_lock_focus(s, false);
+    swm_configure_all_views(s);
     swm_schedule_redraw(s);
 }
 
@@ -491,6 +511,7 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
     s->drag_mode = SWM_DRAG_NONE;
     swm_popups_dismiss_all(s);
     swm_seat_sync_lock_focus(s, true);
+    swm_configure_all_views(s);
     swm_schedule_redraw(s);
 
     wl_resource_set_implementation(lr, &session_lock_impl, s, lock_resource_destroy);
@@ -513,8 +534,401 @@ static void bind_session_lock(struct wl_client *client, void *data,
     wl_resource_set_implementation(res, &lock_mgr_impl, data, NULL);
 }
 
+/* ---------- zwp_idle_inhibit_manager_v1 ---------- */
+
+#define SWM_MAX_IDLE_INHIBITORS 64
+
+struct swm_idle_inhibitor {
+    struct swm_server *server;
+    struct swm_surface *surface;
+    struct wl_resource *resource;
+    struct wl_listener surface_destroy;
+    struct wl_list link;
+};
+
+static void on_inhibitor_surface_destroy(struct wl_listener *listener, void *data) {
+    struct swm_idle_inhibitor *inh = wl_container_of(listener, inh, surface_destroy);
+    (void)data;
+    wl_list_remove(&inh->surface_destroy.link);
+    wl_list_init(&inh->surface_destroy.link);
+    inh->surface = NULL;
+}
+
+static void inhibitor_resource_destroy(struct wl_resource *res) {
+    struct swm_idle_inhibitor *inh = wl_resource_get_user_data(res);
+    if (!inh) return;
+    wl_list_remove(&inh->surface_destroy.link);
+    wl_list_remove(&inh->link);
+    free(inh);
+}
+
+static void inhibitor_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwp_idle_inhibitor_v1_interface idle_inhibitor_impl = {
+    .destroy = inhibitor_destroy,
+};
+
+static void idle_inhibit_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void idle_inhibit_create(struct wl_client *client, struct wl_resource *res,
+                                uint32_t id, struct wl_resource *surface_res) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct swm_surface *surf = wl_resource_get_user_data(surface_res);
+    if (!s || !surf) return;
+
+    int count = 0;
+    struct swm_idle_inhibitor *it;
+    wl_list_for_each(it, &s->idle_inhibitors, link) count++;
+    if (count >= SWM_MAX_IDLE_INHIBITORS) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    struct wl_resource *ir = wl_resource_create(client, &zwp_idle_inhibitor_v1_interface, 1, id);
+    if (!ir) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_idle_inhibitor *inh = calloc(1, sizeof(*inh));
+    if (!inh) {
+        wl_resource_destroy(ir);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    inh->server = s;
+    inh->surface = surf;
+    inh->resource = ir;
+    inh->surface_destroy.notify = on_inhibitor_surface_destroy;
+    wl_resource_add_destroy_listener(surface_res, &inh->surface_destroy);
+    wl_list_insert(&s->idle_inhibitors, &inh->link);
+    wl_resource_set_implementation(ir, &idle_inhibitor_impl, inh, inhibitor_resource_destroy);
+}
+
+static const struct zwp_idle_inhibit_manager_v1_interface idle_inhibit_mgr_impl = {
+    .destroy = idle_inhibit_mgr_destroy,
+    .create_inhibitor = idle_inhibit_create,
+};
+
+static void bind_idle_inhibit(struct wl_client *client, void *data,
+                              uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &zwp_idle_inhibit_manager_v1_interface, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &idle_inhibit_mgr_impl, data, NULL);
+}
+
+bool swm_idle_is_inhibited(const struct swm_server *s) {
+    if (!s || s->session_lock_active) return false;
+    struct swm_idle_inhibitor *inh;
+    wl_list_for_each(inh, &s->idle_inhibitors, link) {
+        struct swm_surface *surf = inh->surface;
+        if (!surf) continue;
+        if (surf->view && surf->view->mapped) {
+            const struct swm_view *v = surf->view;
+            if (v->sticky) return true;
+            if (v->floating) {
+                if (!v->float_ws || v->float_ws == s->layout.active_ws) return true;
+            } else if (v->column && v->column->ws == s->layout.active_ws) {
+                return true;
+            }
+        }
+        if (surf->layer_surface && surf->layer_surface->mapped) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---------- wp_cursor_shape_v1 ---------- */
+
+static void cursor_shape_dev_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void cursor_shape_dev_set_shape(struct wl_client *c, struct wl_resource *r,
+                                       uint32_t serial, uint32_t shape) {
+    (void)c; (void)serial;
+    if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT ||
+        shape > WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT) {
+        wl_resource_post_error(r, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
+                               "invalid cursor shape %u", shape);
+        return;
+    }
+    /* scrollwm renders a unified crisp hardware/overlay pointer; accept valid shapes cleanly */
+}
+
+static const struct wp_cursor_shape_device_v1_interface cursor_shape_dev_impl = {
+    .destroy = cursor_shape_dev_destroy,
+    .set_shape = cursor_shape_dev_set_shape,
+};
+
+static void cursor_shape_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void cursor_shape_mgr_get_pointer(struct wl_client *client, struct wl_resource *res,
+                                         uint32_t id, struct wl_resource *pointer) {
+    (void)res; (void)pointer;
+    struct wl_resource *dr = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
+    if (!dr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, NULL, NULL);
+}
+
+static void cursor_shape_mgr_get_tablet(struct wl_client *client, struct wl_resource *res,
+                                        uint32_t id, struct wl_resource *tablet_tool) {
+    (void)res; (void)tablet_tool;
+    struct wl_resource *dr = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
+    if (!dr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, NULL, NULL);
+}
+
+static const struct wp_cursor_shape_manager_v1_interface cursor_shape_mgr_impl = {
+    .destroy = cursor_shape_mgr_destroy,
+    .get_pointer = cursor_shape_mgr_get_pointer,
+    .get_tablet_tool_v2 = cursor_shape_mgr_get_tablet,
+};
+
+static void bind_cursor_shape(struct wl_client *client, void *data,
+                              uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &cursor_shape_mgr_impl, data, NULL);
+}
+
+/* ---------- xdg_activation_v1 ---------- */
+
+#define SWM_MAX_ACTIVATION_TOKENS 32
+#define SWM_ACTIVATION_TTL_NS     (10ULL * 1000000000ULL)
+
+struct swm_activation_token {
+    struct swm_server *server;
+    struct wl_resource *resource;
+    struct wl_list link; /* swm_server.activation_tokens (only when committed) */
+    char token[33];
+    uint64_t created_ns;
+    bool committed;
+    bool in_list;
+};
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void generate_token_hex(char out[33]) {
+    uint8_t bytes[16];
+    bool ok = false;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ok = (read(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
+        close(fd);
+    }
+    if (!ok) {
+        static uint64_t seq = 1;
+        uint64_t a = monotonic_ns();
+        uint64_t b = seq++;
+        memcpy(bytes, &a, 8);
+        memcpy(bytes + 8, &b, 8);
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        out[i * 2]     = hex[(bytes[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = hex[bytes[i] & 0x0F];
+    }
+    out[32] = '\0';
+}
+
+static void prune_expired_tokens(struct swm_server *s, uint64_t now) {
+    struct swm_activation_token *tok, *tmp;
+    wl_list_for_each_safe(tok, tmp, &s->activation_tokens, link) {
+        if (now > tok->created_ns && (now - tok->created_ns) > SWM_ACTIVATION_TTL_NS) {
+            wl_list_remove(&tok->link);
+            tok->in_list = false;
+            if (!tok->resource) free(tok);
+        }
+    }
+}
+
+static void act_token_resource_destroy(struct wl_resource *res) {
+    struct swm_activation_token *tok = wl_resource_get_user_data(res);
+    if (!tok) return;
+    tok->resource = NULL;
+    if (!tok->in_list) {
+        free(tok);
+    }
+}
+
+static void act_token_set_serial(struct wl_client *c, struct wl_resource *r,
+                                 uint32_t serial, struct wl_resource *seat) {
+    (void)c; (void)r; (void)serial; (void)seat;
+}
+
+static void act_token_set_app_id(struct wl_client *c, struct wl_resource *r, const char *app_id) {
+    (void)c; (void)r; (void)app_id;
+}
+
+static void act_token_set_surface(struct wl_client *c, struct wl_resource *r,
+                                  struct wl_resource *surface) {
+    (void)c; (void)r; (void)surface;
+}
+
+static void act_token_commit(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct swm_activation_token *tok = wl_resource_get_user_data(r);
+    if (!tok || !tok->server) return;
+    if (tok->committed) {
+        wl_resource_post_error(r, XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED,
+                               "activation token already committed");
+        return;
+    }
+    struct swm_server *s = tok->server;
+    uint64_t now = monotonic_ns();
+    prune_expired_tokens(s, now);
+
+    int count = 0;
+    struct swm_activation_token *it;
+    wl_list_for_each(it, &s->activation_tokens, link) count++;
+    if (count >= SWM_MAX_ACTIVATION_TOKENS) {
+        struct swm_activation_token *oldest =
+            wl_container_of(s->activation_tokens.prev, oldest, link);
+        wl_list_remove(&oldest->link);
+        oldest->in_list = false;
+        if (!oldest->resource) free(oldest);
+    }
+
+    tok->committed = true;
+    tok->created_ns = now;
+    generate_token_hex(tok->token);
+    wl_list_insert(&s->activation_tokens, &tok->link);
+    tok->in_list = true;
+    xdg_activation_token_v1_send_done(r, tok->token);
+}
+
+static void act_token_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct xdg_activation_token_v1_interface act_token_impl = {
+    .set_serial = act_token_set_serial,
+    .set_app_id = act_token_set_app_id,
+    .set_surface = act_token_set_surface,
+    .commit = act_token_commit,
+    .destroy = act_token_destroy,
+};
+
+static void act_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void act_mgr_get_token(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct wl_resource *tr = wl_resource_create(client, &xdg_activation_token_v1_interface, 1, id);
+    if (!tr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_activation_token *tok = calloc(1, sizeof(*tok));
+    if (!tok) {
+        wl_resource_destroy(tr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    tok->server = s;
+    tok->resource = tr;
+    wl_list_init(&tok->link);
+    wl_resource_set_implementation(tr, &act_token_impl, tok, act_token_resource_destroy);
+}
+
+static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
+                             const char *token_str, struct wl_resource *surface_res) {
+    (void)client;
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct swm_surface *surf = surface_res ? wl_resource_get_user_data(surface_res) : NULL;
+    if (!s || !token_str || !surf || s->session_lock_active) return;
+
+    uint64_t now = monotonic_ns();
+    prune_expired_tokens(s, now);
+
+    struct swm_activation_token *matched = NULL;
+    struct swm_activation_token *tok;
+    wl_list_for_each(tok, &s->activation_tokens, link) {
+        if (strcmp(tok->token, token_str) == 0) {
+            matched = tok;
+            break;
+        }
+    }
+    if (!matched) return;
+
+    /* Consume single-use token */
+    wl_list_remove(&matched->link);
+    matched->in_list = false;
+    if (!matched->resource) free(matched);
+
+    struct swm_view *view = surf->view;
+    if (!view || !view->mapped) return;
+
+    if (s->layout.overview_active) {
+        swm_layout_set_overview(&s->layout, false);
+    }
+    if (!view->sticky) {
+        struct swm_workspace *target_ws = view->floating
+            ? view->float_ws
+            : (view->column ? view->column->ws : NULL);
+        if (target_ws && target_ws != s->layout.active_ws) {
+            swm_layout_focus_workspace(&s->layout, target_ws->index);
+        }
+    }
+    swm_layout_focus_view(&s->layout, view);
+    swm_configure_all_views(s);
+    swm_seat_set_keyboard_focus(s, view);
+    swm_schedule_redraw(s);
+}
+
+static const struct xdg_activation_v1_interface act_mgr_impl = {
+    .destroy = act_mgr_destroy,
+    .get_activation_token = act_mgr_get_token,
+    .activate = act_mgr_activate,
+};
+
+static void bind_xdg_activation(struct wl_client *client, void *data,
+                                uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &xdg_activation_v1_interface, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &act_mgr_impl, data, NULL);
+}
+
 bool swm_protocols_ext_init(struct swm_server *s) {
     wl_list_init(&s->idle_notifications);
+    wl_list_init(&s->idle_inhibitors);
+    wl_list_init(&s->activation_tokens);
     s->fractional_scale_global = wl_global_create(s->display,
                                                   &wp_fractional_scale_manager_v1_interface, 1,
                                                   s, bind_fractional_scale);
@@ -522,8 +936,16 @@ bool swm_protocols_ext_init(struct swm_server *s) {
                                             s, bind_viewporter);
     s->idle_notifier_global = wl_global_create(s->display, &ext_idle_notifier_v1_interface, 1,
                                                s, bind_idle_notifier);
+    s->idle_inhibit_global = wl_global_create(s->display, &zwp_idle_inhibit_manager_v1_interface, 1,
+                                              s, bind_idle_inhibit);
     s->session_lock_global = wl_global_create(s->display, &ext_session_lock_manager_v1_interface, 1,
                                                s, bind_session_lock);
+    s->cursor_shape_global = wl_global_create(s->display, &wp_cursor_shape_manager_v1_interface, 1,
+                                              s, bind_cursor_shape);
+    s->xdg_activation_global = wl_global_create(s->display, &xdg_activation_v1_interface, 1,
+                                                s, bind_xdg_activation);
     return s->fractional_scale_global && s->viewporter_global &&
-           s->idle_notifier_global && s->session_lock_global;
+           s->idle_notifier_global && s->idle_inhibit_global &&
+           s->session_lock_global && s->cursor_shape_global &&
+           s->xdg_activation_global;
 }

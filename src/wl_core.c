@@ -1034,6 +1034,7 @@ void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) {
         if (res) {
             send_kb_enter_surface(s, res);
             swm_data_send_selection(s, wl_resource_get_client(res));
+            swm_primary_send_selection(s, wl_resource_get_client(res));
         }
     }
 }
@@ -1054,6 +1055,7 @@ void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_su
         send_kb_enter_surface(s, new_res);
         if (new_res) {
             swm_data_send_selection(s, wl_resource_get_client(new_res));
+            swm_primary_send_selection(s, wl_resource_get_client(new_res));
         }
     }
     swm_schedule_redraw(s);
@@ -1085,6 +1087,7 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
     if (!s->layer_kb_focus && view && view->surface) {
         send_kb_enter_surface(s, view->surface->resource);
         swm_data_send_selection(s, wl_resource_get_client(view->surface->resource));
+        swm_primary_send_selection(s, wl_resource_get_client(view->surface->resource));
     }
     swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);

@@ -198,6 +198,7 @@ struct swm_view {
     bool last_cfg_fullscreen;
     bool last_cfg_maximized;
     bool last_cfg_floating;
+    bool last_cfg_suspended;
     bool has_sent_cfg;
 
     /* Client-reported window geometry offset (CSD shadows, if any) */
@@ -600,7 +601,14 @@ struct swm_server {
     struct wl_global *viewporter_global;
     struct wl_global *dmabuf_global;
     struct wl_global *idle_notifier_global;
+    struct wl_global *idle_inhibit_global;
     struct wl_global *session_lock_global;
+    struct wl_global *cursor_shape_global;
+    struct wl_global *xdg_activation_global;
+    struct wl_global *primary_selection_global;
+
+    /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback */
+    uint64_t drm_dev_id;
 
     /* Session lock state (ext-session-lock-v1) */
     bool session_lock_active;
@@ -613,9 +621,13 @@ struct swm_server {
     struct wl_list layer_surfaces;
     struct wl_list seat_clients;
     struct wl_list data_devices;
+    struct wl_list primary_devices;
     struct wl_list outputs;
     struct wl_list idle_notifications;
+    struct wl_list idle_inhibitors;
+    struct wl_list activation_tokens;
     struct swm_data_source *selection_source;
+    struct swm_primary_source *primary_source;
 
     /* Keyboard state (XKB) */
     struct xkb_context *xkb_ctx;
@@ -694,9 +706,10 @@ void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
 
-/* data_device.c (wl_data_device_manager v3 clipboard) */
+/* data_device.c (wl_data_device_manager v3 clipboard + zwp_primary_selection_v1) */
 bool swm_data_device_init(struct swm_server *s);
 void swm_data_send_selection(struct swm_server *s, struct wl_client *client);
+void swm_primary_send_selection(struct swm_server *s, struct wl_client *client);
 
 /* xdg_shell.c */
 bool swm_xdg_shell_init(struct swm_server *s);
@@ -719,6 +732,7 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
 bool swm_protocols_ext_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
+bool swm_idle_is_inhibited(const struct swm_server *s);
 void swm_lock_surface_commit(struct swm_lock_surface *ls);
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);
 struct swm_surface *swm_lock_active_surface(const struct swm_server *s);
@@ -726,6 +740,7 @@ bool swm_lock_surface_mapped(const struct swm_server *s);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);
+void swm_dmabuf_set_device(struct swm_server *s, uint64_t dev_id);
 bool swm_buffer_is_dmabuf(struct wl_resource *buffer_res);
 struct swm_dmabuf *swm_dmabuf_from_resource(struct wl_resource *buffer_res);
 

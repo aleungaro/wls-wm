@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 #include <xf86drm.h>
@@ -1358,6 +1359,11 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         fprintf(stderr, "[drm] no usable KMS card with connected output found\n");
         drm_destroy(&drm->base);
         return NULL;
+    }
+
+    struct stat drm_st;
+    if (fstat(drm->drm_fd, &drm_st) == 0) {
+        swm_dmabuf_set_device(s, (uint64_t)drm_st.st_rdev);
     }
 
     struct swm_drm_fb_desc fb_descs[DRM_FB_COUNT];

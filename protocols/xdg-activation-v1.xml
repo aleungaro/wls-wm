@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="xdg_activation_v1">
+  <interface name="xdg_activation_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_activation_token">
+      <arg name="id" type="new_id" interface="xdg_activation_token_v1"/>
+    </request>
+    <request name="activate">
+      <arg name="token" type="string"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="xdg_activation_token_v1" version="1">
+    <enum name="error">
+      <entry name="already_used" value="0"/>
+    </enum>
+    <request name="set_serial">
+      <arg name="serial" type="uint"/>
+      <arg name="seat" type="object" interface="wl_seat"/>
+    </request>
+    <request name="set_app_id">
+      <arg name="app_id" type="string"/>
+    </request>
+    <request name="set_surface">
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="commit"/>
+    <request name="destroy" type="destructor"/>
+    <event name="done">
+      <arg name="token" type="string"/>
+    </event>
+  </interface>
+</protocol>

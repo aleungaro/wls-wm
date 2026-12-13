@@ -1,8 +1,12 @@
+#define _GNU_SOURCE
 #include "server.h"
 #include "linux-dmabuf-v1-server-protocol.h"
 
 #include <libdrm/drm_fourcc.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 #include <xf86drmMode.h>
@@ -214,9 +218,130 @@ static void dmabuf_create_params(struct wl_client *client, struct wl_resource *r
     wl_resource_set_implementation(pr, &params_impl, p, params_resource_destroy);
 }
 
+/* ---------- zwp_linux_dmabuf_feedback_v1 (v4) ---------- */
+
+struct dmabuf_fmt_entry {
+    uint32_t format;
+    uint32_t pad;
+    uint64_t modifier;
+};
+
+static dev_t resolve_dmabuf_dev(const struct swm_server *s) {
+    if (s && s->drm_dev_id != 0) {
+        return (dev_t)s->drm_dev_id;
+    }
+    struct stat st;
+    if (stat("/dev/dri/renderD128", &st) == 0) {
+        return st.st_rdev;
+    }
+    return 0;
+}
+
+static size_t collect_dmabuf_entries(struct swm_server *s, struct dmabuf_fmt_entry *out, size_t max_n) {
+    bool allow_tiled = getenv("SWM_DMABUF_TILED") != NULL;
+    const uint32_t formats[] = {
+        DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_XRGB8888,
+        DRM_FORMAT_ABGR8888,
+        DRM_FORMAT_XBGR8888,
+    };
+    size_t cnt = 0;
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]) && cnt < max_n; i++) {
+        uint64_t mods[32];
+        int n = (allow_tiled && s && s->vk)
+            ? swm_vk_get_dmabuf_modifiers(s->vk, formats[i], mods, 32)
+            : 0;
+        if (n <= 0) {
+            out[cnt++] = (struct dmabuf_fmt_entry){ formats[i], 0, DRM_FORMAT_MOD_LINEAR };
+        } else {
+            for (int j = 0; j < n && cnt < max_n; j++) {
+                out[cnt++] = (struct dmabuf_fmt_entry){ formats[i], 0, mods[j] };
+            }
+        }
+    }
+    return cnt;
+}
+
+static void feedback_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_interface feedback_impl = {
+    .destroy = feedback_destroy,
+};
+
+static void send_dmabuf_feedback(struct swm_server *s, struct wl_resource *fb_res) {
+    struct dmabuf_fmt_entry entries[128];
+    size_t n = collect_dmabuf_entries(s, entries, 128);
+    if (n == 0) return;
+
+    size_t table_size = n * sizeof(entries[0]);
+    int fd = memfd_create("swm-dmabuf-fmt", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)table_size) < 0) {
+        close(fd);
+        return;
+    }
+    void *map = mmap(NULL, table_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    memcpy(map, entries, table_size);
+    munmap(map, table_size);
+
+    zwp_linux_dmabuf_feedback_v1_send_format_table(fb_res, fd, (uint32_t)table_size);
+    close(fd);
+
+    dev_t dev = resolve_dmabuf_dev(s);
+    struct wl_array dev_arr;
+    wl_array_init(&dev_arr);
+    dev_t *dp = wl_array_add(&dev_arr, sizeof(dev_t));
+    if (dp) *dp = dev;
+
+    struct wl_array idx_arr;
+    wl_array_init(&idx_arr);
+    for (size_t i = 0; i < n; i++) {
+        uint16_t *ip = wl_array_add(&idx_arr, sizeof(uint16_t));
+        if (ip) *ip = (uint16_t)i;
+    }
+
+    zwp_linux_dmabuf_feedback_v1_send_main_device(fb_res, &dev_arr);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(fb_res, &dev_arr);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb_res, 0);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_formats(fb_res, &idx_arr);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb_res);
+    zwp_linux_dmabuf_feedback_v1_send_done(fb_res);
+
+    wl_array_release(&idx_arr);
+    wl_array_release(&dev_arr);
+}
+
+static void dmabuf_get_default_feedback(struct wl_client *client, struct wl_resource *res,
+                                        uint32_t id) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct wl_resource *fb = wl_resource_create(client, &zwp_linux_dmabuf_feedback_v1_interface,
+                                                wl_resource_get_version(res), id);
+    if (!fb) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(fb, &feedback_impl, s, NULL);
+    send_dmabuf_feedback(s, fb);
+}
+
+static void dmabuf_get_surface_feedback(struct wl_client *client, struct wl_resource *res,
+                                        uint32_t id, struct wl_resource *surface_res) {
+    (void)surface_res;
+    dmabuf_get_default_feedback(client, res, id);
+}
+
 static const struct zwp_linux_dmabuf_v1_interface dmabuf_impl = {
     .destroy = dmabuf_destroy,
     .create_params = dmabuf_create_params,
+    .get_default_feedback = dmabuf_get_default_feedback,
+    .get_surface_feedback = dmabuf_get_surface_feedback,
 };
 
 static void send_format_mod(struct wl_resource *res, uint32_t ver,
@@ -230,7 +355,7 @@ static void send_format_mod(struct wl_resource *res, uint32_t ver,
 
 static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct swm_server *s = data;
-    uint32_t v = version < 3 ? version : 3;
+    uint32_t v = version < 4 ? version : 4;
     struct wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, (int)v, id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -238,33 +363,22 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
     }
     wl_resource_set_implementation(res, &dmabuf_impl, data, NULL);
 
-    /* Default to DRM_FORMAT_MOD_LINEAR for glitch-free cross-API sampling (no
-     * foreign-queue DCC/CCS cache hazards); set SWM_DMABUF_TILED=1 to opt into
-     * GPU-native tiled modifiers. */
-    bool allow_tiled = getenv("SWM_DMABUF_TILED") != NULL;
-    const uint32_t formats[] = {
-        DRM_FORMAT_ARGB8888,
-        DRM_FORMAT_XRGB8888,
-        DRM_FORMAT_ABGR8888,
-        DRM_FORMAT_XBGR8888,
-    };
-    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
-        uint64_t mods[32];
-        int n = (allow_tiled && s && s->vk)
-            ? swm_vk_get_dmabuf_modifiers(s->vk, formats[i], mods, 32)
-            : 0;
-        if (n <= 0) {
-            send_format_mod(res, v, formats[i], DRM_FORMAT_MOD_LINEAR);
-        } else {
-            for (int j = 0; j < n; j++) {
-                send_format_mod(res, v, formats[i], mods[j]);
-            }
-        }
+    /* Per zwp_linux_dmabuf_v1 spec, v4+ clients use feedback objects instead of legacy format/modifier */
+    if (v >= 4) return;
+
+    struct dmabuf_fmt_entry entries[128];
+    size_t n = collect_dmabuf_entries(s, entries, 128);
+    for (size_t i = 0; i < n; i++) {
+        send_format_mod(res, v, entries[i].format, entries[i].modifier);
     }
 }
 
+void swm_dmabuf_set_device(struct swm_server *s, uint64_t dev_id) {
+    if (s) s->drm_dev_id = dev_id;
+}
+
 bool swm_dmabuf_init(struct swm_server *s) {
-    s->dmabuf_global = wl_global_create(s->display, &zwp_linux_dmabuf_v1_interface, 3,
+    s->dmabuf_global = wl_global_create(s->display, &zwp_linux_dmabuf_v1_interface, 4,
                                         s, bind_dmabuf);
     return s->dmabuf_global != NULL;
 }

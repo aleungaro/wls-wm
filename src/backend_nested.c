@@ -75,23 +75,27 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         break;
     case SWM_ACT_FOCUS_UP:
         swm_layout_focus_vert(&s->layout, -1);
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
     case SWM_ACT_FOCUS_DOWN:
         swm_layout_focus_vert(&s->layout, 1);
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
     case SWM_ACT_WORKSPACE_UP:
         swm_popups_dismiss_all(s);
         swm_layout_switch_workspace(&s->layout, -1);
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
     case SWM_ACT_WORKSPACE_DOWN:
         swm_popups_dismiss_all(s);
         swm_layout_switch_workspace(&s->layout, 1);
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;

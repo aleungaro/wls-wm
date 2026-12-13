@@ -587,20 +587,32 @@ void swm_view_configure(struct swm_view *view) {
 
     int32_t w = view->w > 0.0 ? (int32_t)view->w : 640;
     int32_t h = view->h > 0.0 ? (int32_t)view->h : 480;
-    bool active = (view->server->keyboard_focus == view);
+    struct swm_server *s = view->server;
+    bool active = (s->keyboard_focus == view);
     bool is_fs = view->fullscreen;
     bool is_max = !is_fs && (view->floating
         ? view->float_maximized
         : (view->column && view->column->maximized));
     bool is_float = view->floating;
+    bool is_suspended = false;
+    if (s->session_lock_active) {
+        is_suspended = true;
+    } else if (!view->sticky) {
+        if (view->floating) {
+            is_suspended = (view->float_ws && view->float_ws != s->layout.active_ws);
+        } else if (view->column) {
+            is_suspended = (view->column->ws != s->layout.active_ws);
+        }
+    }
 
     /* Skip no-op configure broadcasts when geometry & states haven't changed */
     if (view->has_sent_cfg && view->last_cfg_w == w &&
         view->last_cfg_h == h && view->last_cfg_active == active &&
         view->last_cfg_fullscreen == is_fs && view->last_cfg_maximized == is_max &&
-        view->last_cfg_floating == is_float) {
+        view->last_cfg_floating == is_float && view->last_cfg_suspended == is_suspended) {
         return;
     }
+    bool first_cfg = !view->has_sent_cfg;
     view->has_sent_cfg = true;
     view->last_cfg_w = w;
     view->last_cfg_h = h;
@@ -608,6 +620,26 @@ void swm_view_configure(struct swm_view *view) {
     view->last_cfg_fullscreen = is_fs;
     view->last_cfg_maximized = is_max;
     view->last_cfg_floating = is_float;
+    view->last_cfg_suspended = is_suspended;
+
+    uint32_t top_ver = wl_resource_get_version(view->xdg_toplevel);
+    if (first_cfg && top_ver >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION) {
+        int32_t bw = (int32_t)(s->layout.viewport_w - s->layout.strut_left - s->layout.strut_right);
+        int32_t bh = (int32_t)(s->layout.viewport_h - s->layout.strut_top - s->layout.strut_bottom);
+        if (bw > 0 && bh > 0) {
+            xdg_toplevel_send_configure_bounds(view->xdg_toplevel, bw, bh);
+        }
+    }
+    if (first_cfg && top_ver >= XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION) {
+        struct wl_array caps;
+        wl_array_init(&caps);
+        uint32_t *c = wl_array_add(&caps, sizeof(uint32_t));
+        if (c) *c = XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE;
+        c = wl_array_add(&caps, sizeof(uint32_t));
+        if (c) *c = XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN;
+        xdg_toplevel_send_wm_capabilities(view->xdg_toplevel, &caps);
+        wl_array_release(&caps);
+    }
 
     struct wl_array states;
     wl_array_init(&states);
@@ -625,7 +657,11 @@ void swm_view_configure(struct swm_view *view) {
         st = wl_array_add(&states, sizeof(uint32_t));
         if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
     }
-    if (!is_float && !is_fs && wl_resource_get_version(view->xdg_toplevel) >= 2) {
+    if (is_suspended && top_ver >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) {
+        st = wl_array_add(&states, sizeof(uint32_t));
+        if (st) *st = XDG_TOPLEVEL_STATE_SUSPENDED;
+    }
+    if (!is_float && !is_fs && top_ver >= 2) {
         const uint32_t tiled[4] = {
             XDG_TOPLEVEL_STATE_TILED_LEFT,
             XDG_TOPLEVEL_STATE_TILED_RIGHT,
@@ -1068,7 +1104,7 @@ static const struct xdg_wm_base_interface wm_base_impl = {
 };
 
 static void bind_wm_base(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    uint32_t v = version < 3 ? version : 3;
+    uint32_t v = version < 6 ? version : 6;
     struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, (int)v, id);
     if (!res) {
         wl_client_post_no_memory(client);
@@ -1146,7 +1182,7 @@ static void bind_decoration_mgr(struct wl_client *client, void *data,
 
 bool swm_xdg_shell_init(struct swm_server *s) {
     wl_list_init(&s->popups);
-    s->xdg_wm_base_global = wl_global_create(s->display, &xdg_wm_base_interface, 3,
+    s->xdg_wm_base_global = wl_global_create(s->display, &xdg_wm_base_interface, 6,
                                              s, bind_wm_base);
     s->xdg_decoration_global = wl_global_create(s->display,
                                                 &zxdg_decoration_manager_v1_interface, 1,
