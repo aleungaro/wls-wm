@@ -657,14 +657,17 @@ static void cursor_shape_dev_destroy(struct wl_client *c, struct wl_resource *r)
 
 static void cursor_shape_dev_set_shape(struct wl_client *c, struct wl_resource *r,
                                        uint32_t serial, uint32_t shape) {
-    (void)c; (void)serial;
+    (void)serial;
     if (shape < WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT ||
         shape > WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT) {
         wl_resource_post_error(r, WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
                                "invalid cursor shape %u", shape);
         return;
     }
-    /* scrollwm renders a unified crisp hardware/overlay pointer; accept valid shapes cleanly */
+    struct swm_server *s = wl_resource_get_user_data(r);
+    if (s && swm_seat_client_has_pointer_focus(s, c)) {
+        swm_cursor_set_shape(s, shape);
+    }
 }
 
 static const struct wp_cursor_shape_device_v1_interface cursor_shape_dev_impl = {
@@ -679,24 +682,26 @@ static void cursor_shape_mgr_destroy(struct wl_client *c, struct wl_resource *r)
 
 static void cursor_shape_mgr_get_pointer(struct wl_client *client, struct wl_resource *res,
                                          uint32_t id, struct wl_resource *pointer) {
-    (void)res; (void)pointer;
+    (void)pointer;
+    struct swm_server *s = wl_resource_get_user_data(res);
     struct wl_resource *dr = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
     if (!dr) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, NULL, NULL);
+    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, s, NULL);
 }
 
 static void cursor_shape_mgr_get_tablet(struct wl_client *client, struct wl_resource *res,
                                         uint32_t id, struct wl_resource *tablet_tool) {
-    (void)res; (void)tablet_tool;
+    (void)tablet_tool;
+    struct swm_server *s = wl_resource_get_user_data(res);
     struct wl_resource *dr = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
     if (!dr) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, NULL, NULL);
+    wl_resource_set_implementation(dr, &cursor_shape_dev_impl, s, NULL);
 }
 
 static const struct wp_cursor_shape_manager_v1_interface cursor_shape_mgr_impl = {

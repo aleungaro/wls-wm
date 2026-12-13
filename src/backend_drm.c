@@ -165,59 +165,42 @@ static void drm_update_hot_edge(struct swm_server *s, double x, double y) {
 static void update_hw_cursor_pos(struct drm_backend *drm) {
     if (!drm->hw_cursor_ok || !drm->seat_active || drm->drm_fd < 0) return;
     struct swm_server *s = drm->base.server;
+    if (s->cursor_mode == SWM_CURSOR_HIDDEN) return;
     double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
-    int px = (int)llround(s->pointer_x * sc);
-    int py = (int)llround(s->pointer_y * sc);
+    int px = (int)llround(s->pointer_x * sc) - s->cursor_phys_hot_x;
+    int py = (int)llround(s->pointer_y * sc) - s->cursor_phys_hot_y;
     drmModeMoveCursor(drm->drm_fd, drm->crtc_id, px, py);
 }
 
-static void setup_hw_cursor(struct drm_backend *drm) {
-    static const char *ARROW[16] = {
-        "X...............",
-        "XX..............",
-        "X#X.............",
-        "X##X............",
-        "X###X...........",
-        "X####X..........",
-        "X#####X.........",
-        "X######X........",
-        "X#######X.......",
-        "X########X......",
-        "X#####XXXXX.....",
-        "X##X##X.........",
-        "X#X.X##X........",
-        "XX..X##X........",
-        "X....X##X.......",
-        ".....XXX........",
-    };
+static void drm_update_cursor(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    if (!drm->hw_cursor_ok || !drm->cursor_bo || !drm->seat_active || drm->drm_fd < 0) return;
+    struct swm_server *s = drm->base.server;
+    if (s->cursor_mode == SWM_CURSOR_HIDDEN) {
+        drmModeSetCursor(drm->drm_fd, drm->crtc_id, 0, 0, 0);
+        return;
+    }
+    if (gbm_bo_write(drm->cursor_bo, s->cursor_pixels, sizeof(s->cursor_pixels)) != 0) {
+        return;
+    }
+    uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
+    drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, SWM_CURSOR_SIZE, SWM_CURSOR_SIZE);
+    update_hw_cursor_pos(drm);
+}
 
-    drm->cursor_bo = gbm_bo_create(drm->gbm, 64, 64, GBM_FORMAT_ARGB8888,
+static void setup_hw_cursor(struct drm_backend *drm) {
+    struct swm_server *s = drm->base.server;
+    swm_cursor_init(s);
+
+    drm->cursor_bo = gbm_bo_create(drm->gbm, SWM_CURSOR_SIZE, SWM_CURSOR_SIZE,
+                                   GBM_FORMAT_ARGB8888,
                                    GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
     if (!drm->cursor_bo) {
         drm->hw_cursor_ok = false;
         return;
     }
 
-    uint32_t pixels[64 * 64];
-    memset(pixels, 0, sizeof(pixels));
-    /* Scale 16x16 arrow to crisp 24x24 (1.5x -> draw 2x2 for 32x32 or 1x for 16x16) */
-    int sc = drm->mode.hdisplay >= 2560 ? 2 : 1;
-    for (int y = 0; y < 16; y++) {
-        for (int x = 0; x < 16; x++) {
-            char c = ARROW[y][x];
-            uint32_t col = 0;
-            if (c == '#') col = 0xFFFFFFFFu;
-            else if (c == 'X') col = 0xFF10141Cu;
-            if (!col) continue;
-            for (int dy = 0; dy < sc; dy++) {
-                for (int dx = 0; dx < sc; dx++) {
-                    pixels[(y * sc + dy) * 64 + (x * sc + dx)] = col;
-                }
-            }
-        }
-    }
-
-    if (gbm_bo_write(drm->cursor_bo, pixels, sizeof(pixels)) != 0) {
+    if (gbm_bo_write(drm->cursor_bo, s->cursor_pixels, sizeof(s->cursor_pixels)) != 0) {
         gbm_bo_destroy(drm->cursor_bo);
         drm->cursor_bo = NULL;
         drm->hw_cursor_ok = false;
@@ -225,7 +208,8 @@ static void setup_hw_cursor(struct drm_backend *drm) {
     }
 
     uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
-    if (drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, 64, 64) == 0) {
+    if (drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle,
+                         SWM_CURSOR_SIZE, SWM_CURSOR_SIZE) == 0) {
         drm->hw_cursor_ok = true;
         update_hw_cursor_pos(drm);
     } else {
@@ -916,9 +900,7 @@ static void on_seat_enable(struct libseat *seat, void *data) {
         release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
         release_scanout_slot(drm, &drm->scanout_active, NULL);
         if (drm->cursor_bo && drm->hw_cursor_ok) {
-            uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
-            drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle, 64, 64);
-            update_hw_cursor_pos(drm);
+            drm_update_cursor(&drm->base);
         }
         drm->page_flip_pending = false;
         drm->base.server->host_frame_pending = false;
@@ -1290,6 +1272,7 @@ static const struct swm_backend_ops drm_ops = {
     .get_size = drm_get_size,
     .present_frame = drm_present_frame,
     .has_hw_cursor = drm_has_hw_cursor,
+    .update_cursor = drm_update_cursor,
     .apply_input_config = drm_apply_input_config,
     .set_output_power = drm_set_output_power,
 };

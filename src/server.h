@@ -407,6 +407,7 @@ struct swm_backend_ops {
     /* Bare-metal DRM/KMS frame lifecycle (NULL for nested Wayland backend) */
     bool (*present_frame)(struct swm_backend *backend);
     bool (*has_hw_cursor)(struct swm_backend *backend);
+    void (*update_cursor)(struct swm_backend *backend);
     void (*apply_input_config)(struct swm_backend *backend);
     void (*set_output_power)(struct swm_backend *backend, bool on);
 };
@@ -576,6 +577,14 @@ struct swm_seat_client {
     struct wl_list link;
 };
 
+#define SWM_CURSOR_SIZE 64
+
+enum swm_cursor_mode {
+    SWM_CURSOR_SHAPE = 0,
+    SWM_CURSOR_SURFACE = 1,
+    SWM_CURSOR_HIDDEN = 2,
+};
+
 enum swm_drag_mode {
     SWM_DRAG_NONE = 0,
     SWM_DRAG_MOVE = 1,
@@ -649,6 +658,17 @@ struct swm_server {
     struct swm_layer_surface *layer_kb_focus;
     struct swm_layer_surface *layer_ptr_focus;
 
+    /* Pointer cursor state (wp_cursor_shape_v1 + wl_pointer.set_cursor) */
+    enum swm_cursor_mode cursor_mode;
+    uint32_t cursor_shape;
+    struct swm_surface *cursor_surface;
+    int32_t cursor_hotspot_x;
+    int32_t cursor_hotspot_y;
+    int32_t cursor_phys_hot_x;
+    int32_t cursor_phys_hot_y;
+    uint32_t cursor_pixels[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE];
+    bool cursor_dirty;
+
     /* Interactive Mod+Left-Drag (move) and Mod+Right-Drag (resize) */
     struct swm_view *drag_view;
     enum swm_drag_mode drag_mode;
@@ -703,8 +723,22 @@ void swm_seat_send_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t button, uint32_t state);
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
+bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client);
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
+
+/* cursor.c */
+void swm_cursor_init(struct swm_server *s);
+void swm_cursor_set_shape(struct swm_server *s, uint32_t shape);
+void swm_cursor_hide(struct swm_server *s);
+void swm_cursor_set_surface(struct swm_server *s, struct swm_surface *surf,
+                            int32_t hotspot_x, int32_t hotspot_y);
+void swm_cursor_upload_shm(struct swm_server *s, const void *data,
+                           int32_t width, int32_t height, int32_t stride,
+                           uint32_t shm_format, int32_t buffer_scale);
+void swm_cursor_rasterize_shape(uint32_t shape, int scale,
+                                uint32_t out_pixels[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE],
+                                int32_t *out_hot_x, int32_t *out_hot_y);
 
 /* data_device.c (wl_data_device_manager v3 clipboard + zwp_primary_selection_v1) */
 bool swm_data_device_init(struct swm_server *s);

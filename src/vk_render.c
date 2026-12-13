@@ -1372,39 +1372,9 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
 }
 
 static void create_fallback_cursor_tex(struct swm_vk *vk) {
-    /* Crisp 16x16 white pointer arrow with dark 1px border (fallback if DRM HW cursor unavailable) */
-    static const char *ARROW[16] = {
-        "X...............",
-        "XX..............",
-        "X#X.............",
-        "X##X............",
-        "X###X...........",
-        "X####X..........",
-        "X#####X.........",
-        "X######X........",
-        "X#######X.......",
-        "X########X......",
-        "X#####XXXXX.....",
-        "X##X##X.........",
-        "X#X.X##X........",
-        "XX..X##X........",
-        "X....X##X.......",
-        ".....XXX........",
-    };
-    uint32_t pixels[16 * 16];
-    for (int y = 0; y < 16; y++) {
-        for (int x = 0; x < 16; x++) {
-            char c = ARROW[y][x];
-            if (c == '#') pixels[y * 16 + x] = 0xFFFFFFFFu;      /* opaque white */
-            else if (c == 'X') pixels[y * 16 + x] = 0xFF10141Cu; /* opaque dark outline */
-            else pixels[y * 16 + x] = 0x00000000u;               /* transparent */
-        }
-    }
-    vk->cursor_tex = create_2d_texture(vk, 16, 16, VK_FORMAT_B8G8R8A8_UNORM);
-    if (vk->cursor_tex) {
-        struct swm_surface tmp = { .vk_tex = vk->cursor_tex, .vk_tex_owned = true };
-        swm_vk_upload_shm(vk, &tmp, pixels, 16, 16, 16 * 4, 0, 0, 0, 16, 16, true);
-    }
+    /* 64x64 ARGB8888 fallback texture updated dynamically from server->cursor_pixels */
+    vk->cursor_tex = create_2d_texture(vk, SWM_CURSOR_SIZE, SWM_CURSOR_SIZE,
+                                       VK_FORMAT_B8G8R8A8_UNORM);
 }
 
 struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
@@ -2241,12 +2211,12 @@ draw_overlay:
 
 draw_cursor:
     /* 4. Software cursor fallback on bare-metal DRM when HW cursor plane is unavailable */
-    if (vk->is_drm && vk->cursor_tex && s->backend &&
+    if (vk->is_drm && vk->cursor_tex && s->cursor_mode != SWM_CURSOR_HIDDEN && s->backend &&
         (!s->backend->ops->has_hw_cursor || !s->backend->ops->has_hw_cursor(s->backend))) {
-        float cw = 20.0f * scale;
-        float ch = 20.0f * scale;
+        float cx = (float)(s->pointer_x * scale) - (float)s->cursor_phys_hot_x;
+        float cy = (float)(s->pointer_y * scale) - (float)s->cursor_phys_hot_y;
         struct swm_push_constants cur = {
-            .rect = { (float)(s->pointer_x * scale), (float)(s->pointer_y * scale), cw, ch },
+            .rect = { cx, cy, (float)SWM_CURSOR_SIZE, (float)SWM_CURSOR_SIZE },
             .viewport = { vw, vh },
             .radius_bw = { 0.0f, 0.0f },
             .color = { 1.0f, 1.0f, 1.0f, 1.0f },
@@ -2335,6 +2305,14 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
 
     uint32_t fi = vk->frame_idx;
     prepare_frame_slot(vk);
+
+    if (s->cursor_dirty && vk->cursor_tex) {
+        struct swm_surface tmp = { .vk_tex = vk->cursor_tex, .vk_tex_owned = true };
+        swm_vk_upload_shm(vk, &tmp, s->cursor_pixels, SWM_CURSOR_SIZE, SWM_CURSOR_SIZE,
+                          SWM_CURSOR_SIZE * 4, 0, 0, 0,
+                          SWM_CURSOR_SIZE, SWM_CURSOR_SIZE, true);
+        s->cursor_dirty = false;
+    }
 
     vkResetFences(vk->device, 1, &vk->in_flight[fi]);
     vk->frame_fence_waited = false;

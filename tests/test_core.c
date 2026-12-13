@@ -9,12 +9,17 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <wayland-server-protocol.h>
 
-/* Minimal stub for overlay.c unit tests */
+/* Minimal stubs for overlay.c and cursor.c unit tests */
 bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height) {
     (void)vk; (void)rgba_pixels; (void)width; (void)height;
     return true;
+}
+
+void swm_schedule_redraw(struct swm_server *s) {
+    (void)s;
 }
 
 static void test_spring_critically_damped(void) {
@@ -782,6 +787,50 @@ static void test_v062_audit_regressions(void) {
     printf("[PASS] v0.6.2 audit regressions (SS5, SS11 reload leak, GP13 fs cache, GP16 anim)\n");
 }
 
+static void test_cursor_shapes_and_shm(void) {
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.layout.scale = 2.0;
+    s.layout.viewport_w = 1920.0;
+    s.layout.viewport_h = 1080.0;
+
+    swm_cursor_init(&s);
+    assert(s.cursor_mode == SWM_CURSOR_SHAPE);
+    assert(s.cursor_shape == 1 /* default */);
+    assert(s.cursor_phys_hot_x == 0 && s.cursor_phys_hot_y == 0);
+    assert(s.cursor_pixels[0] == 0xFF10141Cu); /* top-left arrow outline */
+
+    /* Switch to pointing hand (WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER = 4) */
+    uint32_t arrow_px[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE];
+    memcpy(arrow_px, s.cursor_pixels, sizeof(arrow_px));
+    swm_cursor_set_shape(&s, 4);
+    assert(s.cursor_mode == SWM_CURSOR_SHAPE);
+    assert(s.cursor_shape == 4);
+    assert(s.cursor_phys_hot_x == 10 && s.cursor_phys_hot_y == 0); /* 5 * 2 */
+    assert(memcmp(arrow_px, s.cursor_pixels, sizeof(arrow_px)) != 0);
+
+    /* Switch to text I-beam (9) */
+    swm_cursor_set_shape(&s, 9);
+    assert(s.cursor_phys_hot_x == 14 && s.cursor_phys_hot_y == 14); /* 7 * 2 */
+
+    /* Hide cursor */
+    swm_cursor_hide(&s);
+    assert(s.cursor_mode == SWM_CURSOR_HIDDEN);
+    assert(s.cursor_pixels[0] == 0);
+
+    /* Client SHM cursor upload with XRGB8888 alpha fill + bounds clipping */
+    uint32_t shm_buf[4 * 4];
+    for (int i = 0; i < 16; i++) shm_buf[i] = 0x00112233u;
+    s.cursor_mode = SWM_CURSOR_SURFACE;
+    s.cursor_hotspot_x = 2;
+    s.cursor_hotspot_y = 3;
+    swm_cursor_upload_shm(&s, shm_buf, 4, 4, 4 * 4, WL_SHM_FORMAT_XRGB8888, 1);
+    assert(s.cursor_pixels[0] == 0xFF112233u);
+    assert(s.cursor_phys_hot_x == 4 && s.cursor_phys_hot_y == 6);
+
+    printf("[PASS] cursor shapes (default/hand/text/hide) and SHM cursor upload\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -798,6 +847,7 @@ int main(void) {
     test_v061_audit_regressions();
     test_v062_audit_regressions();
     test_overlay_truncation_safety();
-    printf("All scrollwm v0.6.2 tests passed!\n");
+    test_cursor_shapes_and_shm();
+    printf("All scrollwm tests passed!\n");
     return 0;
 }

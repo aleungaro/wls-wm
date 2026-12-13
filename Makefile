@@ -54,6 +54,7 @@ CORE_SRCS := \
 	$(SRC)/spring.c \
 	$(SRC)/layout.c \
 	$(SRC)/wl_core.c \
+	$(SRC)/cursor.c \
 	$(SRC)/data_device.c \
 	$(SRC)/xdg_shell.c \
 	$(SRC)/layer_shell.c \
@@ -186,9 +187,9 @@ $(BUILD)/scrollwm-msg: $(SRC)/scrollwm_msg.c | $(BUILD)
 check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
 	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
 
-# Unit tests for layout engine, spring physics, config parser, overlay, and IPC
-$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c -lwayland-server -lxkbcommon -lm -o $@
+# Unit tests for layout engine, spring physics, config parser, overlay, cursor, and IPC
+$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c -lwayland-server -lxkbcommon -lm -o $@
 
 test: $(BUILD)/test_core
 	./$(BUILD)/test_core

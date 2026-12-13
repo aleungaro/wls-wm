@@ -292,6 +292,12 @@ static void surface_resource_destroy(struct wl_resource *res) {
         swm_lock_surface_on_wl_destroy(surf->lock_surface);
         surf->lock_surface = NULL;
     }
+    if (surf->server && surf->server->cursor_surface == surf) {
+        surf->server->cursor_surface = NULL;
+        if (surf->server->cursor_mode == SWM_CURSOR_SURFACE) {
+            swm_cursor_set_shape(surf->server, 1 /* default */);
+        }
+    }
     if (surf->layer_surface) {
         struct swm_layer_surface *ls = surf->layer_surface;
         struct swm_server *s = surf->server;
@@ -503,7 +509,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
                 surf->is_y_inverted = false;
 
-                if (s->vk) {
+                if (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE) {
+                    swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
+                } else if (s->vk) {
                     int32_t dx = 0, dy = 0, dw = w, dh = h;
                     bool full = dmg_full || !dmg_has_rect;
                     if (!full) {
@@ -828,9 +836,22 @@ static void keyboard_resource_destroy(struct wl_resource *res) {
     wl_list_remove(wl_resource_get_link(res));
 }
 
+/* Helper to find server from seat client */
+static struct swm_server *g_server_ref = NULL;
+
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
                                uint32_t serial, struct wl_resource *surface,
-                               int32_t hotspot_x, int32_t hotspot_y) {}
+                               int32_t hotspot_x, int32_t hotspot_y) {
+    (void)res; (void)serial;
+    struct swm_server *s = g_server_ref;
+    if (!s || !swm_seat_client_has_pointer_focus(s, client)) return;
+    if (!surface) {
+        swm_cursor_hide(s);
+        return;
+    }
+    struct swm_surface *surf = wl_resource_get_user_data(surface);
+    swm_cursor_set_surface(s, surf, hotspot_x, hotspot_y);
+}
 
 static void pointer_release(struct wl_client *client, struct wl_resource *res) {
     wl_resource_destroy(res);
@@ -859,9 +880,6 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
     }
     wl_resource_set_implementation(ptr, &pointer_impl, sc, pointer_resource_destroy);
 }
-
-/* Helper to find server from seat client */
-static struct swm_server *g_server_ref = NULL;
 
 static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct swm_seat_client *sc = wl_resource_get_user_data(res);
@@ -1144,6 +1162,12 @@ static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
     return NULL;
 }
 
+bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client) {
+    if (!s || !client) return false;
+    struct wl_resource *res = active_ptr_surface_res(s);
+    return res && wl_resource_get_client(res) == client;
+}
+
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y) {
     swm_idle_notify_activity(s);
     s->pointer_x = x;
@@ -1205,8 +1229,9 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
     struct wl_resource *new_res = active_ptr_surface_res(s);
 
     if (old_res != new_res) {
+        struct wl_client *old_c = old_res ? wl_resource_get_client(old_res) : NULL;
+        struct wl_client *new_c = new_res ? wl_resource_get_client(new_res) : NULL;
         if (old_res) {
-            struct wl_client *old_c = wl_resource_get_client(old_res);
             uint32_t serial = wl_display_next_serial(s->display);
             struct swm_seat_client *sc;
             wl_list_for_each(sc, &s->seat_clients, link) {
@@ -1219,8 +1244,11 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
                 }
             }
         }
+        /* Restore default arrow when leaving onto background or switching to a different client */
+        if (!new_c || old_c != new_c) {
+            swm_cursor_set_shape(s, 1 /* default */);
+        }
         if (new_res) {
-            struct wl_client *new_c = wl_resource_get_client(new_res);
             uint32_t serial = wl_display_next_serial(s->display);
             wl_fixed_t fx = wl_fixed_from_double(sx);
             wl_fixed_t fy = wl_fixed_from_double(sy);
@@ -1393,6 +1421,7 @@ bool swm_wl_core_init(struct swm_server *s) {
     wl_list_init(&s->surfaces);
     wl_list_init(&s->seat_clients);
     wl_list_init(&s->outputs);
+    swm_cursor_init(s);
 
     if (!init_xkb(s)) {
         fprintf(stderr, "[scrollwm] failed to initialize XKB keymap\n");
