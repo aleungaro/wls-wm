@@ -738,7 +738,7 @@ void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t stat
 /* vk_render.c */
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
                                      uint32_t width, uint32_t height);
-struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
+struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);

@@ -1285,7 +1285,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     }
 
     /* Initialize headless Vulkan targeting the GBM scanout BOs */
-    s->vk = swm_vk_create_drm(fb_descs, DRM_FB_COUNT);
+    s->vk = swm_vk_create_drm(drm->drm_fd, fb_descs, DRM_FB_COUNT);
     if (!s->vk) {
         fprintf(stderr, "[drm] failed to initialize headless Vulkan DRM renderer\n");
         drm_destroy(&drm->base);

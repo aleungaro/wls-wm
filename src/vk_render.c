@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -1131,7 +1133,7 @@ static int score_device_type(VkPhysicalDeviceType type, bool prefer_dgpu) {
     }
 }
 
-static void pick_physical_device(struct swm_vk *vk, bool is_drm) {
+static void pick_physical_device(struct swm_vk *vk, bool is_drm, int drm_fd) {
     uint32_t dev_cnt = 0;
     vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, NULL);
     if (dev_cnt == 0) return;
@@ -1139,6 +1141,18 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm) {
     VkPhysicalDevice *devs = calloc(dev_cnt, sizeof(*devs));
     if (!devs) return;
     vkEnumeratePhysicalDevices(vk->instance, &dev_cnt, devs);
+
+    bool has_drm_rdev = false;
+    int64_t drm_major = 0;
+    int64_t drm_minor = 0;
+    if (is_drm && drm_fd >= 0) {
+        struct stat st;
+        if (fstat(drm_fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+            has_drm_rdev = true;
+            drm_major = (int64_t)major(st.st_rdev);
+            drm_minor = (int64_t)minor(st.st_rdev);
+        }
+    }
 
     bool prefer_dgpu = getenv("SWM_VK_PREFER_DGPU") != NULL;
     int best_score = -1;
@@ -1176,6 +1190,24 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm) {
         int score = score_device_type(p.deviceType, prefer_dgpu);
         if (has_device_ext(devs[i], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
             score += 10;
+        }
+        if (has_drm_rdev &&
+            has_device_ext(devs[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+            VkPhysicalDeviceDrmPropertiesEXT drm_props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceProperties2 p2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &drm_props,
+            };
+            vkGetPhysicalDeviceProperties2(devs[i], &p2);
+            bool match_primary = drm_props.hasPrimary &&
+                drm_props.primaryMajor == drm_major && drm_props.primaryMinor == drm_minor;
+            bool match_render = drm_props.hasRender &&
+                drm_props.renderMajor == drm_major && drm_props.renderMinor == drm_minor;
+            if (match_primary || match_render) {
+                score += 1000;
+            }
         }
         if (score > best_score) {
             best_score = score;
@@ -1231,7 +1263,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         return NULL;
     }
 
-    pick_physical_device(vk, false);
+    pick_physical_device(vk, false, -1);
 
     if (!vk->phys_dev) {
         fprintf(stderr, "[vk] no suitable graphics+present queue found\n");
@@ -1375,7 +1407,7 @@ static void create_fallback_cursor_tex(struct swm_vk *vk) {
     }
 }
 
-struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
+struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
     if (!fbs || fb_count == 0 || fb_count > 4) return NULL;
 
     struct swm_vk *vk = calloc(1, sizeof(*vk));
@@ -1413,7 +1445,7 @@ struct swm_vk *swm_vk_create_drm(const struct swm_drm_fb_desc *fbs, uint32_t fb_
         return NULL;
     }
 
-    pick_physical_device(vk, true);
+    pick_physical_device(vk, true, drm_fd);
 
     if (!vk->phys_dev) {
         fprintf(stderr, "[vk-drm] no Vulkan GPU with DMA-BUF external memory found\n");
