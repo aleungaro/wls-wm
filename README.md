@@ -89,6 +89,7 @@ Two ready-to-use configs are included in the repo:
 | Shortcut | Action |
 |---|---|
 | `Mod+Return` | Spawn terminal (`niri-term`) |
+| `Mod+b` | Spawn default web browser (`xdg-settings`) |
 | `Mod+Tab` | Toggle Scale Windows Overview (or top-left hot corner) |
 | `Mod+h / l` (or Arrows) | Focus left / right column |
 | `Mod+k / j` (or Arrows) | Focus up / down (stack or workspace) |

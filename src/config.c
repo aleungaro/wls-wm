@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char *DEFAULT_CONFIG_TEXT =
+static const char *const DEFAULT_CONFIG_PARTS[] = {
     "# scrollwm configuration (v0.4 — Bare-Metal DRM/KMS + Vulkan edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
@@ -61,7 +61,7 @@ static const char *DEFAULT_CONFIG_TEXT =
     "natural_scroll = false\n"
     "tap_to_click   = true\n"
     "accel_speed    = 0.0\n"
-    "\n"
+    "\n",
     "# Enlightenment-style Remember window rules\n"
     "rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
     "rule = title:Picture-in-Picture, floating=true, sticky=true, width=560px, height=315px\n"
@@ -74,6 +74,7 @@ static const char *DEFAULT_CONFIG_TEXT =
     "\n"
     "# Keybindings\n"
     "bind = Mod+Return,         spawn niri-term\n"
+    "bind = Mod+b,              spawn gtk-launch $(xdg-settings get default-web-browser)\n"
     "bind = Mod+Tab,            toggle-overview\n"
     "bind = Mod+h,              focus-left\n"
     "bind = Mod+Left,           focus-left\n"
@@ -102,7 +103,8 @@ static const char *DEFAULT_CONFIG_TEXT =
     "bind = Mod+F1,             show-hotkeys\n"
     "bind = Mod+Shift+question, show-hotkeys\n"
     "bind = Mod+Shift+r,        reload-config\n"
-    "bind = Mod+Shift+e,        quit\n";
+    "bind = Mod+Shift+e,        quit\n"
+};
 
 static char *trim(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
@@ -230,6 +232,7 @@ void swm_config_init_defaults(struct swm_config *cfg) {
 
     uint32_t m = SWM_MOD_DEFAULT;
     add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "niri-term");
+    add_bind(cfg, m,                 XKB_KEY_b,            SWM_ACT_SPAWN,           "gtk-launch $(xdg-settings get default-web-browser)");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
     add_bind(cfg, m,                 XKB_KEY_Left,         SWM_ACT_FOCUS_LEFT,      NULL);
@@ -795,8 +798,14 @@ static bool write_default_user_config(const char *dir, const char *path) {
     if (!f) {
         return errno == EEXIST;
     }
-    size_t n = strlen(DEFAULT_CONFIG_TEXT);
-    bool ok = (fwrite(DEFAULT_CONFIG_TEXT, 1, n, f) == n);
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(DEFAULT_CONFIG_PARTS) / sizeof(DEFAULT_CONFIG_PARTS[0]); i++) {
+        size_t n = strlen(DEFAULT_CONFIG_PARTS[i]);
+        if (fwrite(DEFAULT_CONFIG_PARTS[i], 1, n, f) != n) {
+            ok = false;
+            break;
+        }
+    }
     fclose(f);
     if (ok) {
         fprintf(stderr, "[config] created default config at %s\n", path);
