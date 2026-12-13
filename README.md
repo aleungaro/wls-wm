@@ -105,3 +105,5 @@ Two ready-to-use configs are included in the repo:
 | `Mod+F1` / `Mod+Shift+?` | Toggle built-in hotkey overlay |
 | `Mod+Shift+r` | Hot-reload config |
 | `Mod+Shift+e` | Quit `scrollwm` |
+| 3-finger swipe L/R / U/D (TTY) | Focus left/right column / switch workspace up/down |
+| 4-finger swipe U/D (TTY) | Open / close Scale Windows Overview |

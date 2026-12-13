@@ -94,6 +94,12 @@ struct drm_backend {
     int inotify_wd;
     struct wl_event_source *inotify_ev;
     uint32_t mods;
+
+    /* Touchpad multi-finger swipe gesture state */
+    int swipe_fingers;
+    double swipe_dx;
+    double swipe_dy;
+    bool swipe_active;
 };
 
 /* ---------- Connector Naming & Hot-Edge Helper ---------- */
@@ -759,6 +765,73 @@ static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointe
     }
 }
 
+static void handle_li_swipe_begin(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (s->session_lock_active || s->show_hotkeys) {
+        drm->swipe_active = false;
+        return;
+    }
+    int fingers = libinput_event_gesture_get_finger_count(gev);
+    if (fingers == 3 || fingers == 4) {
+        drm->swipe_active = true;
+        drm->swipe_fingers = fingers;
+        drm->swipe_dx = 0.0;
+        drm->swipe_dy = 0.0;
+    } else {
+        drm->swipe_active = false;
+    }
+}
+
+static void handle_li_swipe_update(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (!drm->swipe_active || s->session_lock_active || s->show_hotkeys) return;
+    drm->swipe_dx += libinput_event_gesture_get_dx(gev);
+    drm->swipe_dy += libinput_event_gesture_get_dy(gev);
+}
+
+static void handle_li_swipe_end(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (!drm->swipe_active) return;
+    drm->swipe_active = false;
+
+    if (s->session_lock_active || s->show_hotkeys ||
+        libinput_event_gesture_get_cancelled(gev)) {
+        return;
+    }
+
+    const double threshold = 45.0;
+    double dx = drm->swipe_dx;
+    double dy = drm->swipe_dy;
+    double adx = fabs(dx);
+    double ady = fabs(dy);
+    if (adx < threshold && ady < threshold) return;
+
+    if (drm->swipe_fingers == 4) {
+        if (ady >= adx) {
+            if ((dy < 0.0 && !s->layout.overview_active) ||
+                (dy > 0.0 && s->layout.overview_active)) {
+                swm_execute_action(s, SWM_ACT_TOGGLE_OVERVIEW, NULL);
+            }
+        }
+        return;
+    }
+
+    /* 3-finger Niri-style 2D navigation (respects natural_scroll) */
+    double dir_sign = s->config.natural_scroll ? -1.0 : 1.0;
+    if (adx >= ady) {
+        enum swm_action_type act = (dx * dir_sign > 0.0)
+            ? SWM_ACT_FOCUS_RIGHT : SWM_ACT_FOCUS_LEFT;
+        swm_execute_action(s, act, NULL);
+    } else {
+        enum swm_action_type act = (dy * dir_sign > 0.0)
+            ? SWM_ACT_WORKSPACE_DOWN : SWM_ACT_WORKSPACE_UP;
+        swm_execute_action(s, act, NULL);
+    }
+}
+
 static int on_libinput_event(int fd, uint32_t mask, void *data) {
     struct drm_backend *drm = data;
     struct swm_server *s = drm->base.server;
@@ -803,6 +876,15 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
         case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
         case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
             handle_li_axis(drm, libinput_event_get_pointer_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+            handle_li_swipe_begin(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+            handle_li_swipe_update(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+            handle_li_swipe_end(drm, libinput_event_get_gesture_event(ev));
             break;
         default:
             break;
