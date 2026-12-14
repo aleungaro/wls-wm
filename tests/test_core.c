@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include <assert.h>
+#include <libdrm/drm_mode.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -1153,6 +1154,119 @@ static void test_v0100_screencopy_and_dnd(void) {
     printf("[PASS] v0.10.0 screencopy clamping/validation & DnD negotiation/cleanup\n");
 }
 
+static const char *mock_drm_get_output_name(struct swm_backend *b) {
+    (void)b;
+    return "HDMI-A-1";
+}
+
+static void test_v0110_external_display_and_scale(void) {
+    /* 1. output-scale & switch-output config parsing */
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+
+    const char *cfg_path = "/tmp/scrollwm_v0110_cfg.conf";
+    FILE *f = fopen(cfg_path, "w");
+    assert(f != NULL);
+    fprintf(f,
+            "bind = Mod+F2, output-scale 1.5\n"
+            "bind = Mod+F3, output-scale 0.25\n"
+            "bind = Mod+F4, switch-output\n"
+            "bind = Mod+F5, switch-output DP-1\n");
+    fclose(f);
+
+    assert(swm_config_load_file(&cfg, cfg_path));
+    swm_config_resolve_mod(&cfg, false);
+
+    const struct swm_keybind *b_sc1 = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_F2);
+    assert(b_sc1 && b_sc1->action == SWM_ACT_OUTPUT_SCALE &&
+           b_sc1->arg && strcmp(b_sc1->arg, "1.5") == 0);
+
+    const struct swm_keybind *b_sc2 = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_F3);
+    assert(b_sc2 && b_sc2->action == SWM_ACT_OUTPUT_SCALE &&
+           b_sc2->arg && strcmp(b_sc2->arg, "0.25") == 0);
+
+    const struct swm_keybind *b_sw1 = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_F4);
+    assert(b_sw1 && b_sw1->action == SWM_ACT_SWITCH_OUTPUT && b_sw1->arg == NULL);
+
+    const struct swm_keybind *b_sw2 = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_F5);
+    assert(b_sw2 && b_sw2->action == SWM_ACT_SWITCH_OUTPUT &&
+           b_sw2->arg && strcmp(b_sw2->arg, "DP-1") == 0);
+
+    /* Reject invalid output-scale and switch-output syntax */
+    const char *bad_path = "/tmp/scrollwm_v0110_bad.conf";
+    const char *bad_cases[] = {
+        "bind = Mod+F6, output-scale\n",
+        "bind = Mod+F7, output-scale abc\n",
+        "bind = Mod+F8, output-scale -1.0\n",
+        "bind = Mod+F9, switch-output DP 1\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+        f = fopen(bad_path, "w");
+        assert(f != NULL);
+        fputs(bad_cases[i], f);
+        fclose(f);
+        assert(!swm_config_load_file(&cfg, bad_path));
+    }
+    unlink(bad_path);
+    unlink(cfg_path);
+    swm_config_free(&cfg);
+
+    /* 2. DRM connector name formatting */
+    char cname[32];
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_eDP, 1, cname, sizeof(cname)) == 5);
+    assert(strcmp(cname, "eDP-1") == 0);
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_DisplayPort, 1, cname, sizeof(cname)) == 4);
+    assert(strcmp(cname, "DP-1") == 0);
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_HDMIA, 1, cname, sizeof(cname)) == 8);
+    assert(strcmp(cname, "HDMI-A-1") == 0);
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_USB, 1, cname, sizeof(cname)) == 5);
+    assert(strcmp(cname, "USB-1") == 0);
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_VGA, 2, cname, sizeof(cname)) == 5);
+    assert(strcmp(cname, "VGA-2") == 0);
+    assert(swm_drm_format_connector_name(999, 3, cname, sizeof(cname)) == 9);
+    assert(strcmp(cname, "Unknown-3") == 0);
+
+    /* Truncation safety on tiny buffer */
+    char tiny[5];
+    assert(swm_drm_format_connector_name(DRM_MODE_CONNECTOR_HDMIA, 1, tiny, sizeof(tiny)) == 4);
+    assert(strcmp(tiny, "HDMI") == 0);
+
+    /* 3. IPC state JSON includes output name + cursor re-rasterization on scale change */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    swm_config_init_defaults(&s.config);
+    swm_layout_init(&s.layout, 1920.0, 1080.0, 1.0);
+
+    char state[4096];
+    swm_ipc_format_state(&s, state, sizeof(state));
+    assert(strstr(state, "\"output\":{\"name\":\"nested\"") != NULL);
+
+    struct swm_backend_ops mock_ops;
+    memset(&mock_ops, 0, sizeof(mock_ops));
+    mock_ops.get_output_name = mock_drm_get_output_name;
+    struct swm_backend mock_be = { .ops = &mock_ops, .server = &s, .is_drm = true };
+    s.backend = &mock_be;
+
+    swm_ipc_format_state(&s, state, sizeof(state));
+    assert(strstr(state, "\"output\":{\"name\":\"HDMI-A-1\"") != NULL);
+    assert(strstr(state, "\"drm\":true") != NULL);
+
+    /* Cursor re-rasterizes at new scale */
+    swm_cursor_init(&s);
+    swm_cursor_set_shape(&s, 9 /* TEXT, hot=(7,7) */);
+    assert(s.cursor_phys_hot_x == 7 && s.cursor_phys_hot_y == 7);
+    s.cursor_dirty = false;
+    s.layout.scale = 2.0;
+    swm_cursor_on_scale_change(&s);
+    assert(s.cursor_dirty);
+    assert(s.cursor_phys_hot_x == 14 && s.cursor_phys_hot_y == 14);
+
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+
+    printf("[PASS] v0.11.0 output-scale/switch-output config, DRM connector names & IPC output name\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1173,6 +1287,7 @@ int main(void) {
     test_v082_hardening_invariants();
     test_v090_input_config_and_ipc();
     test_v0100_screencopy_and_dnd();
+    test_v0110_external_display_and_scale();
     printf("All scrollwm tests passed!\n");
     return 0;
 }

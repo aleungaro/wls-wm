@@ -9,12 +9,14 @@
 #include <libinput.h>
 #include <libseat.h>
 #include <linux/input-event-codes.h>
+#include <linux/netlink.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
@@ -95,6 +97,11 @@ struct drm_backend {
     int inotify_fd;
     int inotify_wd;
     struct wl_event_source *inotify_ev;
+
+    /* DRM hotplug uevent listener (NETLINK_KOBJECT_UEVENT; zero libudev dep) */
+    int uevent_fd;
+    struct wl_event_source *uevent_ev;
+
     uint32_t mods;
     bool debug_input;
 
@@ -105,24 +112,7 @@ struct drm_backend {
     bool swipe_active;
 };
 
-/* ---------- Connector Naming & Hot-Edge Helper ---------- */
-
-static const char *connector_type_str(uint32_t type) {
-    switch (type) {
-    case DRM_MODE_CONNECTOR_VGA:         return "VGA";
-    case DRM_MODE_CONNECTOR_DVII:        return "DVI-I";
-    case DRM_MODE_CONNECTOR_DVID:        return "DVI-D";
-    case DRM_MODE_CONNECTOR_DVIA:        return "DVI-A";
-    case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
-    case DRM_MODE_CONNECTOR_HDMIA:       return "HDMI-A";
-    case DRM_MODE_CONNECTOR_HDMIB:       return "HDMI-B";
-    case DRM_MODE_CONNECTOR_eDP:         return "eDP";
-    case DRM_MODE_CONNECTOR_DSI:         return "DSI";
-    case DRM_MODE_CONNECTOR_LVDS:        return "LVDS";
-    case DRM_MODE_CONNECTOR_VIRTUAL:     return "Virtual";
-    default:                             return "Unknown";
-    }
-}
+/* ---------- Hot-Edge Helper ---------- */
 
 static enum swm_edge_zone drm_detect_edge(const struct swm_layout *l, double x, double y) {
     const double edge = 6.0;
@@ -971,6 +961,149 @@ static int on_seat_event(int fd, uint32_t mask, void *data) {
 
 /* ---------- DRM Mode & Scanout Setup ---------- */
 
+static drmModeModeInfo select_connector_mode(const drmModeConnector *conn,
+                                             int req_w, int req_h, int req_hz) {
+    drmModeModeInfo mode = conn->modes[0];
+    bool found = false;
+    if (req_w > 0 && req_h > 0) {
+        int best_hz = 0;
+        for (int i = 0; i < conn->count_modes; i++) {
+            const drmModeModeInfo *m = &conn->modes[i];
+            if (m->hdisplay == (uint16_t)req_w && m->vdisplay == (uint16_t)req_h) {
+                if (req_hz > 0 && abs((int)m->vrefresh - req_hz) <= 1) {
+                    mode = *m;
+                    found = true;
+                    break;
+                }
+                if ((int)m->vrefresh > best_hz) {
+                    best_hz = (int)m->vrefresh;
+                    mode = *m;
+                    found = true;
+                }
+            }
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < conn->count_modes; i++) {
+            if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
+                mode = conn->modes[i];
+                break;
+            }
+        }
+    }
+    return mode;
+}
+
+static uint32_t pick_crtc_for_connector(int drm_fd, const drmModeRes *res,
+                                        const drmModeConnector *conn) {
+    uint32_t crtc_id = 0;
+    if (conn->encoder_id) {
+        drmModeEncoder *enc = drmModeGetEncoder(drm_fd, conn->encoder_id);
+        if (enc) {
+            if (enc->crtc_id) crtc_id = enc->crtc_id;
+            drmModeFreeEncoder(enc);
+        }
+    }
+    if (crtc_id == 0) {
+        for (int i = 0; i < conn->count_encoders && crtc_id == 0; i++) {
+            drmModeEncoder *enc = drmModeGetEncoder(drm_fd, conn->encoders[i]);
+            if (!enc) continue;
+            for (int c = 0; c < res->count_crtcs; c++) {
+                if (enc->possible_crtcs & (1u << c)) {
+                    crtc_id = res->crtcs[c];
+                    break;
+                }
+            }
+            drmModeFreeEncoder(enc);
+        }
+    }
+    return crtc_id;
+}
+
+static void free_scanout_fb_set(int drm_fd, struct gbm_bo *bos[DRM_FB_COUNT],
+                                uint32_t fbs[DRM_FB_COUNT], int fds[DRM_FB_COUNT]) {
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        if (fbs[i] && drm_fd >= 0) drmModeRmFB(drm_fd, fbs[i]);
+        fbs[i] = 0;
+        if (fds[i] >= 0) close(fds[i]);
+        fds[i] = -1;
+        if (bos[i]) gbm_bo_destroy(bos[i]);
+        bos[i] = NULL;
+    }
+}
+
+static bool alloc_scanout_fb_set(struct drm_backend *drm, uint32_t w, uint32_t h,
+                                 struct gbm_bo *bos[DRM_FB_COUNT],
+                                 uint32_t fbs[DRM_FB_COUNT],
+                                 int fds[DRM_FB_COUNT],
+                                 struct swm_drm_fb_desc descs[DRM_FB_COUNT]) {
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        bos[i] = NULL;
+        fbs[i] = 0;
+        fds[i] = -1;
+    }
+
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        struct gbm_bo *bo = gbm_bo_create(
+            drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+        if (!bo) {
+            bo = gbm_bo_create(drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+                               GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+        }
+        if (!bo) {
+            fprintf(stderr, "[drm] gbm_bo_create failed for scanout[%u] (%ux%u)\n", i, w, h);
+            free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
+            return false;
+        }
+        bos[i] = bo;
+
+        int fd = gbm_bo_get_fd(bo);
+        if (fd < 0) {
+            fprintf(stderr, "[drm] gbm_bo_get_fd failed\n");
+            free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
+            return false;
+        }
+        fds[i] = fd;
+
+        uint32_t handle = gbm_bo_get_handle(bo).u32;
+        uint32_t stride = gbm_bo_get_stride(bo);
+        uint32_t offset = gbm_bo_get_offset(bo, 0);
+        uint64_t mod    = gbm_bo_get_modifier(bo);
+
+        uint32_t handles[4] = { handle, 0, 0, 0 };
+        uint32_t pitches[4] = { stride, 0, 0, 0 };
+        uint32_t offsets[4] = { offset, 0, 0, 0 };
+        uint64_t mods[4]    = { mod, 0, 0, 0 };
+        int ret = -1;
+        if (mod != DRM_FORMAT_MOD_INVALID) {
+            ret = drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                             handles, pitches, offsets, mods,
+                                             &fbs[i], DRM_MODE_FB_MODIFIERS);
+        }
+        if (ret != 0) {
+            ret = drmModeAddFB2(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                handles, pitches, offsets, &fbs[i], 0);
+        }
+        if (ret != 0) {
+            fprintf(stderr, "[drm] drmModeAddFB2 failed for scanout[%u]\n", i);
+            free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
+            return false;
+        }
+
+        descs[i] = (struct swm_drm_fb_desc){
+            .dmabuf_fd = fd,
+            .width = w,
+            .height = h,
+            .stride = stride,
+            .offset = offset,
+            .drm_format = DRM_FORMAT_XRGB8888,
+            .modifier = mod,
+        };
+    }
+    return true;
+}
+
 static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int req_hz) {
     struct swm_server *s = drm->base.server;
     drmModeRes *res = drmModeGetResources(drm->drm_fd);
@@ -985,8 +1118,8 @@ static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int r
         if (!conn) continue;
         if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0) {
             char name[32];
-            snprintf(name, sizeof(name), "%s-%u",
-                     connector_type_str(conn->connector_type), conn->connector_type_id);
+            swm_drm_format_connector_name(conn->connector_type, conn->connector_type_id,
+                                          name, sizeof(name));
             fprintf(stderr, "[drm] detected output %s (%dx%d@%dHz)\n",
                     name, conn->modes[0].hdisplay, conn->modes[0].vdisplay,
                     conn->modes[0].vrefresh);
@@ -1018,59 +1151,9 @@ static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int r
 
     drm->connector_id = chosen->connector_id;
     snprintf(drm->output_name, sizeof(drm->output_name), "%s", chosen_name);
+    drm->mode = select_connector_mode(chosen, req_w, req_h, req_hz);
 
-    /* Select best mode: exact WxH@Hz -> exact WxH highest Hz -> preferred -> modes[0] */
-    drm->mode = chosen->modes[0];
-    bool found = false;
-    if (req_w > 0 && req_h > 0) {
-        int best_hz = 0;
-        for (int i = 0; i < chosen->count_modes; i++) {
-            drmModeModeInfo *m = &chosen->modes[i];
-            if (m->hdisplay == (uint16_t)req_w && m->vdisplay == (uint16_t)req_h) {
-                if (req_hz > 0 && abs((int)m->vrefresh - req_hz) <= 1) {
-                    drm->mode = *m;
-                    found = true;
-                    break;
-                }
-                if ((int)m->vrefresh > best_hz) {
-                    best_hz = (int)m->vrefresh;
-                    drm->mode = *m;
-                    found = true;
-                }
-            }
-        }
-    }
-    if (!found) {
-        for (int i = 0; i < chosen->count_modes; i++) {
-            if (chosen->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
-                drm->mode = chosen->modes[i];
-                break;
-            }
-        }
-    }
-
-    /* Pick CRTC for chosen connector */
-    uint32_t crtc_id = 0;
-    if (chosen->encoder_id) {
-        drmModeEncoder *enc = drmModeGetEncoder(drm->drm_fd, chosen->encoder_id);
-        if (enc) {
-            if (enc->crtc_id) crtc_id = enc->crtc_id;
-            drmModeFreeEncoder(enc);
-        }
-    }
-    if (crtc_id == 0) {
-        for (int i = 0; i < chosen->count_encoders && crtc_id == 0; i++) {
-            drmModeEncoder *enc = drmModeGetEncoder(drm->drm_fd, chosen->encoders[i]);
-            if (!enc) continue;
-            for (int c = 0; c < res->count_crtcs; c++) {
-                if (enc->possible_crtcs & (1u << c)) {
-                    crtc_id = res->crtcs[c];
-                    break;
-                }
-            }
-            drmModeFreeEncoder(enc);
-        }
-    }
+    uint32_t crtc_id = pick_crtc_for_connector(drm->drm_fd, res, chosen);
 
     drmModeFreeConnector(chosen);
     drmModeFreeResources(res);
@@ -1092,66 +1175,9 @@ static bool alloc_scanout_buffers(struct drm_backend *drm, struct swm_drm_fb_des
         fprintf(stderr, "[drm] gbm_create_device failed\n");
         return false;
     }
-
-    uint32_t w = drm->mode.hdisplay;
-    uint32_t h = drm->mode.vdisplay;
-
-    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
-        struct gbm_bo *bo = gbm_bo_create(
-            drm->gbm, w, h, GBM_FORMAT_XRGB8888,
-            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
-        if (!bo) {
-            bo = gbm_bo_create(drm->gbm, w, h, GBM_FORMAT_XRGB8888,
-                               GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
-        }
-        if (!bo) {
-            fprintf(stderr, "[drm] gbm_bo_create failed for scanout[%u]\n", i);
-            return false;
-        }
-        drm->scanout_bos[i] = bo;
-
-        int fd = gbm_bo_get_fd(bo);
-        if (fd < 0) {
-            fprintf(stderr, "[drm] gbm_bo_get_fd failed\n");
-            return false;
-        }
-        drm->scanout_fds[i] = fd;
-
-        uint32_t handle = gbm_bo_get_handle(bo).u32;
-        uint32_t stride = gbm_bo_get_stride(bo);
-        uint32_t offset = gbm_bo_get_offset(bo, 0);
-        uint64_t mod    = gbm_bo_get_modifier(bo);
-
-        uint32_t handles[4] = { handle, 0, 0, 0 };
-        uint32_t pitches[4] = { stride, 0, 0, 0 };
-        uint32_t offsets[4] = { offset, 0, 0, 0 };
-        uint64_t mods[4]    = { mod, 0, 0, 0 };
-        int ret = -1;
-        if (mod != DRM_FORMAT_MOD_INVALID) {
-            ret = drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
-                                             handles, pitches, offsets, mods,
-                                             &drm->scanout_fbs[i], DRM_MODE_FB_MODIFIERS);
-        }
-        if (ret != 0) {
-            ret = drmModeAddFB2(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
-                                handles, pitches, offsets, &drm->scanout_fbs[i], 0);
-        }
-        if (ret != 0) {
-            fprintf(stderr, "[drm] drmModeAddFB2 failed for scanout[%u]\n", i);
-            return false;
-        }
-
-        out_descs[i] = (struct swm_drm_fb_desc){
-            .dmabuf_fd = fd,
-            .width = w,
-            .height = h,
-            .stride = stride,
-            .offset = offset,
-            .drm_format = DRM_FORMAT_XRGB8888,
-            .modifier = mod,
-        };
-    }
-    return true;
+    return alloc_scanout_fb_set(drm, drm->mode.hdisplay, drm->mode.vdisplay,
+                                drm->scanout_bos, drm->scanout_fbs,
+                                drm->scanout_fds, out_descs);
 }
 
 /* ---------- Backend Ops ---------- */
@@ -1160,6 +1186,261 @@ static void drm_get_size(struct swm_backend *b, int *out_w, int *out_h) {
     struct drm_backend *drm = (struct drm_backend *)b;
     if (out_w) *out_w = (int)drm->mode.hdisplay;
     if (out_h) *out_h = (int)drm->mode.vdisplay;
+}
+
+static const char *drm_get_output_name(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    return drm->output_name[0] != '\0' ? drm->output_name : NULL;
+}
+
+static void rebind_old_scanout_fbs(struct drm_backend *drm) {
+    struct swm_server *s = drm->base.server;
+    if (!s || !s->vk || !drm->scanout_bos[0] || drm->scanout_fds[0] < 0) return;
+    struct swm_drm_fb_desc old_descs[DRM_FB_COUNT];
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        if (!drm->scanout_bos[i] || drm->scanout_fds[i] < 0) return;
+        old_descs[i] = (struct swm_drm_fb_desc){
+            .dmabuf_fd = drm->scanout_fds[i],
+            .width = drm->mode.hdisplay,
+            .height = drm->mode.vdisplay,
+            .stride = gbm_bo_get_stride(drm->scanout_bos[i]),
+            .offset = gbm_bo_get_offset(drm->scanout_bos[i], 0),
+            .drm_format = DRM_FORMAT_XRGB8888,
+            .modifier = gbm_bo_get_modifier(drm->scanout_bos[i]),
+        };
+    }
+    swm_vk_rebind_drm_fbs(s->vk, old_descs, DRM_FB_COUNT);
+}
+
+static bool drm_switch_output(struct swm_backend *b, const char *name) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    struct swm_server *s = drm->base.server;
+    if (!drm->seat_active || drm->drm_fd < 0 || !drm->gbm || !s->vk) {
+        return false;
+    }
+
+    drmModeRes *res = drmModeGetResources(drm->drm_fd);
+    if (!res) return false;
+
+    drmModeConnector *conns[16];
+    char names[16][32];
+    int count = 0;
+    int cur_idx = -1;
+    int target_idx = -1;
+
+    for (int i = 0; i < res->count_connectors && count < 16; i++) {
+        drmModeConnector *c = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        if (!c) continue;
+        if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
+            swm_drm_format_connector_name(c->connector_type, c->connector_type_id,
+                                          names[count], sizeof(names[count]));
+            if (c->connector_id == drm->connector_id) {
+                cur_idx = count;
+            }
+            if (name && name[0] != '\0' && strcmp(names[count], name) == 0) {
+                target_idx = count;
+            }
+            conns[count++] = c;
+        } else {
+            drmModeFreeConnector(c);
+        }
+    }
+
+    if (count == 0) {
+        fprintf(stderr, "[drm] switch-output: no connected outputs available\n");
+        drmModeFreeResources(res);
+        return false;
+    }
+
+    if (name && name[0] != '\0') {
+        if (target_idx < 0) {
+            fprintf(stderr, "[drm] switch-output: connector '%s' not connected\n", name);
+            for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
+            drmModeFreeResources(res);
+            return false;
+        }
+        if (target_idx == cur_idx) {
+            for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
+            drmModeFreeResources(res);
+            return true;
+        }
+    } else {
+        if (cur_idx >= 0) {
+            if (count < 2) {
+                for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
+                drmModeFreeResources(res);
+                return false;
+            }
+            target_idx = (cur_idx + 1) % count;
+        } else {
+            target_idx = 0;
+        }
+    }
+
+    drmModeConnector *target = conns[target_idx];
+    uint32_t new_conn_id = target->connector_id;
+    drmModeModeInfo new_mode = select_connector_mode(target, 0, 0, 0);
+    uint32_t new_crtc_id = pick_crtc_for_connector(drm->drm_fd, res, target);
+    char new_name[32];
+    memcpy(new_name, names[target_idx], sizeof(new_name));
+    new_name[sizeof(new_name) - 1] = '\0';
+
+    for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
+    drmModeFreeResources(res);
+
+    if (new_crtc_id == 0) {
+        fprintf(stderr, "[drm] switch-output: no CRTC available for %s\n", new_name);
+        return false;
+    }
+
+    struct gbm_bo *new_bos[DRM_FB_COUNT];
+    uint32_t new_fbs[DRM_FB_COUNT];
+    int new_fds[DRM_FB_COUNT];
+    struct swm_drm_fb_desc new_descs[DRM_FB_COUNT];
+    if (!alloc_scanout_fb_set(drm, new_mode.hdisplay, new_mode.vdisplay,
+                              new_bos, new_fbs, new_fds, new_descs)) {
+        return false;
+    }
+
+    /* Rebind Vulkan scanout FBs BEFORE touching the active CRTC/cursor */
+    if (!swm_vk_rebind_drm_fbs(s->vk, new_descs, DRM_FB_COUNT)) {
+        fprintf(stderr, "[drm] switch-output: swm_vk_rebind_drm_fbs failed for %s\n", new_name);
+        rebind_old_scanout_fbs(drm);
+        free_scanout_fb_set(drm->drm_fd, new_bos, new_fbs, new_fds);
+        return false;
+    }
+
+    /* Release any pending/active direct-scanout client buffers before modeset */
+    release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
+    release_scanout_slot(drm, &drm->scanout_active, NULL);
+
+    /* Turn off old CRTC if switching to a different CRTC */
+    if (drm->crtc_id != 0 && new_crtc_id != drm->crtc_id) {
+        if (drm->hw_cursor_ok) {
+            drmModeSetCursor(drm->drm_fd, drm->crtc_id, 0, 0, 0);
+        }
+        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
+    }
+
+    drmModeCrtc *new_saved_crtc = drmModeGetCrtc(drm->drm_fd, new_crtc_id);
+    if (drmModeSetCrtc(drm->drm_fd, new_crtc_id, new_fbs[0],
+                       0, 0, &new_conn_id, 1, &new_mode) != 0) {
+        fprintf(stderr, "[drm] switch-output: drmModeSetCrtc(%s) failed: %s\n",
+                new_name, strerror(errno));
+        if (new_saved_crtc) drmModeFreeCrtc(new_saved_crtc);
+        /* Roll back Vulkan scanout FBs, old CRTC, and HW cursor before freeing new BOs */
+        rebind_old_scanout_fbs(drm);
+        if (drm->crtc_id != 0 && drm->scanout_fbs[0] != 0) {
+            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[0],
+                           0, 0, &drm->connector_id, 1, &drm->mode);
+            if (drm->hw_cursor_ok && drm->cursor_bo) {
+                drm_update_cursor(&drm->base);
+            }
+        }
+        free_scanout_fb_set(drm->drm_fd, new_bos, new_fbs, new_fds);
+        return false;
+    }
+
+    /* Commit: free old scanout BOs/FBs/fds with zero leaks */
+    if (drm->saved_crtc) drmModeFreeCrtc(drm->saved_crtc);
+    drm->saved_crtc = new_saved_crtc;
+    free_scanout_fb_set(drm->drm_fd, drm->scanout_bos, drm->scanout_fbs, drm->scanout_fds);
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
+        drm->scanout_bos[i] = new_bos[i];
+        drm->scanout_fbs[i] = new_fbs[i];
+        drm->scanout_fds[i] = new_fds[i];
+    }
+
+    drm->connector_id = new_conn_id;
+    drm->crtc_id = new_crtc_id;
+    drm->mode = new_mode;
+    memcpy(drm->output_name, new_name, sizeof(drm->output_name));
+    drm->output_name[sizeof(drm->output_name) - 1] = '\0';
+    drm->back_idx = 1;
+    drm->page_flip_pending = false;
+    drm->output_off = false;
+    drm->base.present_deferred = false;
+    s->host_frame_pending = false;
+
+    drm->vrr_capable = false;
+    drm->vrr_prop_id = 0;
+    drm->vrr_enabled = false;
+    drm->dpms_prop_id = 0;
+    detect_vrr_properties(drm);
+
+    if (drm->mode.vrefresh > 0) {
+        s->config.output_hz = (int)drm->mode.vrefresh;
+    }
+
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double new_vw = (double)drm->mode.hdisplay / sc;
+    double new_vh = (double)drm->mode.vdisplay / sc;
+    if (s->pointer_x > new_vw - 1.0) s->pointer_x = new_vw - 1.0;
+    if (s->pointer_y > new_vh - 1.0) s->pointer_y = new_vh - 1.0;
+    if (s->pointer_x < 0.0) s->pointer_x = 0.0;
+    if (s->pointer_y < 0.0) s->pointer_y = 0.0;
+
+    swm_layout_resize_viewport(&s->layout, new_vw, new_vh, sc);
+    if (drm->cursor_bo) {
+        uint32_t handle = gbm_bo_get_handle(drm->cursor_bo).u32;
+        drm->hw_cursor_ok = (drmModeSetCursor(drm->drm_fd, drm->crtc_id, handle,
+                                              SWM_CURSOR_SIZE, SWM_CURSOR_SIZE) == 0);
+        if (drm->hw_cursor_ok) {
+            drm_update_cursor(&drm->base);
+        }
+    }
+    swm_cursor_on_scale_change(s);
+    swm_output_broadcast_mode(s);
+    swm_layer_arrange(s);
+    swm_configure_all_views(s);
+    swm_ipc_mark_dirty(s);
+    swm_schedule_redraw(s);
+
+    fprintf(stderr, "[drm] switched output -> %s (%ux%u@%uHz, vrr=%s)\n",
+            drm->output_name, drm->mode.hdisplay, drm->mode.vdisplay, drm->mode.vrefresh,
+            drm->vrr_capable ? "capable" : "no");
+    return true;
+}
+
+static int on_uevent(int fd, uint32_t mask, void *data) {
+    struct drm_backend *drm = data;
+    (void)mask;
+    bool drm_hotplug = false;
+    char buf[4096];
+
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+        if (n <= 0) break;
+        buf[n] = '\0';
+
+        bool is_drm = false;
+        bool is_hotplug = false;
+        ssize_t pos = 0;
+        while (pos < n) {
+            const char *tok = buf + pos;
+            if (strcmp(tok, "SUBSYSTEM=drm") == 0) {
+                is_drm = true;
+            } else if (strcmp(tok, "HOTPLUG=1") == 0) {
+                is_hotplug = true;
+            }
+            pos += (ssize_t)strlen(tok) + 1;
+        }
+        if (is_drm && is_hotplug) {
+            drm_hotplug = true;
+        }
+    }
+
+    if (drm_hotplug && drm->seat_active && drm->drm_fd >= 0 && drm->connector_id != 0) {
+        drmModeConnector *cur = drmModeGetConnector(drm->drm_fd, drm->connector_id);
+        bool disconnected = (!cur || cur->connection != DRM_MODE_CONNECTED || cur->count_modes == 0);
+        if (cur) drmModeFreeConnector(cur);
+        if (disconnected) {
+            fprintf(stderr, "[drm] hotplug: active output %s disconnected, failing over\n",
+                    drm->output_name);
+            drm_switch_output(&drm->base, NULL);
+        }
+    }
+    return 0;
 }
 
 static bool drm_has_hw_cursor(struct swm_backend *b) {
@@ -1254,6 +1535,8 @@ static bool drm_present_frame(struct swm_backend *b) {
 static void drm_destroy(struct swm_backend *b) {
     struct drm_backend *drm = (struct drm_backend *)b;
 
+    if (drm->uevent_ev) wl_event_source_remove(drm->uevent_ev);
+    if (drm->uevent_fd >= 0) close(drm->uevent_fd);
     if (drm->inotify_ev) wl_event_source_remove(drm->inotify_ev);
     if (drm->inotify_fd >= 0) close(drm->inotify_fd);
     if (drm->li_ev) wl_event_source_remove(drm->li_ev);
@@ -1282,11 +1565,7 @@ static void drm_destroy(struct swm_backend *b) {
         }
         if (drm->saved_crtc) drmModeFreeCrtc(drm->saved_crtc);
 
-        for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
-            if (drm->scanout_fbs[i]) drmModeRmFB(drm->drm_fd, drm->scanout_fbs[i]);
-            if (drm->scanout_fds[i] >= 0) close(drm->scanout_fds[i]);
-            if (drm->scanout_bos[i]) gbm_bo_destroy(drm->scanout_bos[i]);
-        }
+        free_scanout_fb_set(drm->drm_fd, drm->scanout_bos, drm->scanout_fbs, drm->scanout_fds);
         if (drm->cursor_bo) gbm_bo_destroy(drm->cursor_bo);
         if (drm->gbm) gbm_device_destroy(drm->gbm);
 
@@ -1309,6 +1588,8 @@ static const struct swm_backend_ops drm_ops = {
     .update_cursor = drm_update_cursor,
     .apply_input_config = drm_apply_input_config,
     .set_output_power = drm_set_output_power,
+    .switch_output = drm_switch_output,
+    .get_output_name = drm_get_output_name,
 };
 
 struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz) {
@@ -1321,6 +1602,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->drm_fd = -1;
     drm->drm_dev_id = -1;
     drm->inotify_fd = -1;
+    drm->uevent_fd = -1;
     drm->debug_input = getenv("SWM_DEBUG_INPUT") != NULL;
     init_scanout_slot(&drm->scanout_active);
     init_scanout_slot(&drm->scanout_pending);
@@ -1439,6 +1721,24 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         if (drm->inotify_wd >= 0) {
             drm->inotify_ev = wl_event_loop_add_fd(s->loop, drm->inotify_fd,
                                                    WL_EVENT_READABLE, on_inotify_event, drm);
+        }
+    }
+
+    /* Initialize NETLINK_KOBJECT_UEVENT listener for DRM hotplug failover (0 new deps) */
+    drm->uevent_fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                            NETLINK_KOBJECT_UEVENT);
+    if (drm->uevent_fd >= 0) {
+        struct sockaddr_nl nl;
+        memset(&nl, 0, sizeof(nl));
+        nl.nl_family = AF_NETLINK;
+        nl.nl_pid = 0;
+        nl.nl_groups = 1;
+        if (bind(drm->uevent_fd, (struct sockaddr *)&nl, sizeof(nl)) == 0) {
+            drm->uevent_ev = wl_event_loop_add_fd(s->loop, drm->uevent_fd,
+                                                  WL_EVENT_READABLE, on_uevent, drm);
+        } else {
+            close(drm->uevent_fd);
+            drm->uevent_fd = -1;
         }
     }
 

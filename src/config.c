@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +52,8 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   move-left | move-right | move-workspace-up | move-workspace-down | move-to-workspace <N>\n"
     "#   consume-window | expel-window | cycle-width | maximize-column | toggle-fullscreen\n"
     "#   resize-grow | resize-shrink | center-column | toggle-floating | toggle-sticky\n"
-    "#   toggle-overview | close | show-hotkeys | reload-config | quit\n"
+    "#   toggle-overview | close | show-hotkeys | reload-config\n"
+    "#   output-off | output-on | output-scale <f> | switch-output [name] | quit\n"
     "\n"
     "backend        = auto\n"
     "output         = auto\n"
@@ -582,7 +584,25 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
     else if (streq_ci(s, "reload-config"))         { *out_act = SWM_ACT_RELOAD_CONFIG; return true; }
     else if (streq_ci(s, "output-off"))            { *out_act = SWM_ACT_OUTPUT_OFF; return true; }
     else if (streq_ci(s, "output-on"))             { *out_act = SWM_ACT_OUTPUT_ON; return true; }
-    else if (streq_ci(s, "quit"))                  { *out_act = SWM_ACT_QUIT; return true; }
+    else if (streq_ci(s, "output-scale")) {
+        if (!arg) return false;
+        char *end = NULL;
+        double sc = strtod(arg, &end);
+        if (end == arg || *end != '\0' || !isfinite(sc) || sc <= 0.0) return false;
+        *out_act = SWM_ACT_OUTPUT_SCALE;
+        *out_arg = arg;
+        return true;
+    } else if (streq_ci(s, "switch-output")) {
+        if (arg) {
+            if (strlen(arg) >= 32) return false;
+            for (const char *p = arg; *p; p++) {
+                if (isspace((unsigned char)*p)) return false;
+            }
+        }
+        *out_act = SWM_ACT_SWITCH_OUTPUT;
+        *out_arg = arg;
+        return true;
+    } else if (streq_ci(s, "quit"))                { *out_act = SWM_ACT_QUIT; return true; }
     return false;
 }
 

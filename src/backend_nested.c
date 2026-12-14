@@ -2,6 +2,7 @@
 #include "xdg-shell-client-protocol.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -244,6 +245,8 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
                 s->backend->ops->apply_input_config(s->backend);
             }
             swm_fractional_scale_notify_all(s);
+            swm_output_broadcast_scale(s);
+            swm_cursor_on_scale_change(s);
             swm_layer_arrange(s);
             swm_configure_all_views(s);
             s->overlay_dirty = true;
@@ -258,6 +261,42 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     case SWM_ACT_OUTPUT_ON:
         if (s->backend && s->backend->ops->set_output_power) {
             s->backend->ops->set_output_power(s->backend, true);
+        }
+        break;
+    case SWM_ACT_OUTPUT_SCALE:
+        if (arg) {
+            char *end = NULL;
+            double sc = strtod(arg, &end);
+            if (end != arg && *end == '\0' && isfinite(sc) && sc > 0.0) {
+                if (sc < 0.5) sc = 0.5;
+                if (sc > 4.0) sc = 4.0;
+                int phys_w = 0, phys_h = 0;
+                if (s->backend && s->backend->ops && s->backend->ops->get_size) {
+                    s->backend->ops->get_size(s->backend, &phys_w, &phys_h);
+                }
+                if (phys_w <= 0 || phys_h <= 0) {
+                    double old_sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+                    phys_w = (int)llround(s->layout.viewport_w * old_sc);
+                    phys_h = (int)llround(s->layout.viewport_h * old_sc);
+                }
+                if (phys_w > 0 && phys_h > 0) {
+                    s->config.output_scale = sc;
+                    swm_layout_resize_viewport(&s->layout,
+                                               (double)phys_w / sc,
+                                               (double)phys_h / sc, sc);
+                    swm_layer_arrange(s);
+                    swm_configure_all_views(s);
+                    swm_fractional_scale_notify_all(s);
+                    swm_output_broadcast_scale(s);
+                    swm_cursor_on_scale_change(s);
+                    swm_schedule_redraw(s);
+                }
+            }
+        }
+        break;
+    case SWM_ACT_SWITCH_OUTPUT:
+        if (s->backend && s->backend->ops && s->backend->ops->switch_output) {
+            s->backend->ops->switch_output(s->backend, arg);
         }
         break;
     case SWM_ACT_QUIT:
@@ -743,6 +782,11 @@ static void nested_get_size(struct swm_backend *b, int *out_w, int *out_h) {
     if (out_h) *out_h = nb->height;
 }
 
+static const char *nested_get_output_name(struct swm_backend *b) {
+    (void)b;
+    return "nested";
+}
+
 static void on_host_frame_cb(void *data, struct wl_callback *cb, uint32_t time) {
     struct nested_backend *nb = data;
     (void)time;
@@ -796,6 +840,7 @@ static const struct swm_backend_ops nested_ops = {
     .get_size = nested_get_size,
     .prepare_frame = nested_prepare_frame,
     .request_frame = nested_request_frame,
+    .get_output_name = nested_get_output_name,
 };
 
 struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, int height) {

@@ -854,6 +854,42 @@ void swm_surface_send_output_enter(struct swm_surface *surf) {
     }
 }
 
+void swm_output_broadcast_scale(struct swm_server *s) {
+    if (!s) return;
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    int32_t int_scale = (int32_t)ceil(sc);
+    if (int_scale < 1) int_scale = 1;
+    struct swm_output_res *out;
+    wl_list_for_each(out, &s->outputs, link) {
+        int ver = wl_resource_get_version(out->resource);
+        if (ver >= 2) {
+            wl_output_send_scale(out->resource, int_scale);
+            wl_output_send_done(out->resource);
+        }
+    }
+}
+
+void swm_output_broadcast_mode(struct swm_server *s) {
+    if (!s) return;
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    int32_t w = (int32_t)llround(s->layout.viewport_w * sc);
+    int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
+    int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
+    int32_t int_scale = (int32_t)ceil(sc);
+    if (int_scale < 1) int_scale = 1;
+    struct swm_output_res *out;
+    wl_list_for_each(out, &s->outputs, link) {
+        int ver = wl_resource_get_version(out->resource);
+        wl_output_send_mode(out->resource,
+                            WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                            w, h, hz_mhz);
+        if (ver >= 2) {
+            wl_output_send_scale(out->resource, int_scale);
+            wl_output_send_done(out->resource);
+        }
+    }
+}
+
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct swm_server *s = data;
     uint32_t v = version < 4 ? version : 4;
@@ -880,7 +916,9 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
                             "scrollwm", "output-0", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, hz_mhz);
     if (v >= 4) {
-        wl_output_send_name(res, "scrollwm-0");
+        const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+            ? s->backend->ops->get_output_name(s->backend) : NULL;
+        wl_output_send_name(res, (oname && oname[0] != '\0') ? oname : "scrollwm-0");
         wl_output_send_description(res, "scrollwm primary output");
     }
     if (v >= 2) {

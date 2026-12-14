@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,19 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         return true;
+    }
+    if (strcmp(act, "output-scale") == 0) {
+        if (s->session_lock_active || !arg) return false;
+        char *end = NULL;
+        double sc = strtod(arg, &end);
+        if (end == arg || *end != '\0' || !isfinite(sc) || sc <= 0.0) return false;
+        swm_execute_action(s, SWM_ACT_OUTPUT_SCALE, arg);
+        return true;
+    }
+    if (strcmp(act, "switch-output") == 0) {
+        if (s->session_lock_active) return false;
+        if (!s->backend || !s->backend->ops || !s->backend->ops->switch_output) return false;
+        return s->backend->ops->switch_output(s->backend, arg);
     }
 
     enum swm_action_type type = SWM_ACT_NONE;

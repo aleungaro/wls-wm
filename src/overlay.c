@@ -219,6 +219,18 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_CLOSE:           snprintf(act_buf, act_sz, "close focused window"); break;
     case SWM_ACT_SHOW_HOTKEYS:    snprintf(act_buf, act_sz, "show this help overlay"); break;
     case SWM_ACT_RELOAD_CONFIG:   snprintf(act_buf, act_sz, "reload config.conf"); break;
+    case SWM_ACT_OUTPUT_OFF:      snprintf(act_buf, act_sz, "turn display off (DPMS)"); break;
+    case SWM_ACT_OUTPUT_ON:       snprintf(act_buf, act_sz, "turn display on (DPMS)"); break;
+    case SWM_ACT_OUTPUT_SCALE:
+        snprintf(act_buf, act_sz, "set output scale %s", b->arg ? b->arg : "");
+        break;
+    case SWM_ACT_SWITCH_OUTPUT:
+        if (b->arg && b->arg[0] != '\0') {
+            snprintf(act_buf, act_sz, "switch output to %s", b->arg);
+        } else {
+            snprintf(act_buf, act_sz, "cycle DRM output");
+        }
+        break;
     case SWM_ACT_QUIT:            snprintf(act_buf, act_sz, "quit scrollwm"); break;
     default:                      snprintf(act_buf, act_sz, "(none)"); break;
     }

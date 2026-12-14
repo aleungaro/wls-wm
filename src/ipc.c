@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libdrm/drm_mode.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -166,6 +167,41 @@ static void format_short_kb_layout(const struct swm_server *s, char *out, size_t
     }
 }
 
+size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector_type_id,
+                                     char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    const char *type_str = "Unknown";
+    switch (connector_type) {
+    case DRM_MODE_CONNECTOR_VGA:         type_str = "VGA"; break;
+    case DRM_MODE_CONNECTOR_DVII:        type_str = "DVI-I"; break;
+    case DRM_MODE_CONNECTOR_DVID:        type_str = "DVI-D"; break;
+    case DRM_MODE_CONNECTOR_DVIA:        type_str = "DVI-A"; break;
+    case DRM_MODE_CONNECTOR_Composite:   type_str = "Composite"; break;
+    case DRM_MODE_CONNECTOR_SVIDEO:      type_str = "SVIDEO"; break;
+    case DRM_MODE_CONNECTOR_LVDS:        type_str = "LVDS"; break;
+    case DRM_MODE_CONNECTOR_Component:   type_str = "Component"; break;
+    case DRM_MODE_CONNECTOR_9PinDIN:     type_str = "DIN"; break;
+    case DRM_MODE_CONNECTOR_DisplayPort: type_str = "DP"; break;
+    case DRM_MODE_CONNECTOR_HDMIA:       type_str = "HDMI-A"; break;
+    case DRM_MODE_CONNECTOR_HDMIB:       type_str = "HDMI-B"; break;
+    case DRM_MODE_CONNECTOR_TV:          type_str = "TV"; break;
+    case DRM_MODE_CONNECTOR_eDP:         type_str = "eDP"; break;
+    case DRM_MODE_CONNECTOR_VIRTUAL:     type_str = "Virtual"; break;
+    case DRM_MODE_CONNECTOR_DSI:         type_str = "DSI"; break;
+    case DRM_MODE_CONNECTOR_DPI:         type_str = "DPI"; break;
+    case DRM_MODE_CONNECTOR_WRITEBACK:   type_str = "Writeback"; break;
+    case DRM_MODE_CONNECTOR_SPI:         type_str = "SPI"; break;
+    case DRM_MODE_CONNECTOR_USB:         type_str = "USB"; break;
+    default:                             type_str = "Unknown"; break;
+    }
+    int n = snprintf(buf, cap, "%s-%u", type_str, connector_type_id);
+    if (n < 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return (size_t)n < cap ? (size_t)n : (cap - 1);
+}
+
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     if (!s || !buf || cap < 4) return 0;
     buf[0] = '\0';
@@ -179,8 +215,15 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     bool is_drm = (s->backend && s->backend->is_drm);
     const struct swm_view *foc = swm_layout_focused_view(l);
     const struct swm_view *fs = swm_layout_fullscreen_view(l);
+    const char *out_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+        ? s->backend->ops->get_output_name(s->backend) : NULL;
+    if (!out_name || out_name[0] == '\0') {
+        out_name = is_drm ? "drm-0" : "nested";
+    }
 
-    jb_append(&jb, "{\"type\":\"state\",\"output\":{\"width\":");
+    jb_append(&jb, "{\"type\":\"state\",\"output\":{\"name\":");
+    jb_append_str(&jb, out_name);
+    jb_append(&jb, ",\"width\":");
     jb_append_int(&jb, out_w);
     jb_append(&jb, ",\"height\":");
     jb_append_int(&jb, out_h);

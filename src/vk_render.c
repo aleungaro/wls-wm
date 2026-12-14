@@ -1417,6 +1417,136 @@ static void create_fallback_cursor_tex(struct swm_vk *vk) {
                                        VK_FORMAT_B8G8R8A8_UNORM);
 }
 
+static bool import_drm_scanout_fbs(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs,
+                                   uint32_t fb_count) {
+    vk->swap_img_count = fb_count;
+    vk->swap_images = calloc(fb_count, sizeof(VkImage));
+    vk->drm_fb_mems = calloc(fb_count, sizeof(VkDeviceMemory));
+    vk->swap_views = calloc(fb_count, sizeof(VkImageView));
+    vk->framebuffers = calloc(fb_count, sizeof(VkFramebuffer));
+    if (!vk->swap_images || !vk->drm_fb_mems || !vk->swap_views || !vk->framebuffers) {
+        destroy_swapchain(vk);
+        return false;
+    }
+
+    for (uint32_t i = 0; i < fb_count; i++) {
+        int dup_fd = fcntl(fbs[i].dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            destroy_swapchain(vk);
+            return false;
+        }
+        VkExternalMemoryImageCreateInfo ext_info = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkSubresourceLayout plane_layout = {
+            .offset = fbs[i].offset,
+            .rowPitch = fbs[i].stride,
+        };
+        VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .pNext = &ext_info,
+            .drmFormatModifier = fbs[i].modifier,
+            .drmFormatModifierPlaneCount = 1,
+            .pPlaneLayouts = &plane_layout,
+        };
+        bool use_mod = vk->has_drm_mod_ext && (fbs[i].modifier != DRM_FORMAT_MOD_INVALID);
+        VkImageCreateInfo img_ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = use_mod ? (const void *)&mod_info : (const void *)&ext_info,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = vk->swap_format,
+            .extent = { fbs[i].width, fbs[i].height, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = use_mod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        if (vkCreateImage(vk->device, &img_ci, NULL, &vk->swap_images[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vk-drm] failed to create scanout VkImage[%u]\n", i);
+            close(dup_fd);
+            destroy_swapchain(vk);
+            return false;
+        }
+
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(vk->device, vk->swap_images[i], &mr);
+        uint32_t valid_bits = mr.memoryTypeBits;
+        if (vk->get_mem_fd_props) {
+            VkMemoryFdPropertiesKHR fdp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+            if (vk->get_mem_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                     dup_fd, &fdp) == VK_SUCCESS) {
+                valid_bits &= fdp.memoryTypeBits;
+            }
+        }
+        uint32_t mtype = find_mem_type(vk->phys_dev, valid_bits, 0);
+        if (mtype == UINT32_MAX) {
+            close(dup_fd);
+            destroy_swapchain(vk);
+            return false;
+        }
+        VkImportMemoryFdInfoKHR imp = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            .fd = dup_fd,
+        };
+        VkMemoryDedicatedAllocateInfo ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = &imp,
+            .image = vk->swap_images[i],
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &ded,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = mtype,
+        };
+        if (vkAllocateMemory(vk->device, &mai, NULL, &vk->drm_fb_mems[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vk-drm] failed to import GBM scanout BO[%u]\n", i);
+            close(dup_fd);
+            destroy_swapchain(vk);
+            return false;
+        }
+        vkBindImageMemory(vk->device, vk->swap_images[i], vk->drm_fb_mems[i], 0);
+
+        VkImageViewCreateInfo ivci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = vk->swap_images[i],
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = vk->swap_format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        if (vkCreateImageView(vk->device, &ivci, NULL, &vk->swap_views[i]) != VK_SUCCESS) {
+            destroy_swapchain(vk);
+            return false;
+        }
+        VkFramebufferCreateInfo fbci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = vk->render_pass,
+            .attachmentCount = 1,
+            .pAttachments = &vk->swap_views[i],
+            .width = fbs[i].width,
+            .height = fbs[i].height,
+            .layers = 1,
+        };
+        if (vkCreateFramebuffer(vk->device, &fbci, NULL, &vk->framebuffers[i]) != VK_SUCCESS) {
+            destroy_swapchain(vk);
+            return false;
+        }
+    }
+
+    vk->target_w = fbs[0].width;
+    vk->target_h = fbs[0].height;
+    vk->swap_extent.width = fbs[0].width;
+    vk->swap_extent.height = fbs[0].height;
+    vk->has_rendered_frame = false;
+    vk->last_rendered_img_idx = 0;
+    return true;
+}
+
 struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
     if (!fbs || fb_count == 0 || fb_count > 4) return NULL;
 
@@ -1526,123 +1656,9 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         return NULL;
     }
 
-    vk->swap_img_count = fb_count;
-    vk->swap_images = calloc(fb_count, sizeof(VkImage));
-    vk->drm_fb_mems = calloc(fb_count, sizeof(VkDeviceMemory));
-    vk->swap_views = calloc(fb_count, sizeof(VkImageView));
-    vk->framebuffers = calloc(fb_count, sizeof(VkFramebuffer));
-    if (!vk->swap_images || !vk->drm_fb_mems || !vk->swap_views || !vk->framebuffers) {
+    if (!import_drm_scanout_fbs(vk, fbs, fb_count)) {
         swm_vk_destroy(vk);
         return NULL;
-    }
-
-    for (uint32_t i = 0; i < fb_count; i++) {
-        int dup_fd = fcntl(fbs[i].dmabuf_fd, F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) {
-            swm_vk_destroy(vk);
-            return NULL;
-        }
-        VkExternalMemoryImageCreateInfo ext_info = {
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        };
-        VkSubresourceLayout plane_layout = {
-            .offset = fbs[i].offset,
-            .rowPitch = fbs[i].stride,
-        };
-        VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-            .pNext = &ext_info,
-            .drmFormatModifier = fbs[i].modifier,
-            .drmFormatModifierPlaneCount = 1,
-            .pPlaneLayouts = &plane_layout,
-        };
-        bool use_mod = vk->has_drm_mod_ext && (fbs[i].modifier != DRM_FORMAT_MOD_INVALID);
-        VkImageCreateInfo img_ci = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .pNext = use_mod ? (const void *)&mod_info : (const void *)&ext_info,
-            .imageType = VK_IMAGE_TYPE_2D,
-            .format = vk->swap_format,
-            .extent = { fbs[i].width, fbs[i].height, 1 },
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = VK_SAMPLE_COUNT_1_BIT,
-            .tiling = use_mod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
-            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        };
-        if (vkCreateImage(vk->device, &img_ci, NULL, &vk->swap_images[i]) != VK_SUCCESS) {
-            fprintf(stderr, "[vk-drm] failed to create scanout VkImage[%u]\n", i);
-            close(dup_fd);
-            swm_vk_destroy(vk);
-            return NULL;
-        }
-
-        VkMemoryRequirements mr;
-        vkGetImageMemoryRequirements(vk->device, vk->swap_images[i], &mr);
-        uint32_t valid_bits = mr.memoryTypeBits;
-        if (vk->get_mem_fd_props) {
-            VkMemoryFdPropertiesKHR fdp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
-            if (vk->get_mem_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-                                     dup_fd, &fdp) == VK_SUCCESS) {
-                valid_bits &= fdp.memoryTypeBits;
-            }
-        }
-        uint32_t mtype = find_mem_type(vk->phys_dev, valid_bits, 0);
-        if (mtype == UINT32_MAX) {
-            close(dup_fd);
-            swm_vk_destroy(vk);
-            return NULL;
-        }
-        VkImportMemoryFdInfoKHR imp = {
-            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-            .fd = dup_fd,
-        };
-        VkMemoryDedicatedAllocateInfo ded = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .pNext = &imp,
-            .image = vk->swap_images[i],
-        };
-        VkMemoryAllocateInfo mai = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = &ded,
-            .allocationSize = mr.size,
-            .memoryTypeIndex = mtype,
-        };
-        if (vkAllocateMemory(vk->device, &mai, NULL, &vk->drm_fb_mems[i]) != VK_SUCCESS) {
-            fprintf(stderr, "[vk-drm] failed to import GBM scanout BO[%u]\n", i);
-            close(dup_fd);
-            swm_vk_destroy(vk);
-            return NULL;
-        }
-        vkBindImageMemory(vk->device, vk->swap_images[i], vk->drm_fb_mems[i], 0);
-
-        VkImageViewCreateInfo ivci = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = vk->swap_images[i],
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = vk->swap_format,
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-        };
-        if (vkCreateImageView(vk->device, &ivci, NULL, &vk->swap_views[i]) != VK_SUCCESS) {
-            swm_vk_destroy(vk);
-            return NULL;
-        }
-        VkFramebufferCreateInfo fbci = {
-            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = vk->render_pass,
-            .attachmentCount = 1,
-            .pAttachments = &vk->swap_views[i],
-            .width = fbs[i].width,
-            .height = fbs[i].height,
-            .layers = 1,
-        };
-        if (vkCreateFramebuffer(vk->device, &fbci, NULL, &vk->framebuffers[i]) != VK_SUCCESS) {
-            swm_vk_destroy(vk);
-            return NULL;
-        }
     }
 
     VkCommandBufferAllocateInfo cbai = {
@@ -1670,6 +1686,35 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     create_fallback_cursor_tex(vk);
     vk->swap_can_transfer_src = true;
     return vk;
+}
+
+bool swm_vk_rebind_drm_fbs(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
+    if (!vk || !vk->is_drm || !vk->device || !fbs || fb_count == 0 || fb_count > 4 ||
+        fbs[0].width == 0 || fbs[0].height == 0) {
+        return false;
+    }
+
+    vkDeviceWaitIdle(vk->device);
+
+    /* Release screencopy readback buffer sized for the previous display */
+    if (vk->readback_ptr) {
+        vkUnmapMemory(vk->device, vk->readback_mem);
+        vk->readback_ptr = NULL;
+    }
+    if (vk->readback_buf) {
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+    }
+    if (vk->readback_mem) {
+        vkFreeMemory(vk->device, vk->readback_mem, NULL);
+        vk->readback_mem = VK_NULL_HANDLE;
+    }
+    vk->readback_cap = 0;
+
+    /* Destroy only old scanout FBs/views/images/memory; keep VkDevice & all client textures */
+    destroy_swapchain(vk);
+
+    return import_drm_scanout_fbs(vk, fbs, fb_count);
 }
 
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height) {

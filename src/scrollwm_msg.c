@@ -17,7 +17,8 @@ static void print_usage(void) {
             "  get-state                  Print live compositor JSON state\n"
             "  get-windows                Print JSON array of mapped windows\n"
             "  subscribe                  Stream NDJSON state updates as they happen\n"
-            "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1)\n");
+            "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1,\n"
+            "                             output-scale 1.5, switch-output [DP-1])\n");
 }
 
 static bool find_socket_path(char *out, size_t cap) {

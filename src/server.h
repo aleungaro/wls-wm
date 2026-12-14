@@ -413,6 +413,8 @@ struct swm_backend_ops {
     void (*update_cursor)(struct swm_backend *backend);
     void (*apply_input_config)(struct swm_backend *backend);
     void (*set_output_power)(struct swm_backend *backend, bool on);
+    bool (*switch_output)(struct swm_backend *backend, const char *name);
+    const char *(*get_output_name)(struct swm_backend *backend);
 };
 
 struct swm_backend {
@@ -476,6 +478,8 @@ enum swm_action_type {
     SWM_ACT_RELOAD_CONFIG,
     SWM_ACT_OUTPUT_OFF,
     SWM_ACT_OUTPUT_ON,
+    SWM_ACT_OUTPUT_SCALE,
+    SWM_ACT_SWITCH_OUTPUT,
     SWM_ACT_QUIT,
 };
 
@@ -756,6 +760,8 @@ void swm_seat_clear_pointer_focus(struct swm_server *s);
 void swm_surfaces_flush_deferred_shm(struct swm_server *s);
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
+void swm_output_broadcast_scale(struct swm_server *s);
+void swm_output_broadcast_mode(struct swm_server *s);
 
 /* cursor.c */
 void swm_cursor_init(struct swm_server *s);
@@ -769,6 +775,7 @@ void swm_cursor_upload_shm(struct swm_server *s, const void *data,
 void swm_cursor_rasterize_shape(uint32_t shape, int scale,
                                 uint32_t out_pixels[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE],
                                 int32_t *out_hot_x, int32_t *out_hot_y);
+void swm_cursor_on_scale_change(struct swm_server *s);
 
 /* data_device.c (wl_data_device_manager v3 clipboard + DnD + zwp_primary_selection_v1) */
 bool swm_data_device_init(struct swm_server *s);
@@ -832,6 +839,7 @@ void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t stat
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
                                      uint32_t width, uint32_t height);
 struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
+bool swm_vk_rebind_drm_fbs(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
@@ -866,6 +874,8 @@ void swm_ipc_mark_dirty(struct swm_server *s);
 void swm_ipc_flush(struct swm_server *s);
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
 size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap);
+size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector_type_id,
+                                     char *buf, size_t cap);
 
 /* main.c */
 void swm_schedule_redraw(struct swm_server *s);

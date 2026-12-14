@@ -1,22 +1,23 @@
 # scrollwm
 
-A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.11.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Pairs natively with [scrolltb](../scrolltb), a lean macOS-inspired top bar.
 
 ## Key Features
 
-- **Zero compositor frameworks** — plain C11 + `Makefile` linking directly against `wayland-server`, `wayland-client`, `vulkan`, `xkbcommon`, `libdrm`, `libgbm`, `libseat`, and `libinput` (no `wlroots`, `Smithay`, `GTK`, `Cairo`, or `FreeType`).
-- **Dual Backend (Bare-Metal TTY + Nested Wayland)** — runs directly on a Linux TTY via DRM/KMS + GBM + `libseat` + `libinput` (with `Ctrl+Alt+F1..F12` VT switching, 64×64 hardware cursor, zero-copy fullscreen **Direct Scanout**, and dynamic **VRR**), or nested inside another Wayland compositor (`niri`, `sway`, `hyprland`).
-- **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), and interactive `Mod+Right-Drag` resize.
-- **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), and a built-in bitmap hotkey overlay (`Mod+F1`).
-- **Shelves, HiDPI & IPC** — `wlr-layer-shell`, `wp_fractional_scale_v1`, `wp_viewporter`, `ext-idle-notify-v1` (supports `swayidle` + DRM DPMS `output-off` / `output-on`), startup `exec = ...` commands, and a `0600` Unix domain socket NDJSON IPC (`$SCROLLWM_SOCKET`) with the `scrollwm-msg` CLI.
-- **Browser & Desktop App Ready (`v0.6`)** — `wl_data_device_manager` (v3) Wayland clipboard, recursive `wl_subsurface` compositing, `xdg_popup` + `xdg_positioner` (v3) menus/dropdowns with viewport flip/slide/resize clamping, `wl_surface.enter(wl_output)`, `Y_INVERT` DMA-BUF support, and CSD `window_geometry` UV cropping + pointer alignment.
+- **Zero compositor frameworks** — plain C11 + `Makefile` linking directly against 8 libraries (`wayland-server`, `wayland-client`, `xkbcommon`, `vulkan`, `libdrm`, `libgbm`, `libseat`, `libinput`; no `wlroots`, `Smithay`, `GTK`, `Cairo`, `FreeType`, or `libudev`).
+- **Dual Backend (Bare-Metal TTY + Nested Wayland)** — runs directly on a Linux TTY via DRM/KMS + GBM + `libseat` + `libinput` (with `Ctrl+Alt+F1..F12` VT switching, 64×64 hardware cursor, zero-copy fullscreen **Direct Scanout**, dynamic **VRR**, live **DRM output switching** & `NETLINK_KOBJECT_UEVENT` hotplug failover, and DPMS `output-off`/`output-on`), or nested inside another Wayland compositor (`niri`, `sway`, `hyprland`).
+- **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), direct workspace/column jumps, and interactive `Mod+Right-Drag` resize.
+- **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), 3/4-finger touchpad swipe gestures on TTY, and a built-in bitmap hotkey overlay (`Mod+F1`).
+- **Live HiDPI & External Display Support** — live `output-scale <f>` (`0.5..4.0`) with instant fractional-scale, `wl_output`, layout, and cursor updates; live `switch-output [name]` across connected DRM displays (`eDP-1`, `DP-1`, `HDMI-A-1`, `USB-1`) without dropping Vulkan client textures, plus automatic hotplug disconnect failover.
+- **18 Wayland Protocols** — `wl_compositor`, `wl_subcompositor`, `wl_output`, `wl_seat`, `wl_data_device_manager` (v3 clipboard + drag-and-drop), `xdg_wm_base` (toplevels, popups, positioners), `xdg-decoration-v1`, `wlr-layer-shell-v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `linux-dmabuf-v1` (v4 feedback), `ext-idle-notify-v1`, `idle-inhibit-v1`, `ext-session-lock-v1` (`swaylock`), `wp_cursor_shape_v1`, `xdg-activation-v1`, `primary-selection-v1`, and `wlr-screencopy-v1` (`grim` / `slurp`).
+- **NDJSON Unix Socket IPC** — `0600` peer-UID-verified Unix domain socket (`$SCROLLWM_SOCKET`) with `get-state`, `get-windows`, `subscribe`, and `action` via the `scrollwm-msg` CLI.
 
 ## Dependencies
 
 **Build tools:** `gcc`, `make`, `pkgconf`, `wayland-scanner`, `glslc` (`shaderc`), `xxd` (`vim`)  
-**Runtime libraries:** `wayland`, `vulkan-icd-loader`, `vulkan-headers`, `libxkbcommon`, `libdrm`, `mesa` (`libgbm`), `seatd` (`libseat`), `libinput`
+**Direct runtime libraries (8):** `wayland-server`, `wayland-client`, `xkbcommon`, `vulkan`, `libdrm`, `gbm` (`mesa`), `libseat` (`seatd`), `libinput`
 
 Arch Linux:
 ```bash
@@ -26,15 +27,15 @@ sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc
 ## Build & Test
 
 ```bash
-make test     # Build and run all unit & live IPC socket tests
-make          # Build ./build/scrollwm and ./build/scrollwm-msg
-make clean    # Remove build artifacts
+make clean all test   # Clean build (scrollwm + scrollwm-msg) and run all unit & live IPC tests
+make                  # Build ./build/scrollwm and ./build/scrollwm-msg
+make test             # Build and run ./build/test_core
 ```
 
 ## How to Run
 
 ### 1. Bare-Metal TTY (DRM/KMS)
-Switch to a free TTY (`Ctrl+Alt+F3`), log in, and launch with the TTY config (`mod = super+ctrl`, native Retina scaling, auto-starts `scrolltb`):
+Switch to a free TTY (`Ctrl+Alt+F3`), log in, and launch with the TTY config (`mod = super+ctrl`, native Retina scaling, auto-starts `scrolltb` and `swayidle`):
 ```bash
 ./build/scrollwm -c ./config.tty.conf
 ```
@@ -54,7 +55,7 @@ Uses `mod = alt` (Left Option) so shortcuts never conflict with the host composi
 ./build/scrollwm 1920 1080          # Override startup resolution
 ```
 
-### 4. Diagnostics & IPC CLI
+### 4. Diagnostics & IPC (`scrollwm-msg`)
 ```bash
 # Log attached libinput devices and every key/modifier event on TTY:
 SWM_DEBUG_INPUT=1 ./build/scrollwm -c ./config.tty.conf 2>/tmp/scrollwm-tty.log
@@ -64,9 +65,15 @@ SWM_VK_VALIDATION=1 ./build/scrollwm -c ./config.nested.conf
 
 # Query or control a running session via IPC:
 ./build/scrollwm-msg get-state
+./build/scrollwm-msg get-windows
 ./build/scrollwm-msg subscribe
 ./build/scrollwm-msg action focus-workspace 1
+./build/scrollwm-msg action move-to-workspace 2
+./build/scrollwm-msg action focus-column 0
 ./build/scrollwm-msg action maximize-column
+./build/scrollwm-msg action output-scale 1.5
+./build/scrollwm-msg action switch-output          # Cycle connected DRM displays
+./build/scrollwm-msg action switch-output DP-1     # Switch to a specific DRM connector
 ```
 
 ### 5. Running Native Wayland Browsers
@@ -81,7 +88,7 @@ Lookup order:
 3. `$XDG_CONFIG_HOME/scrollwm/config.conf` (defaults to `~/.config/scrollwm/config.conf`, auto-created on first run)
 
 Two ready-to-use configs are included in the repo:
-- [`config.tty.conf`](config.tty.conf) — bare-metal DRM/KMS (`mod = super+ctrl`, `3072x1920@60`, `scale = 2.0`, auto-starts `scrolltb`)
+- [`config.tty.conf`](config.tty.conf) — bare-metal DRM/KMS (`mod = super+ctrl`, `3072x1920@60`, `scale = 2.0`, auto-starts `scrolltb` & `swayidle`)
 - [`config.nested.conf`](config.nested.conf) — nested inside `niri`/Wayland (`mod = alt`, `1280x720`, `scale = 1.0`, auto-starts `scrolltb`)
 
 ### Default Keybindings
@@ -108,3 +115,5 @@ Two ready-to-use configs are included in the repo:
 | `Mod+Shift+e` | Quit `scrollwm` |
 | 3-finger swipe L/R / U/D (TTY) | Focus left/right column / switch workspace up/down |
 | 4-finger swipe U/D (TTY) | Open / close Scale Windows Overview |
+
+Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `output-scale <f>`, `switch-output [name]`, `output-off`, `output-on`.

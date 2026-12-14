@@ -629,3 +629,42 @@ void swm_cursor_set_surface(struct swm_server *s, struct swm_surface *surf,
         }
     }
 }
+
+void swm_cursor_on_scale_change(struct swm_server *s) {
+    if (!s || s->cursor_mode == SWM_CURSOR_HIDDEN) return;
+    if (s->cursor_mode == SWM_CURSOR_SHAPE) {
+        swm_cursor_rasterize_shape(s->cursor_shape, cursor_int_scale(s),
+                                   s->cursor_pixels,
+                                   &s->cursor_phys_hot_x, &s->cursor_phys_hot_y);
+        notify_cursor_changed(s);
+    } else if (s->cursor_mode == SWM_CURSOR_SURFACE && s->cursor_surface) {
+        struct swm_surface *surf = s->cursor_surface;
+        if (surf->current_buffer) {
+            struct wl_shm_buffer *shm = wl_shm_buffer_get(surf->current_buffer);
+            if (shm) {
+                wl_shm_buffer_begin_access(shm);
+                int32_t w = wl_shm_buffer_get_width(shm);
+                int32_t h = wl_shm_buffer_get_height(shm);
+                int32_t stride = wl_shm_buffer_get_stride(shm);
+                uint32_t fmt = wl_shm_buffer_get_format(shm);
+                void *data = wl_shm_buffer_get_data(shm);
+                if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
+                    w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
+                    stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
+                    swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
+                }
+                wl_shm_buffer_end_access(shm);
+                return;
+            }
+        }
+        int32_t bscale = surf->buffer_scale;
+        if (bscale < 1) bscale = 1;
+        if (bscale > 16) bscale = 16;
+        double out_scale = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+        int mul = (int)llround(out_scale / (double)bscale);
+        if (mul < 1) mul = 1;
+        if (mul > 3) mul = 3;
+        cursor_compute_phys_hotspot(s, bscale, mul);
+        notify_cursor_changed(s);
+    }
+}
