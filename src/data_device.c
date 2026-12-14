@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "server.h"
 #include "primary-selection-unstable-v1-server-protocol.h"
+#include "wlr-data-control-unstable-v1-server-protocol.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,44 @@
 #define SWM_MAX_MIMES    32
 #define SWM_MAX_MIME_LEN 128
 
+bool swm_data_mime_valid(const char *mime_type) {
+    if (!mime_type || mime_type[0] == '\0') return false;
+    return strlen(mime_type) <= SWM_MAX_MIME_LEN;
+}
+
+bool swm_data_control_can_deliver(const struct swm_server *s) {
+    return s != NULL && !s->session_lock_active;
+}
+
+struct swm_data_control_source {
+    struct swm_server *server;
+    struct wl_resource *resource;
+    char *mimes[SWM_MAX_MIMES];
+    int mime_count;
+    bool used;
+    struct wl_list wl_offers; /* struct swm_data_offer */
+    struct wl_list ps_offers; /* struct swm_primary_offer */
+    struct wl_list dc_offers; /* struct swm_dc_offer */
+};
+
+struct swm_dc_offer {
+    struct swm_server *server;
+    struct swm_data_source *wl_source;
+    struct swm_primary_source *ps_source;
+    struct swm_data_control_source *dc_source;
+    struct wl_resource *resource;
+    struct wl_list link; /* owning source's dc_offers */
+};
+
+struct swm_dc_device {
+    struct swm_server *server;
+    struct wl_resource *resource;
+    struct wl_list link; /* server->data_control_devices */
+};
+
+static void broadcast_dc_selection(struct swm_server *s);
+static void broadcast_dc_primary(struct swm_server *s);
+
 struct swm_data_source {
     struct swm_server *server;
     struct wl_resource *resource;
@@ -17,13 +56,16 @@ struct swm_data_source {
     int mime_count;
     uint32_t dnd_actions;
     bool actions_set;
-    struct wl_list offers; /* struct swm_data_offer */
+    struct wl_list offers;    /* struct swm_data_offer */
+    struct wl_list dc_offers; /* struct swm_dc_offer */
 };
 
 struct swm_data_offer {
+    struct swm_server *server;
     struct swm_data_source *source;
+    struct swm_data_control_source *dc_source;
     struct wl_resource *resource;
-    struct wl_list link; /* source->offers */
+    struct wl_list link; /* source->offers OR dc_source->wl_offers */
     bool is_dnd;
     bool finished;
     bool action_sent;
@@ -141,13 +183,17 @@ static void offer_accept(struct wl_client *c, struct wl_resource *r,
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
     struct swm_data_offer *offer = wl_resource_get_user_data(r);
-    if (offer && offer->source && offer->source->resource && offer->source->server && mime) {
-        struct swm_server *s = offer->source->server;
+    if (offer && offer->server && swm_data_mime_valid(mime)) {
+        struct swm_server *s = offer->server;
         bool allowed = offer->is_dnd
             ? (!s->session_lock_active)
             : client_has_seat_focus(s, c);
         if (allowed) {
-            wl_data_source_send_send(offer->source->resource, mime, fd);
+            if (offer->source && offer->source->resource) {
+                wl_data_source_send_send(offer->source->resource, mime, fd);
+            } else if (offer->dc_source && offer->dc_source->resource) {
+                zwlr_data_control_source_v1_send_send(offer->dc_source->resource, mime, fd);
+            }
         }
     }
     /* Wayland duplicated the fd when transmitting; compositor must close its copy */
@@ -224,9 +270,11 @@ static const struct wl_data_offer_interface data_offer_impl = {
 
 /* ---------- wl_data_source ---------- */
 
-static void send_selection_to_device(struct swm_data_device *dd, struct swm_data_source *src) {
+static void send_selection_to_device(struct swm_data_device *dd,
+                                     struct swm_data_source *src,
+                                     struct swm_data_control_source *dc_src) {
     if (!dd || !dd->resource) return;
-    if (!src) {
+    if (!src && !dc_src) {
         wl_data_device_send_selection(dd->resource, NULL);
         return;
     }
@@ -245,14 +293,26 @@ static void send_selection_to_device(struct swm_data_device *dd, struct swm_data
         wl_client_post_no_memory(client);
         return;
     }
+    offer->server = dd->server;
     offer->source = src;
+    offer->dc_source = dc_src;
     offer->resource = offer_res;
-    wl_list_insert(&src->offers, &offer->link);
+    if (src) {
+        wl_list_insert(&src->offers, &offer->link);
+    } else {
+        wl_list_insert(&dc_src->wl_offers, &offer->link);
+    }
     wl_resource_set_implementation(offer_res, &data_offer_impl, offer, offer_resource_destroy);
 
     wl_data_device_send_data_offer(dd->resource, offer_res);
-    for (int i = 0; i < src->mime_count; i++) {
-        wl_data_offer_send_offer(offer_res, src->mimes[i]);
+    if (src) {
+        for (int i = 0; i < src->mime_count; i++) {
+            wl_data_offer_send_offer(offer_res, src->mimes[i]);
+        }
+    } else {
+        for (int i = 0; i < dc_src->mime_count; i++) {
+            wl_data_offer_send_offer(offer_res, dc_src->mimes[i]);
+        }
     }
     wl_data_device_send_selection(dd->resource, offer_res);
 }
@@ -262,7 +322,7 @@ void swm_data_send_selection(struct swm_server *s, struct wl_client *client) {
     struct swm_data_device *dd;
     wl_list_for_each(dd, &s->data_devices, link) {
         if (wl_resource_get_client(dd->resource) == client) {
-            send_selection_to_device(dd, s->selection_source);
+            send_selection_to_device(dd, s->selection_source, s->dc_selection_source);
         }
     }
 }
@@ -292,6 +352,14 @@ static void source_resource_destroy(struct wl_resource *res) {
         wl_list_init(&offer->link);
     }
 
+    /* Detach every outstanding data-control offer referencing this source */
+    struct swm_dc_offer *dco, *dco_tmp;
+    wl_list_for_each_safe(dco, dco_tmp, &src->dc_offers, link) {
+        dco->wl_source = NULL;
+        wl_list_remove(&dco->link);
+        wl_list_init(&dco->link);
+    }
+
     if (s && s->selection_source == src) {
         s->selection_source = NULL;
         struct wl_resource *kb_res = NULL;
@@ -303,6 +371,7 @@ static void source_resource_destroy(struct wl_resource *res) {
         if (kb_res) {
             swm_data_send_selection(s, wl_resource_get_client(kb_res));
         }
+        broadcast_dc_selection(s);
     }
 
     for (int i = 0; i < src->mime_count; i++) {
@@ -441,6 +510,7 @@ void swm_dnd_motion(struct swm_server *s, uint32_t time_ms, double x, double y) 
                     if (offer_res) {
                         struct swm_data_offer *offer = calloc(1, sizeof(*offer));
                         if (offer) {
+                            offer->server = s;
                             offer->source = s->dnd_source;
                             offer->resource = offer_res;
                             offer->is_dnd = true;
@@ -581,11 +651,15 @@ static void device_set_selection(struct wl_client *c, struct wl_resource *r,
     }
 
     struct swm_data_source *next = source_res ? wl_resource_get_user_data(source_res) : NULL;
-    if (s->selection_source == next) return;
+    if (s->selection_source == next && s->dc_selection_source == NULL) return;
 
     if (s->selection_source && s->selection_source->resource) {
         wl_data_source_send_cancelled(s->selection_source->resource);
     }
+    if (s->dc_selection_source && s->dc_selection_source->resource) {
+        zwlr_data_control_source_v1_send_cancelled(s->dc_selection_source->resource);
+    }
+    s->dc_selection_source = NULL;
     s->selection_source = next;
 
     if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
@@ -593,6 +667,7 @@ static void device_set_selection(struct wl_client *c, struct wl_resource *r,
     } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
         swm_data_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
     }
+    broadcast_dc_selection(s);
 }
 
 static void device_release(struct wl_client *c, struct wl_resource *r) {
@@ -625,6 +700,7 @@ static void mgr_create_data_source(struct wl_client *client, struct wl_resource 
     src->server = s;
     src->resource = sres;
     wl_list_init(&src->offers);
+    wl_list_init(&src->dc_offers);
     wl_resource_set_implementation(sres, &data_source_impl, src, source_resource_destroy);
 }
 
@@ -651,7 +727,7 @@ static void mgr_get_data_device(struct wl_client *client, struct wl_resource *re
 
     /* If this client currently holds keyboard focus, deliver active clipboard selection (WS9) */
     if (client_has_seat_focus(s, client)) {
-        send_selection_to_device(dd, s->selection_source);
+        send_selection_to_device(dd, s->selection_source, s->dc_selection_source);
     }
 }
 
@@ -680,10 +756,13 @@ struct swm_primary_source {
     char *mimes[SWM_MAX_MIMES];
     int mime_count;
     struct wl_list offers;
+    struct wl_list dc_offers;
 };
 
 struct swm_primary_offer {
+    struct swm_server *server;
     struct swm_primary_source *source;
+    struct swm_data_control_source *dc_source;
     struct wl_resource *resource;
     struct wl_list link;
 };
@@ -697,22 +776,25 @@ struct swm_primary_device {
 static void ps_offer_resource_destroy(struct wl_resource *res) {
     struct swm_primary_offer *off = wl_resource_get_user_data(res);
     if (!off) return;
-    if (off->source) {
-        wl_list_remove(&off->link);
-        off->source = NULL;
-    }
+    wl_list_remove(&off->link);
+    off->source = NULL;
+    off->dc_source = NULL;
     free(off);
 }
 
 static void ps_offer_receive(struct wl_client *client, struct wl_resource *res,
                              const char *mime_type, int32_t fd) {
     struct swm_primary_offer *off = wl_resource_get_user_data(res);
-    if (!off || !off->source || !off->source->resource || !off->source->server ||
-        !mime_type || !client_has_seat_focus(off->source->server, client)) {
+    if (!off || !off->server || !swm_data_mime_valid(mime_type) ||
+        !client_has_seat_focus(off->server, client)) {
         close(fd);
         return;
     }
-    zwp_primary_selection_source_v1_send_send(off->source->resource, mime_type, fd);
+    if (off->source && off->source->resource) {
+        zwp_primary_selection_source_v1_send_send(off->source->resource, mime_type, fd);
+    } else if (off->dc_source && off->dc_source->resource) {
+        zwlr_data_control_source_v1_send_send(off->dc_source->resource, mime_type, fd);
+    }
     close(fd);
 }
 
@@ -726,9 +808,13 @@ static const struct zwp_primary_selection_offer_v1_interface ps_offer_impl = {
     .destroy = ps_offer_destroy,
 };
 
-static void send_primary_to_device(struct swm_primary_device *pd, struct swm_primary_source *src) {
+static void send_primary_to_device(struct swm_primary_device *pd,
+                                   struct swm_primary_source *src,
+                                   struct swm_data_control_source *dc_src) {
     if (!pd || !pd->resource) return;
-    if (!src || !src->resource || src->mime_count == 0) {
+    bool has_src = (src && src->resource && src->mime_count > 0);
+    bool has_dc = (dc_src && dc_src->resource && dc_src->mime_count > 0);
+    if (!has_src && !has_dc) {
         zwp_primary_selection_device_v1_send_selection(pd->resource, NULL);
         return;
     }
@@ -744,14 +830,26 @@ static void send_primary_to_device(struct swm_primary_device *pd, struct swm_pri
         zwp_primary_selection_device_v1_send_selection(pd->resource, NULL);
         return;
     }
-    off->source = src;
+    off->server = pd->server;
+    off->source = has_src ? src : NULL;
+    off->dc_source = has_src ? NULL : dc_src;
     off->resource = ores;
-    wl_list_insert(&src->offers, &off->link);
+    if (has_src) {
+        wl_list_insert(&src->offers, &off->link);
+    } else {
+        wl_list_insert(&dc_src->ps_offers, &off->link);
+    }
     wl_resource_set_implementation(ores, &ps_offer_impl, off, ps_offer_resource_destroy);
 
     zwp_primary_selection_device_v1_send_data_offer(pd->resource, ores);
-    for (int i = 0; i < src->mime_count; i++) {
-        zwp_primary_selection_offer_v1_send_offer(ores, src->mimes[i]);
+    if (has_src) {
+        for (int i = 0; i < src->mime_count; i++) {
+            zwp_primary_selection_offer_v1_send_offer(ores, src->mimes[i]);
+        }
+    } else {
+        for (int i = 0; i < dc_src->mime_count; i++) {
+            zwp_primary_selection_offer_v1_send_offer(ores, dc_src->mimes[i]);
+        }
     }
     zwp_primary_selection_device_v1_send_selection(pd->resource, ores);
 }
@@ -761,7 +859,7 @@ void swm_primary_send_selection(struct swm_server *s, struct wl_client *client) 
     struct swm_primary_device *pd;
     wl_list_for_each(pd, &s->primary_devices, link) {
         if (pd->resource && wl_resource_get_client(pd->resource) == client) {
-            send_primary_to_device(pd, s->primary_source);
+            send_primary_to_device(pd, s->primary_source, s->dc_primary_source);
         }
     }
 }
@@ -775,6 +873,12 @@ static void ps_source_resource_destroy(struct wl_resource *res) {
         wl_list_init(&off->link);
         off->source = NULL;
     }
+    struct swm_dc_offer *dco, *dco_tmp;
+    wl_list_for_each_safe(dco, dco_tmp, &src->dc_offers, link) {
+        wl_list_remove(&dco->link);
+        wl_list_init(&dco->link);
+        dco->ps_source = NULL;
+    }
     if (src->server && src->server->primary_source == src) {
         src->server->primary_source = NULL;
         struct swm_server *s = src->server;
@@ -783,6 +887,7 @@ static void ps_source_resource_destroy(struct wl_resource *res) {
         } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
             swm_primary_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
         }
+        broadcast_dc_primary(s);
     }
     for (int i = 0; i < src->mime_count; i++) {
         free(src->mimes[i]);
@@ -834,11 +939,15 @@ static void ps_device_set_selection(struct wl_client *client, struct wl_resource
     }
 
     struct swm_primary_source *next = source_res ? wl_resource_get_user_data(source_res) : NULL;
-    if (s->primary_source == next) return;
+    if (s->primary_source == next && s->dc_primary_source == NULL) return;
 
     if (s->primary_source && s->primary_source->resource) {
         zwp_primary_selection_source_v1_send_cancelled(s->primary_source->resource);
     }
+    if (s->dc_primary_source && s->dc_primary_source->resource) {
+        zwlr_data_control_source_v1_send_cancelled(s->dc_primary_source->resource);
+    }
+    s->dc_primary_source = NULL;
     s->primary_source = next;
 
     if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
@@ -846,6 +955,7 @@ static void ps_device_set_selection(struct wl_client *client, struct wl_resource
     } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
         swm_primary_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
     }
+    broadcast_dc_primary(s);
 }
 
 static void ps_device_destroy(struct wl_client *c, struct wl_resource *r) {
@@ -874,6 +984,7 @@ static void ps_mgr_create_source(struct wl_client *client, struct wl_resource *r
     src->server = s;
     src->resource = sres;
     wl_list_init(&src->offers);
+    wl_list_init(&src->dc_offers);
     wl_resource_set_implementation(sres, &ps_source_impl, src, ps_source_resource_destroy);
 }
 
@@ -898,7 +1009,7 @@ static void ps_mgr_get_device(struct wl_client *client, struct wl_resource *res,
     wl_resource_set_implementation(dres, &ps_device_impl, pd, ps_device_resource_destroy);
 
     if (client_has_seat_focus(s, client)) {
-        send_primary_to_device(pd, s->primary_source);
+        send_primary_to_device(pd, s->primary_source, s->dc_primary_source);
     }
 }
 
@@ -926,15 +1037,417 @@ static void bind_primary_selection_mgr(struct wl_client *client, void *data,
     wl_resource_set_implementation(res, &ps_mgr_impl, data, NULL);
 }
 
+/* ---------- zwlr_data_control_manager_v1 (v2: wl-copy/wl-paste/cliphist) ---------- */
+
+static void dc_offer_resource_destroy(struct wl_resource *res) {
+    struct swm_dc_offer *off = wl_resource_get_user_data(res);
+    if (!off) return;
+    wl_list_remove(&off->link);
+    off->wl_source = NULL;
+    off->ps_source = NULL;
+    off->dc_source = NULL;
+    free(off);
+}
+
+static void dc_offer_receive(struct wl_client *client, struct wl_resource *res,
+                             const char *mime_type, int32_t fd) {
+    (void)client;
+    struct swm_dc_offer *off = wl_resource_get_user_data(res);
+    if (!off || !swm_data_control_can_deliver(off->server) || !swm_data_mime_valid(mime_type)) {
+        close(fd);
+        return;
+    }
+    if (off->wl_source && off->wl_source->resource) {
+        wl_data_source_send_send(off->wl_source->resource, mime_type, fd);
+    } else if (off->ps_source && off->ps_source->resource) {
+        zwp_primary_selection_source_v1_send_send(off->ps_source->resource, mime_type, fd);
+    } else if (off->dc_source && off->dc_source->resource) {
+        zwlr_data_control_source_v1_send_send(off->dc_source->resource, mime_type, fd);
+    }
+    close(fd);
+}
+
+static void dc_offer_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_data_control_offer_v1_interface dc_offer_impl = {
+    .receive = dc_offer_receive,
+    .destroy = dc_offer_destroy,
+};
+
+static struct wl_resource *create_dc_offer(struct swm_dc_device *dd,
+                                           struct swm_data_source *wl_src,
+                                           struct swm_primary_source *ps_src,
+                                           struct swm_data_control_source *dc_src) {
+    if (!dd || !dd->resource) return NULL;
+    struct wl_client *client = wl_resource_get_client(dd->resource);
+    struct wl_resource *ores = wl_resource_create(client, &zwlr_data_control_offer_v1_interface, 1, 0);
+    if (!ores) {
+        wl_client_post_no_memory(client);
+        return NULL;
+    }
+    struct swm_dc_offer *off = calloc(1, sizeof(*off));
+    if (!off) {
+        wl_resource_destroy(ores);
+        wl_client_post_no_memory(client);
+        return NULL;
+    }
+    off->server = dd->server;
+    off->wl_source = wl_src;
+    off->ps_source = ps_src;
+    off->dc_source = dc_src;
+    off->resource = ores;
+    if (wl_src) {
+        wl_list_insert(&wl_src->dc_offers, &off->link);
+    } else if (ps_src) {
+        wl_list_insert(&ps_src->dc_offers, &off->link);
+    } else if (dc_src) {
+        wl_list_insert(&dc_src->dc_offers, &off->link);
+    } else {
+        wl_list_init(&off->link);
+    }
+    wl_resource_set_implementation(ores, &dc_offer_impl, off, dc_offer_resource_destroy);
+
+    zwlr_data_control_device_v1_send_data_offer(dd->resource, ores);
+    if (wl_src) {
+        for (int i = 0; i < wl_src->mime_count; i++) {
+            zwlr_data_control_offer_v1_send_offer(ores, wl_src->mimes[i]);
+        }
+    } else if (ps_src) {
+        for (int i = 0; i < ps_src->mime_count; i++) {
+            zwlr_data_control_offer_v1_send_offer(ores, ps_src->mimes[i]);
+        }
+    } else if (dc_src) {
+        for (int i = 0; i < dc_src->mime_count; i++) {
+            zwlr_data_control_offer_v1_send_offer(ores, dc_src->mimes[i]);
+        }
+    }
+    return ores;
+}
+
+static void send_dc_selection_to_device(struct swm_dc_device *dd) {
+    if (!dd || !dd->resource || !dd->server) return;
+    struct swm_server *s = dd->server;
+    if (!swm_data_control_can_deliver(s)) {
+        zwlr_data_control_device_v1_send_selection(dd->resource, NULL);
+        return;
+    }
+    if (s->selection_source && s->selection_source->resource) {
+        struct wl_resource *ores = create_dc_offer(dd, s->selection_source, NULL, NULL);
+        zwlr_data_control_device_v1_send_selection(dd->resource, ores);
+    } else if (s->dc_selection_source && s->dc_selection_source->resource) {
+        struct wl_resource *ores = create_dc_offer(dd, NULL, NULL, s->dc_selection_source);
+        zwlr_data_control_device_v1_send_selection(dd->resource, ores);
+    } else {
+        zwlr_data_control_device_v1_send_selection(dd->resource, NULL);
+    }
+}
+
+static void send_dc_primary_to_device(struct swm_dc_device *dd) {
+    if (!dd || !dd->resource || !dd->server) return;
+    if (wl_resource_get_version(dd->resource) < 2) return;
+    struct swm_server *s = dd->server;
+    if (!swm_data_control_can_deliver(s)) {
+        zwlr_data_control_device_v1_send_primary_selection(dd->resource, NULL);
+        return;
+    }
+    if (s->primary_source && s->primary_source->resource) {
+        struct wl_resource *ores = create_dc_offer(dd, NULL, s->primary_source, NULL);
+        zwlr_data_control_device_v1_send_primary_selection(dd->resource, ores);
+    } else if (s->dc_primary_source && s->dc_primary_source->resource) {
+        struct wl_resource *ores = create_dc_offer(dd, NULL, NULL, s->dc_primary_source);
+        zwlr_data_control_device_v1_send_primary_selection(dd->resource, ores);
+    } else {
+        zwlr_data_control_device_v1_send_primary_selection(dd->resource, NULL);
+    }
+}
+
+static void broadcast_dc_selection(struct swm_server *s) {
+    if (!s) return;
+    struct swm_dc_device *dd;
+    wl_list_for_each(dd, &s->data_control_devices, link) {
+        send_dc_selection_to_device(dd);
+    }
+}
+
+static void broadcast_dc_primary(struct swm_server *s) {
+    if (!s) return;
+    struct swm_dc_device *dd;
+    wl_list_for_each(dd, &s->data_control_devices, link) {
+        send_dc_primary_to_device(dd);
+    }
+}
+
+void swm_data_control_on_lock_change(struct swm_server *s, bool locked) {
+    if (!s) return;
+    (void)locked;
+    broadcast_dc_selection(s);
+    broadcast_dc_primary(s);
+}
+
+static void dc_source_resource_destroy(struct wl_resource *res) {
+    struct swm_data_control_source *src = wl_resource_get_user_data(res);
+    if (!src) return;
+    struct swm_server *s = src->server;
+
+    struct swm_data_offer *wlo, *wlo_tmp;
+    wl_list_for_each_safe(wlo, wlo_tmp, &src->wl_offers, link) {
+        wlo->dc_source = NULL;
+        wl_list_remove(&wlo->link);
+        wl_list_init(&wlo->link);
+    }
+    struct swm_primary_offer *pso, *pso_tmp;
+    wl_list_for_each_safe(pso, pso_tmp, &src->ps_offers, link) {
+        pso->dc_source = NULL;
+        wl_list_remove(&pso->link);
+        wl_list_init(&pso->link);
+    }
+    struct swm_dc_offer *dco, *dco_tmp;
+    wl_list_for_each_safe(dco, dco_tmp, &src->dc_offers, link) {
+        dco->dc_source = NULL;
+        wl_list_remove(&dco->link);
+        wl_list_init(&dco->link);
+    }
+
+    if (s && s->dc_selection_source == src) {
+        s->dc_selection_source = NULL;
+        if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+            swm_data_send_selection(s, wl_resource_get_client(s->layer_kb_focus->surface->resource));
+        } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
+            swm_data_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
+        }
+        broadcast_dc_selection(s);
+    }
+    if (s && s->dc_primary_source == src) {
+        s->dc_primary_source = NULL;
+        if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+            swm_primary_send_selection(s, wl_resource_get_client(s->layer_kb_focus->surface->resource));
+        } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
+            swm_primary_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
+        }
+        broadcast_dc_primary(s);
+    }
+
+    for (int i = 0; i < src->mime_count; i++) {
+        free(src->mimes[i]);
+    }
+    free(src);
+}
+
+static void dc_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime_type) {
+    (void)c;
+    struct swm_data_control_source *src = wl_resource_get_user_data(r);
+    if (!src) return;
+    if (src->used) {
+        wl_resource_post_error(r, ZWLR_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER,
+                               "offer called on already-set data control source");
+        return;
+    }
+    if (!swm_data_mime_valid(mime_type) || src->mime_count >= SWM_MAX_MIMES) return;
+    for (int i = 0; i < src->mime_count; i++) {
+        if (strcmp(src->mimes[i], mime_type) == 0) return;
+    }
+    char *dup = strdup(mime_type);
+    if (dup) {
+        src->mimes[src->mime_count++] = dup;
+    }
+}
+
+static void dc_source_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_data_control_source_v1_interface dc_source_impl = {
+    .offer = dc_source_offer,
+    .destroy = dc_source_destroy,
+};
+
+static void dc_device_resource_destroy(struct wl_resource *res) {
+    struct swm_dc_device *dd = wl_resource_get_user_data(res);
+    if (!dd) return;
+    wl_list_remove(&dd->link);
+    free(dd);
+}
+
+static void dc_device_set_selection(struct wl_client *client, struct wl_resource *res,
+                                    struct wl_resource *source_res) {
+    (void)client;
+    struct swm_dc_device *dd = wl_resource_get_user_data(res);
+    if (!dd || !dd->server) return;
+    struct swm_server *s = dd->server;
+
+    struct swm_data_control_source *next = source_res ? wl_resource_get_user_data(source_res) : NULL;
+    if (next && next->used) {
+        wl_resource_post_error(res, ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE,
+                               "data control source already used");
+        return;
+    }
+    if (!swm_data_control_can_deliver(s)) {
+        if (source_res) {
+            zwlr_data_control_source_v1_send_cancelled(source_res);
+        }
+        return;
+    }
+    if (next) next->used = true;
+
+    if (s->selection_source && s->selection_source->resource) {
+        wl_data_source_send_cancelled(s->selection_source->resource);
+    }
+    if (s->dc_selection_source && s->dc_selection_source != next &&
+        s->dc_selection_source->resource) {
+        zwlr_data_control_source_v1_send_cancelled(s->dc_selection_source->resource);
+    }
+    s->selection_source = NULL;
+    s->dc_selection_source = next;
+
+    if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+        swm_data_send_selection(s, wl_resource_get_client(s->layer_kb_focus->surface->resource));
+    } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
+        swm_data_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
+    }
+    broadcast_dc_selection(s);
+}
+
+static void dc_device_set_primary_selection(struct wl_client *client, struct wl_resource *res,
+                                            struct wl_resource *source_res) {
+    (void)client;
+    struct swm_dc_device *dd = wl_resource_get_user_data(res);
+    if (!dd || !dd->server) return;
+    struct swm_server *s = dd->server;
+
+    struct swm_data_control_source *next = source_res ? wl_resource_get_user_data(source_res) : NULL;
+    if (next && next->used) {
+        wl_resource_post_error(res, ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE,
+                               "data control source already used");
+        return;
+    }
+    if (!swm_data_control_can_deliver(s)) {
+        if (source_res) {
+            zwlr_data_control_source_v1_send_cancelled(source_res);
+        }
+        return;
+    }
+    if (next) next->used = true;
+
+    if (s->primary_source && s->primary_source->resource) {
+        zwp_primary_selection_source_v1_send_cancelled(s->primary_source->resource);
+    }
+    if (s->dc_primary_source && s->dc_primary_source != next &&
+        s->dc_primary_source->resource) {
+        zwlr_data_control_source_v1_send_cancelled(s->dc_primary_source->resource);
+    }
+    s->primary_source = NULL;
+    s->dc_primary_source = next;
+
+    if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
+        swm_primary_send_selection(s, wl_resource_get_client(s->layer_kb_focus->surface->resource));
+    } else if (s->keyboard_focus && s->keyboard_focus->surface && s->keyboard_focus->surface->resource) {
+        swm_primary_send_selection(s, wl_resource_get_client(s->keyboard_focus->surface->resource));
+    }
+    broadcast_dc_primary(s);
+}
+
+static void dc_device_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_data_control_device_v1_interface dc_device_impl = {
+    .set_selection = dc_device_set_selection,
+    .destroy = dc_device_destroy,
+    .set_primary_selection = dc_device_set_primary_selection,
+};
+
+static void dc_mgr_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    struct wl_resource *sres = wl_resource_create(client, &zwlr_data_control_source_v1_interface,
+                                                  1, id);
+    if (!sres) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_data_control_source *src = calloc(1, sizeof(*src));
+    if (!src) {
+        wl_resource_destroy(sres);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    src->server = s;
+    src->resource = sres;
+    wl_list_init(&src->wl_offers);
+    wl_list_init(&src->ps_offers);
+    wl_list_init(&src->dc_offers);
+    wl_resource_set_implementation(sres, &dc_source_impl, src, dc_source_resource_destroy);
+}
+
+static void dc_mgr_get_device(struct wl_client *client, struct wl_resource *res,
+                              uint32_t id, struct wl_resource *seat_res) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    (void)seat_res;
+    int ver = wl_resource_get_version(res);
+    struct wl_resource *dres = wl_resource_create(client, &zwlr_data_control_device_v1_interface,
+                                                  ver, id);
+    if (!dres) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_dc_device *dd = calloc(1, sizeof(*dd));
+    if (!dd) {
+        wl_resource_destroy(dres);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    dd->server = s;
+    dd->resource = dres;
+    wl_list_insert(&s->data_control_devices, &dd->link);
+    wl_resource_set_implementation(dres, &dc_device_impl, dd, dc_device_resource_destroy);
+
+    send_dc_selection_to_device(dd);
+    send_dc_primary_to_device(dd);
+}
+
+static void dc_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_data_control_manager_v1_interface dc_mgr_impl = {
+    .create_data_source = dc_mgr_create_source,
+    .get_data_device = dc_mgr_get_device,
+    .destroy = dc_mgr_destroy,
+};
+
+static void bind_data_control_mgr(struct wl_client *client, void *data,
+                                  uint32_t version, uint32_t id) {
+    uint32_t v = version < 2 ? version : 2;
+    struct wl_resource *res = wl_resource_create(client,
+                                                 &zwlr_data_control_manager_v1_interface,
+                                                 (int)v, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &dc_mgr_impl, data, NULL);
+}
+
 bool swm_data_device_init(struct swm_server *s) {
     wl_list_init(&s->data_devices);
     wl_list_init(&s->primary_devices);
+    wl_list_init(&s->data_control_devices);
     s->selection_source = NULL;
     s->primary_source = NULL;
+    s->dc_selection_source = NULL;
+    s->dc_primary_source = NULL;
     s->data_device_mgr_global = wl_global_create(s->display, &wl_data_device_manager_interface,
                                                  3, s, bind_data_device_mgr);
     s->primary_selection_global = wl_global_create(s->display,
                                                    &zwp_primary_selection_device_manager_v1_interface,
                                                    1, s, bind_primary_selection_mgr);
-    return s->data_device_mgr_global && s->primary_selection_global;
+    s->data_control_global = wl_global_create(s->display,
+                                              &zwlr_data_control_manager_v1_interface,
+                                              2, s, bind_data_control_mgr);
+    return s->data_device_mgr_global && s->primary_selection_global && s->data_control_global;
 }

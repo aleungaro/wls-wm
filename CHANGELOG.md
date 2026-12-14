@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.14.0 (2026-12-14)
+- **Data Control Protocol (`zwlr_data_control_manager_v1` v2):** Added background clipboard & primary-selection access (`wl-copy`, `wl-paste`, `cliphist`, `wl-clip-persist`) with full bidirectional interoperability with `wl_data_device` and `zwp_primary_selection_v1`, `SWM_MAX_MIME_LEN` enforcement, and strict session-lock gating (zero clipboard leaks while locked).
+- **Screencopy Damage-Pacing & Cursor Overlay (`zwlr_screencopy_manager_v1` v3):** Queued `copy_with_damage` frames on `screencopy_pending` and completed readback after the next presented frame in `render_and_pace()` (eliminating busy-spin in `xdg-desktop-portal-wlr`/`wf-recorder`), immediately failing pending frames on session lock; added bounds-clipped ARGB8888 `overlay_cursor` alpha-blending onto captured SHM buffers.
+- **Touchpad Kinetic Scroll (`wl_seat` v8) & Pointer Gestures (`zwp_pointer_gestures_v1` v3):** Bumped `wl_seat` to v8 (`axis_source`, `axis_stop`, `axis_discrete`, `axis_value120`) with libinput `WHEEL`/`FINGER`/`CONTINUOUS` source detection and finger-lift `axis_stop` for smooth kinetic scrolling in Firefox/Chromium/GTK; added `zwp_pointer_gestures_v1` forwarding pinch, hold, and non-compositor swipe gestures (session-lock gated).
+- **IME / Text Input (`zwp_text_input_manager_v3` + `zwp_input_method_manager_v2`):** Implemented modular `src/text_input.c` for `fcitx5`/`ibus` CJK & dead-key composition with keyboard-focus `enter`/`leave`, double-buffered commit relay, single-IME seat enforcement (`unavailable` to concurrent clients), and immediate IME deactivation on session lock.
+
 ## v0.13.0 (2026-12-14)
 - **Idle-Wake & VT-Resume Freeze Fix:** Tracked `frame_timer_armed` so redraws and frame callbacks latched while `present_deferred` (DPMS off or inactive VT) always arm the frame timer on wake; cleared stale `page_flip_pending`/`host_frame_pending` and restored the HW cursor on DPMS power-on and CRTC fallback; added input auto-wake if `swayidle` is not connected.
 - **D-Bus & systemd Activation Environment:** Exported `XDG_CURRENT_DESKTOP=wls-wm`, `XDG_SESSION_TYPE=wayland`, `WAYLAND_DISPLAY`, and `WLS_WM_SOCKET` to `dbus-update-activation-environment --systemd` at startup before autostart (zero new dependencies).

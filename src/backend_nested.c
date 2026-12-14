@@ -34,6 +34,14 @@ struct nested_backend {
     int pending_h;
     bool configured;
     uint32_t mods;
+
+    /* Batched host pointer axis frame state (wl_seat v5-v8) */
+    uint32_t axis_source;
+    bool axis_has_value[2];
+    bool axis_stopped[2];
+    double axis_value[2];
+    int32_t axis_v120[2];
+    uint32_t axis_time;
 };
 
 /* ---------- Unified Action Dispatcher & Hot Edges ---------- */
@@ -614,18 +622,62 @@ static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
         swm_schedule_redraw(s);
         return;
     }
-    swm_seat_pointer_axis(s, time, axis, val);
+    if (axis <= 1u) {
+        nb->axis_has_value[axis] = true;
+        nb->axis_value[axis] = val;
+        nb->axis_time = time;
+    }
 }
 
-static void host_ptr_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
+static void host_ptr_frame(void *data, struct wl_pointer *ptr) {
+    struct nested_backend *nb = data;
+    struct swm_server *s = nb->base.server;
+    (void)ptr;
+    for (uint32_t ax = 0; ax < 2u; ax++) {
+        if (nb->axis_has_value[ax]) {
+            swm_seat_pointer_axis_ex(s, nb->axis_time, ax, nb->axis_value[ax],
+                                     nb->axis_source, nb->axis_v120[ax], false);
+        } else if (nb->axis_stopped[ax]) {
+            swm_seat_pointer_axis_ex(s, nb->axis_time, ax, 0.0,
+                                     nb->axis_source, 0, true);
+        }
+        nb->axis_has_value[ax] = false;
+        nb->axis_stopped[ax] = false;
+        nb->axis_value[ax] = 0.0;
+        nb->axis_v120[ax] = 0;
+    }
+    nb->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
+}
+
 static void host_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) {
-    (void)data; (void)ptr; (void)src;
+    struct nested_backend *nb = data;
+    (void)ptr;
+    nb->axis_source = src;
 }
+
 static void host_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) {
-    (void)data; (void)ptr; (void)time; (void)axis;
+    struct nested_backend *nb = data;
+    (void)ptr;
+    if (axis <= 1u) {
+        nb->axis_stopped[axis] = true;
+        nb->axis_time = time;
+    }
 }
+
 static void host_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t d) {
-    (void)data; (void)ptr; (void)axis; (void)d;
+    struct nested_backend *nb = data;
+    (void)ptr;
+    if (axis <= 1u) {
+        nb->axis_v120[axis] = d * 120;
+    }
+}
+
+static void host_ptr_axis_value120(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t v120) {
+    struct nested_backend *nb = data;
+    (void)ptr;
+    if (axis <= 1u) {
+        nb->axis_v120[axis] = v120;
+    }
 }
 
 static const struct wl_pointer_listener host_ptr_listener = {
@@ -638,6 +690,7 @@ static const struct wl_pointer_listener host_ptr_listener = {
     .axis_source = host_ptr_axis_source,
     .axis_stop = host_ptr_axis_stop,
     .axis_discrete = host_ptr_axis_discrete,
+    .axis_value120 = host_ptr_axis_value120,
 };
 
 /* ---------- Host Seat / XDG / Registry ---------- */
@@ -729,7 +782,7 @@ static void host_registry_global(void *data, struct wl_registry *reg,
         nb->host_wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2 ? ver : 2);
         xdg_wm_base_add_listener(nb->host_wm_base, &host_wm_base_listener, nb);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
-        nb->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
+        nb->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 8 ? ver : 8);
         wl_seat_add_listener(nb->host_seat, &host_seat_listener, nb);
     }
 }

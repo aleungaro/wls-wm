@@ -110,6 +110,7 @@ struct drm_backend {
     double swipe_dx;
     double swipe_dy;
     bool swipe_active;
+    bool swipe_forwarded;
 };
 
 /* ---------- Hot-Edge Helper ---------- */
@@ -733,20 +734,45 @@ static void handle_li_button(struct drm_backend *drm, struct libinput_event_poin
     swm_seat_pointer_button(s, time_ms, btn, st);
 }
 
-static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointer *pev) {
+static void handle_li_axis(struct drm_backend *drm, enum libinput_event_type type,
+                           struct libinput_event_pointer *pev) {
     struct swm_server *s = drm->base.server;
     uint32_t time_ms = libinput_event_pointer_get_time(pev);
+    uint32_t wl_src = WL_POINTER_AXIS_SOURCE_WHEEL;
+    bool is_wheel = false;
+    bool is_finger = false;
+    if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
+        wl_src = WL_POINTER_AXIS_SOURCE_WHEEL;
+        is_wheel = true;
+    } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
+        wl_src = WL_POINTER_AXIS_SOURCE_FINGER;
+        is_finger = true;
+    } else {
+        wl_src = WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    }
 
     if (s->session_lock_active) {
         if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
             double dx = libinput_event_pointer_get_scroll_value(
                 pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-            swm_seat_pointer_axis(s, time_ms, 1u /* horizontal */, dx);
+            int32_t v120 = is_wheel
+                ? (int32_t)llround(libinput_event_pointer_get_scroll_value_v120(
+                      pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL))
+                : 0;
+            bool is_stop = is_finger && (dx == 0.0);
+            swm_seat_pointer_axis_ex(s, time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                     dx, wl_src, v120, is_stop);
         }
         if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
             double dy = libinput_event_pointer_get_scroll_value(
                 pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
-            swm_seat_pointer_axis(s, time_ms, 0u /* vertical */, dy);
+            int32_t v120 = is_wheel
+                ? (int32_t)llround(libinput_event_pointer_get_scroll_value_v120(
+                      pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL))
+                : 0;
+            bool is_stop = is_finger && (dy == 0.0);
+            swm_seat_pointer_axis_ex(s, time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                     dy, wl_src, v120, is_stop);
         }
         return;
     }
@@ -754,18 +780,28 @@ static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointe
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
         double dx = libinput_event_pointer_get_scroll_value(
             pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-        swm_layout_scroll_delta(&s->layout, dx * 6.0);
-        swm_schedule_redraw(s);
+        if (dx != 0.0) {
+            swm_layout_scroll_delta(&s->layout, dx * 6.0);
+            swm_schedule_redraw(s);
+        }
     }
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
         double dy = libinput_event_pointer_get_scroll_value(
             pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
         if (s->config.mod_mask != 0 &&
             (drm->mods & s->config.mod_mask) == s->config.mod_mask) {
-            swm_layout_scroll_delta(&s->layout, dy * 6.0);
-            swm_schedule_redraw(s);
+            if (dy != 0.0) {
+                swm_layout_scroll_delta(&s->layout, dy * 6.0);
+                swm_schedule_redraw(s);
+            }
         } else {
-            swm_seat_pointer_axis(s, time_ms, 0u /* vertical */, dy);
+            int32_t v120 = is_wheel
+                ? (int32_t)llround(libinput_event_pointer_get_scroll_value_v120(
+                      pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL))
+                : 0;
+            bool is_stop = is_finger && (dy == 0.0);
+            swm_seat_pointer_axis_ex(s, time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                     dy, wl_src, v120, is_stop);
         }
     }
 }
@@ -775,23 +811,35 @@ static void handle_li_swipe_begin(struct drm_backend *drm, struct libinput_event
     swm_idle_notify_activity(s);
     if (s->session_lock_active || s->show_hotkeys) {
         drm->swipe_active = false;
+        drm->swipe_forwarded = false;
         return;
     }
     int fingers = libinput_event_gesture_get_finger_count(gev);
     if (fingers == 3 || fingers == 4) {
         drm->swipe_active = true;
+        drm->swipe_forwarded = false;
         drm->swipe_fingers = fingers;
         drm->swipe_dx = 0.0;
         drm->swipe_dy = 0.0;
     } else {
         drm->swipe_active = false;
+        drm->swipe_forwarded = true;
+        swm_pointer_gesture_swipe_begin(s, libinput_event_gesture_get_time(gev),
+                                        (uint32_t)(fingers > 0 ? fingers : 0));
     }
 }
 
 static void handle_li_swipe_update(struct drm_backend *drm, struct libinput_event_gesture *gev) {
     struct swm_server *s = drm->base.server;
     swm_idle_notify_activity(s);
-    if (!drm->swipe_active || s->session_lock_active || s->show_hotkeys) return;
+    if (s->session_lock_active || s->show_hotkeys) return;
+    if (drm->swipe_forwarded) {
+        swm_pointer_gesture_swipe_update(s, libinput_event_gesture_get_time(gev),
+                                         libinput_event_gesture_get_dx(gev),
+                                         libinput_event_gesture_get_dy(gev));
+        return;
+    }
+    if (!drm->swipe_active) return;
     drm->swipe_dx += libinput_event_gesture_get_dx(gev);
     drm->swipe_dy += libinput_event_gesture_get_dy(gev);
 }
@@ -799,6 +847,12 @@ static void handle_li_swipe_update(struct drm_backend *drm, struct libinput_even
 static void handle_li_swipe_end(struct drm_backend *drm, struct libinput_event_gesture *gev) {
     struct swm_server *s = drm->base.server;
     swm_idle_notify_activity(s);
+    if (drm->swipe_forwarded) {
+        drm->swipe_forwarded = false;
+        swm_pointer_gesture_swipe_end(s, libinput_event_gesture_get_time(gev),
+                                      libinput_event_gesture_get_cancelled(gev) != 0);
+        return;
+    }
     if (!drm->swipe_active) return;
     drm->swipe_active = false;
 
@@ -837,6 +891,49 @@ static void handle_li_swipe_end(struct drm_backend *drm, struct libinput_event_g
     }
 }
 
+static void handle_li_pinch_begin(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (s->session_lock_active || s->show_hotkeys) return;
+    int fingers = libinput_event_gesture_get_finger_count(gev);
+    swm_pointer_gesture_pinch_begin(s, libinput_event_gesture_get_time(gev),
+                                    (uint32_t)(fingers > 0 ? fingers : 0));
+}
+
+static void handle_li_pinch_update(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (s->session_lock_active || s->show_hotkeys) return;
+    swm_pointer_gesture_pinch_update(s, libinput_event_gesture_get_time(gev),
+                                     libinput_event_gesture_get_dx(gev),
+                                     libinput_event_gesture_get_dy(gev),
+                                     libinput_event_gesture_get_scale(gev),
+                                     libinput_event_gesture_get_angle_delta(gev));
+}
+
+static void handle_li_pinch_end(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    swm_pointer_gesture_pinch_end(s, libinput_event_gesture_get_time(gev),
+                                  libinput_event_gesture_get_cancelled(gev) != 0);
+}
+
+static void handle_li_hold_begin(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    if (s->session_lock_active || s->show_hotkeys) return;
+    int fingers = libinput_event_gesture_get_finger_count(gev);
+    swm_pointer_gesture_hold_begin(s, libinput_event_gesture_get_time(gev),
+                                   (uint32_t)(fingers > 0 ? fingers : 0));
+}
+
+static void handle_li_hold_end(struct drm_backend *drm, struct libinput_event_gesture *gev) {
+    struct swm_server *s = drm->base.server;
+    swm_idle_notify_activity(s);
+    swm_pointer_gesture_hold_end(s, libinput_event_gesture_get_time(gev),
+                                 libinput_event_gesture_get_cancelled(gev) != 0);
+}
+
 static void drm_set_output_power(struct swm_backend *b, bool on);
 
 static int on_libinput_event(int fd, uint32_t mask, void *data) {
@@ -861,6 +958,11 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
             case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
             case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
             case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+            case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+            case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+            case LIBINPUT_EVENT_GESTURE_PINCH_END:
+            case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN:
+            case LIBINPUT_EVENT_GESTURE_HOLD_END:
                 drm_set_output_power(&drm->base, true);
                 break;
             default:
@@ -900,7 +1002,7 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
         case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
         case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
         case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
-            handle_li_axis(drm, libinput_event_get_pointer_event(ev));
+            handle_li_axis(drm, type, libinput_event_get_pointer_event(ev));
             break;
         case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
             handle_li_swipe_begin(drm, libinput_event_get_gesture_event(ev));
@@ -910,6 +1012,21 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
             break;
         case LIBINPUT_EVENT_GESTURE_SWIPE_END:
             handle_li_swipe_end(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+            handle_li_pinch_begin(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+            handle_li_pinch_update(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_PINCH_END:
+            handle_li_pinch_end(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN:
+            handle_li_hold_begin(drm, libinput_event_get_gesture_event(ev));
+            break;
+        case LIBINPUT_EVENT_GESTURE_HOLD_END:
+            handle_li_hold_end(drm, libinput_event_get_gesture_event(ev));
             break;
         default:
             break;

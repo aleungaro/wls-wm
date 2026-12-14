@@ -17,6 +17,9 @@ struct swm_layer_surface;
 struct swm_lock_surface;
 struct swm_data_source;
 struct swm_data_offer;
+struct swm_data_control_source;
+struct swm_text_input;
+struct swm_input_method;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -637,6 +640,10 @@ struct swm_server {
     struct wl_global *xdg_activation_global;
     struct wl_global *primary_selection_global;
     struct wl_global *screencopy_global;
+    struct wl_global *data_control_global;
+    struct wl_global *pointer_gestures_global;
+    struct wl_global *text_input_global;
+    struct wl_global *input_method_global;
 
     /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback */
     uint64_t drm_dev_id;
@@ -653,12 +660,23 @@ struct swm_server {
     struct wl_list seat_clients;
     struct wl_list data_devices;
     struct wl_list primary_devices;
+    struct wl_list data_control_devices;
     struct wl_list outputs;
     struct wl_list idle_notifications;
     struct wl_list idle_inhibitors;
     struct wl_list activation_tokens;
+    struct wl_list screencopy_pending;
+    struct wl_list swipe_gestures;
+    struct wl_list pinch_gestures;
+    struct wl_list hold_gestures;
+    struct wl_list text_inputs;
+    struct swm_input_method *active_im;
+    struct swm_surface *text_input_focus;
+    struct swm_text_input *active_text_input;
     struct swm_data_source *selection_source;
     struct swm_primary_source *primary_source;
+    struct swm_data_control_source *dc_selection_source;
+    struct swm_data_control_source *dc_primary_source;
 
     /* Active wl_data_device drag-and-drop state */
     struct swm_data_source *dnd_source;
@@ -758,6 +776,9 @@ void swm_seat_reset_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t button, uint32_t state);
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
+void swm_seat_pointer_axis_ex(struct swm_server *s, uint32_t time_ms, uint32_t axis,
+                              double value, uint32_t source, int32_t value120, bool is_stop);
+struct wl_resource *swm_seat_active_ptr_surface_res(struct swm_server *s);
 bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *client);
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client);
 struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y,
@@ -783,10 +804,13 @@ void swm_cursor_rasterize_shape(uint32_t shape, int scale,
                                 int32_t *out_hot_x, int32_t *out_hot_y);
 void swm_cursor_on_scale_change(struct swm_server *s);
 
-/* data_device.c (wl_data_device_manager v3 clipboard + DnD + zwp_primary_selection_v1) */
+/* data_device.c (wl_data_device_manager v3 clipboard + DnD + zwp_primary_selection_v1 + zwlr_data_control_manager_v1 v2) */
 bool swm_data_device_init(struct swm_server *s);
 void swm_data_send_selection(struct swm_server *s, struct wl_client *client);
 void swm_primary_send_selection(struct swm_server *s, struct wl_client *client);
+void swm_data_control_on_lock_change(struct swm_server *s, bool locked);
+bool swm_data_mime_valid(const char *mime_type);
+bool swm_data_control_can_deliver(const struct swm_server *s);
 bool swm_dnd_is_active(const struct swm_server *s);
 uint32_t swm_dnd_choose_action(uint32_t src_actions, uint32_t dst_actions,
                                uint32_t dst_preferred);
@@ -828,6 +852,30 @@ bool swm_screencopy_clamp_region(int32_t req_x, int32_t req_y, int32_t req_w, in
                                  uint32_t *dst_w, uint32_t *dst_h);
 bool swm_screencopy_validate_buffer(uint32_t fmt, int32_t w, int32_t h, int32_t stride,
                                     uint32_t expected_w, uint32_t expected_h);
+void swm_screencopy_flush_pending(struct swm_server *s);
+void swm_screencopy_fail_all(struct swm_server *s);
+void swm_screencopy_blend_cursor(uint32_t *dst_pixels, uint32_t dst_stride_bytes,
+                                 uint32_t cap_x, uint32_t cap_y,
+                                 uint32_t cap_w, uint32_t cap_h,
+                                 const uint32_t *cursor_pixels,
+                                 int32_t cur_x, int32_t cur_y);
+void swm_pointer_gesture_swipe_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers);
+void swm_pointer_gesture_swipe_update(struct swm_server *s, uint32_t time_ms, double dx, double dy);
+void swm_pointer_gesture_swipe_end(struct swm_server *s, uint32_t time_ms, bool cancelled);
+void swm_pointer_gesture_pinch_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers);
+void swm_pointer_gesture_pinch_update(struct swm_server *s, uint32_t time_ms,
+                                      double dx, double dy, double scale, double rotation);
+void swm_pointer_gesture_pinch_end(struct swm_server *s, uint32_t time_ms, bool cancelled);
+void swm_pointer_gesture_hold_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers);
+void swm_pointer_gesture_hold_end(struct swm_server *s, uint32_t time_ms, bool cancelled);
+
+/* text_input.c (zwp_text_input_manager_v3 + zwp_input_method_manager_v2) */
+bool swm_text_input_init(struct swm_server *s);
+void swm_text_input_set_focus(struct swm_server *s, struct swm_surface *surf);
+void swm_text_input_on_surface_destroy(struct swm_server *s, struct swm_surface *surf);
+void swm_text_input_on_lock_change(struct swm_server *s, bool locked);
+bool swm_text_input_has_active_im(const struct swm_server *s);
+bool swm_text_input_is_enabled(const struct swm_server *s);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);

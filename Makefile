@@ -29,7 +29,11 @@ PROTO_SRCS := \
 	$(BUILD)/cursor-shape-v1-protocol.c \
 	$(BUILD)/xdg-activation-v1-protocol.c \
 	$(BUILD)/primary-selection-unstable-v1-protocol.c \
-	$(BUILD)/wlr-screencopy-unstable-v1-protocol.c
+	$(BUILD)/wlr-screencopy-unstable-v1-protocol.c \
+	$(BUILD)/wlr-data-control-unstable-v1-protocol.c \
+	$(BUILD)/pointer-gestures-unstable-v1-protocol.c \
+	$(BUILD)/text-input-unstable-v3-protocol.c \
+	$(BUILD)/input-method-unstable-v2-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -45,7 +49,11 @@ PROTO_HDRS := \
 	$(BUILD)/cursor-shape-v1-server-protocol.h \
 	$(BUILD)/xdg-activation-v1-server-protocol.h \
 	$(BUILD)/primary-selection-unstable-v1-server-protocol.h \
-	$(BUILD)/wlr-screencopy-unstable-v1-server-protocol.h
+	$(BUILD)/wlr-screencopy-unstable-v1-server-protocol.h \
+	$(BUILD)/wlr-data-control-unstable-v1-server-protocol.h \
+	$(BUILD)/pointer-gestures-unstable-v1-server-protocol.h \
+	$(BUILD)/text-input-unstable-v3-server-protocol.h \
+	$(BUILD)/input-method-unstable-v2-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -63,6 +71,7 @@ CORE_SRCS := \
 	$(SRC)/xdg_shell.c \
 	$(SRC)/layer_shell.c \
 	$(SRC)/protocols_ext.c \
+	$(SRC)/text_input.c \
 	$(SRC)/dmabuf.c \
 	$(SRC)/ipc.c \
 	$(SRC)/backend_nested.c \
@@ -165,6 +174,30 @@ $(BUILD)/wlr-screencopy-unstable-v1-server-protocol.h: $(PROTO)/wlr-screencopy-u
 $(BUILD)/wlr-screencopy-unstable-v1-protocol.c: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
+$(BUILD)/wlr-data-control-unstable-v1-server-protocol.h: $(PROTO)/wlr-data-control-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/wlr-data-control-unstable-v1-protocol.c: $(PROTO)/wlr-data-control-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/pointer-gestures-unstable-v1-server-protocol.h: $(PROTO)/pointer-gestures-unstable-v1.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/pointer-gestures-unstable-v1-protocol.c: $(PROTO)/pointer-gestures-unstable-v1.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/text-input-unstable-v3-server-protocol.h: $(PROTO)/text-input-unstable-v3.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/text-input-unstable-v3-protocol.c: $(PROTO)/text-input-unstable-v3.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
+$(BUILD)/input-method-unstable-v2-server-protocol.h: $(PROTO)/input-method-unstable-v2.xml | $(BUILD)
+	$(SCANNER) server-header $< $@
+
+$(BUILD)/input-method-unstable-v2-protocol.c: $(PROTO)/input-method-unstable-v2.xml | $(BUILD)
+	$(SCANNER) private-code $< $@
+
 # --- GLSL -> SPIR-V -> embedded C header ---
 
 $(BUILD)/quad.vert.spv: $(SHADERS)/quad.vert | $(BUILD)
@@ -197,9 +230,9 @@ $(BUILD)/wls-wm-msg: $(SRC)/wls_wm_msg.c | $(BUILD)
 check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
 	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
 
-# Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, and IPC
-$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+# Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, text_input, and IPC
+$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
 test: $(BUILD)/test_core
 	./$(BUILD)/test_core

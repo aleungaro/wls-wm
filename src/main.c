@@ -181,6 +181,7 @@ static void render_and_pace(struct swm_server *s) {
         if (presented) {
             s->frame_done_pending = false;
             deliver_frame_done_callbacks(s, now);
+            swm_screencopy_flush_pending(s);
         }
     } else if (s->frame_done_pending) {
         /* Frame-callback-only commit: deliver frame_done without GPU recomposite (GP6) */
@@ -336,6 +337,7 @@ int main(int argc, char **argv) {
         !swm_xdg_shell_init(&server) ||
         !swm_layer_shell_init(&server) ||
         !swm_protocols_ext_init(&server) ||
+        !swm_text_input_init(&server) ||
         !swm_dmabuf_init(&server)) {
         fprintf(stderr, "[wls-wm] failed to initialize Wayland globals\n");
         return 1;

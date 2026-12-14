@@ -7,6 +7,7 @@
 #include "cursor-shape-v1-server-protocol.h"
 #include "xdg-activation-v1-server-protocol.h"
 #include "wlr-screencopy-unstable-v1-server-protocol.h"
+#include "pointer-gestures-unstable-v1-server-protocol.h"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -433,6 +434,8 @@ static void lock_release_server(struct swm_server *s, struct wl_resource *lock_r
     s->session_lock_active = false;
     s->session_lock_res = NULL;
     swm_seat_sync_lock_focus(s, false);
+    swm_data_control_on_lock_change(s, false);
+    swm_text_input_on_lock_change(s, false);
     swm_configure_all_views(s);
     swm_schedule_redraw(s);
 }
@@ -558,6 +561,12 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
         swm_layout_set_overview(&s->layout, false);
     }
     swm_popups_dismiss_all(s);
+    swm_screencopy_fail_all(s);
+    swm_data_control_on_lock_change(s, true);
+    swm_text_input_on_lock_change(s, true);
+    swm_pointer_gesture_swipe_end(s, swm_now_ms(), true);
+    swm_pointer_gesture_pinch_end(s, swm_now_ms(), true);
+    swm_pointer_gesture_hold_end(s, swm_now_ms(), true);
     swm_seat_sync_lock_focus(s, true);
     swm_configure_all_views(s);
     swm_schedule_redraw(s);
@@ -991,11 +1000,66 @@ static void bind_xdg_activation(struct wl_client *client, void *data,
 struct swm_screencopy_frame {
     struct swm_server *server;
     struct wl_resource *resource;
+    struct wl_list link; /* server->screencopy_pending (when pending) */
+    struct wl_resource *buffer_res;
+    struct wl_listener buffer_destroy;
     uint32_t x, y, w, h;
     bool overlay_cursor;
     bool used;
     bool failed;
+    bool pending;
+    bool with_damage;
 };
+
+void swm_screencopy_blend_cursor(uint32_t *dst_pixels, uint32_t dst_stride_bytes,
+                                 uint32_t cap_x, uint32_t cap_y,
+                                 uint32_t cap_w, uint32_t cap_h,
+                                 const uint32_t *cursor_pixels,
+                                 int32_t cur_x, int32_t cur_y) {
+    if (!dst_pixels || !cursor_pixels || cap_w == 0 || cap_h == 0) return;
+    if (dst_stride_bytes < cap_w * 4u) return;
+
+    int32_t rel_x = cur_x - (int32_t)cap_x;
+    int32_t rel_y = cur_y - (int32_t)cap_y;
+
+    int32_t cy_start = rel_y < 0 ? -rel_y : 0;
+    int32_t cx_start = rel_x < 0 ? -rel_x : 0;
+    int32_t cy_end = SWM_CURSOR_SIZE;
+    int32_t cx_end = SWM_CURSOR_SIZE;
+    if (rel_y + cy_end > (int32_t)cap_h) cy_end = (int32_t)cap_h - rel_y;
+    if (rel_x + cx_end > (int32_t)cap_w) cx_end = (int32_t)cap_w - rel_x;
+    if (cy_start >= cy_end || cx_start >= cx_end) return;
+
+    uint8_t *dst_base = (uint8_t *)dst_pixels;
+    for (int32_t cy = cy_start; cy < cy_end; cy++) {
+        uint32_t *dst_row = (uint32_t *)(dst_base + (size_t)(rel_y + cy) * dst_stride_bytes);
+        const uint32_t *src_row = cursor_pixels + (size_t)cy * SWM_CURSOR_SIZE;
+        for (int32_t cx = cx_start; cx < cx_end; cx++) {
+            uint32_t sp = src_row[cx];
+            uint32_t sa = (sp >> 24) & 0xFFu;
+            if (sa == 0u) continue;
+            if (sa == 255u) {
+                dst_row[rel_x + cx] = sp;
+                continue;
+            }
+            uint32_t dp = dst_row[rel_x + cx];
+            uint32_t inv_a = 255u - sa;
+            uint32_t sr = (sp >> 16) & 0xFFu;
+            uint32_t sg = (sp >> 8) & 0xFFu;
+            uint32_t sb = sp & 0xFFu;
+            uint32_t dr = (dp >> 16) & 0xFFu;
+            uint32_t dg = (dp >> 8) & 0xFFu;
+            uint32_t db = dp & 0xFFu;
+            uint32_t or_ = sr + ((dr * inv_a + 127u) / 255u);
+            uint32_t og  = sg + ((dg * inv_a + 127u) / 255u);
+            uint32_t ob  = sb + ((db * inv_a + 127u) / 255u);
+            if (or_ > 255u) or_ = 255u;
+            if (og > 255u)  og  = 255u;
+            if (ob > 255u)  ob  = 255u;
+            dst_row[rel_x + cx] = 0xFF000000u | (or_ << 16) | (og << 8) | ob;
+        }
+    }
+}
 
 bool swm_screencopy_clamp_region(int32_t req_x, int32_t req_y, int32_t req_w, int32_t req_h,
                                  double scale, uint32_t out_w, uint32_t out_h,
@@ -1066,9 +1130,122 @@ static bool screencopy_output_dims(const struct swm_server *s, uint32_t *out_w, 
     return true;
 }
 
+static void screencopy_detach_pending(struct swm_screencopy_frame *f) {
+    if (!f) return;
+    if (f->buffer_res) {
+        wl_list_remove(&f->buffer_destroy.link);
+        wl_list_init(&f->buffer_destroy.link);
+        f->buffer_res = NULL;
+    }
+    if (f->pending) {
+        wl_list_remove(&f->link);
+        wl_list_init(&f->link);
+        f->pending = false;
+    }
+}
+
+static void on_screencopy_buffer_destroy(struct wl_listener *listener, void *data) {
+    struct swm_screencopy_frame *f = wl_container_of(listener, f, buffer_destroy);
+    (void)data;
+    screencopy_detach_pending(f);
+    if (!f->failed && f->resource) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(f->resource);
+    }
+}
+
 static void screencopy_frame_resource_destroy(struct wl_resource *res) {
     struct swm_screencopy_frame *f = wl_resource_get_user_data(res);
+    if (!f) return;
+    screencopy_detach_pending(f);
     free(f);
+}
+
+static void screencopy_complete_frame(struct swm_screencopy_frame *f,
+                                      struct wl_resource *buffer_res,
+                                      bool with_damage) {
+    if (!f || !f->server || !f->resource) return;
+    struct swm_server *s = f->server;
+
+    if (s->session_lock_active || !s->vk || !buffer_res) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(f->resource);
+        return;
+    }
+
+    struct wl_shm_buffer *shm = wl_shm_buffer_get(buffer_res);
+    if (!shm) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(f->resource);
+        return;
+    }
+
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
+    int32_t bw = wl_shm_buffer_get_width(shm);
+    int32_t bh = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    if (!swm_screencopy_validate_buffer(fmt, bw, bh, stride, f->w, f->h)) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(f->resource);
+        return;
+    }
+
+    wl_shm_buffer_begin_access(shm);
+    void *pixels = wl_shm_buffer_get_data(shm);
+    bool ok = pixels != NULL &&
+              swm_vk_readback_region(s->vk, f->x, f->y, f->w, f->h,
+                                     pixels, (uint32_t)stride);
+    if (ok && f->overlay_cursor && s->cursor_mode != SWM_CURSOR_HIDDEN) {
+        double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+        int32_t cur_x = (int32_t)llround(s->pointer_x * sc) - s->cursor_phys_hot_x;
+        int32_t cur_y = (int32_t)llround(s->pointer_y * sc) - s->cursor_phys_hot_y;
+        swm_screencopy_blend_cursor((uint32_t *)pixels, (uint32_t)stride,
+                                    f->x, f->y, f->w, f->h,
+                                    s->cursor_pixels, cur_x, cur_y);
+    }
+    wl_shm_buffer_end_access(shm);
+
+    if (!ok) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(f->resource);
+        return;
+    }
+
+    if (with_damage && wl_resource_get_version(f->resource) >= 2) {
+        zwlr_screencopy_frame_v1_send_damage(f->resource, 0, 0, f->w, f->h);
+    }
+    zwlr_screencopy_frame_v1_send_flags(f->resource, 0);
+
+    struct timespec ts = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t sec = ts.tv_sec >= 0 ? (uint64_t)ts.tv_sec : 0ULL;
+    uint32_t sec_hi = (uint32_t)(sec >> 32);
+    uint32_t sec_lo = (uint32_t)(sec & 0xFFFFFFFFu);
+    uint32_t nsec = ts.tv_nsec >= 0 ? (uint32_t)ts.tv_nsec : 0u;
+    zwlr_screencopy_frame_v1_send_ready(f->resource, sec_hi, sec_lo, nsec);
+}
+
+void swm_screencopy_flush_pending(struct swm_server *s) {
+    if (!s || wl_list_empty(&s->screencopy_pending)) return;
+    struct swm_screencopy_frame *f, *tmp;
+    wl_list_for_each_safe(f, tmp, &s->screencopy_pending, link) {
+        struct wl_resource *buf_res = f->buffer_res;
+        bool with_dmg = f->with_damage;
+        screencopy_detach_pending(f);
+        screencopy_complete_frame(f, buf_res, with_dmg);
+    }
+}
+
+void swm_screencopy_fail_all(struct swm_server *s) {
+    if (!s || wl_list_empty(&s->screencopy_pending)) return;
+    struct swm_screencopy_frame *f, *tmp;
+    wl_list_for_each_safe(f, tmp, &s->screencopy_pending, link) {
+        screencopy_detach_pending(f);
+        if (!f->failed && f->resource) {
+            f->failed = true;
+            zwlr_screencopy_frame_v1_send_failed(f->resource);
+        }
+    }
 }
 
 static void screencopy_frame_do_copy(struct wl_resource *frame_res,
@@ -1116,31 +1293,18 @@ static void screencopy_frame_do_copy(struct wl_resource *frame_res,
         return;
     }
 
-    wl_shm_buffer_begin_access(shm);
-    void *pixels = wl_shm_buffer_get_data(shm);
-    bool ok = pixels != NULL &&
-              swm_vk_readback_region(f->server->vk, f->x, f->y, f->w, f->h,
-                                     pixels, (uint32_t)stride);
-    wl_shm_buffer_end_access(shm);
-
-    if (!ok) {
-        f->failed = true;
-        zwlr_screencopy_frame_v1_send_failed(frame_res);
+    if (with_damage) {
+        /* Damage-paced capture: wait for the next presented frame in render_and_pace() */
+        f->buffer_res = buffer_res;
+        f->buffer_destroy.notify = on_screencopy_buffer_destroy;
+        wl_resource_add_destroy_listener(buffer_res, &f->buffer_destroy);
+        f->with_damage = true;
+        f->pending = true;
+        wl_list_insert(f->server->screencopy_pending.prev, &f->link);
         return;
     }
 
-    zwlr_screencopy_frame_v1_send_flags(frame_res, 0);
-    if (with_damage && wl_resource_get_version(frame_res) >= 2) {
-        zwlr_screencopy_frame_v1_send_damage(frame_res, 0, 0, f->w, f->h);
-    }
-
-    struct timespec ts = { 0 };
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t sec = ts.tv_sec >= 0 ? (uint64_t)ts.tv_sec : 0ULL;
-    uint32_t sec_hi = (uint32_t)(sec >> 32);
-    uint32_t sec_lo = (uint32_t)(sec & 0xFFFFFFFFu);
-    uint32_t nsec = ts.tv_nsec >= 0 ? (uint32_t)ts.tv_nsec : 0u;
-    zwlr_screencopy_frame_v1_send_ready(frame_res, sec_hi, sec_lo, nsec);
+    screencopy_complete_frame(f, buffer_res, false);
 }
 
 static void screencopy_frame_copy(struct wl_client *client, struct wl_resource *res,
@@ -1186,6 +1350,8 @@ static void screencopy_create_frame(struct wl_client *client, struct wl_resource
     f->server = s;
     f->resource = fr;
     f->overlay_cursor = (overlay_cursor != 0);
+    wl_list_init(&f->link);
+    wl_list_init(&f->buffer_destroy.link);
     wl_resource_set_implementation(fr, &screencopy_frame_impl, f, screencopy_frame_resource_destroy);
 
     uint32_t out_w = 0, out_h = 0;
@@ -1254,10 +1420,248 @@ static void bind_screencopy_mgr(struct wl_client *client, void *data,
     wl_resource_set_implementation(res, &screencopy_mgr_impl, data, NULL);
 }
 
+/* ---------- zwp_pointer_gestures_v1 (v3: swipe, pinch, hold) ---------- */
+
+struct swm_pointer_gesture {
+    struct wl_resource *resource;
+    struct wl_list link;
+    bool active;
+};
+
+static void gesture_resource_destroy(struct wl_resource *res) {
+    struct swm_pointer_gesture *g = wl_resource_get_user_data(res);
+    if (!g) return;
+    wl_list_remove(&g->link);
+    free(g);
+}
+
+static void gesture_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwp_pointer_gesture_swipe_v1_interface swipe_gesture_impl = {
+    .destroy = gesture_destroy,
+};
+
+static const struct zwp_pointer_gesture_pinch_v1_interface pinch_gesture_impl = {
+    .destroy = gesture_destroy,
+};
+
+static const struct zwp_pointer_gesture_hold_v1_interface hold_gesture_impl = {
+    .destroy = gesture_destroy,
+};
+
+static void pg_get_swipe(struct wl_client *client, struct wl_resource *res,
+                         uint32_t id, struct wl_resource *pointer) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    (void)pointer;
+    int ver = wl_resource_get_version(res);
+    if (ver > 2) ver = 2;
+    struct wl_resource *gr = wl_resource_create(client, &zwp_pointer_gesture_swipe_v1_interface,
+                                                ver, id);
+    if (!gr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_pointer_gesture *g = calloc(1, sizeof(*g));
+    if (!g) {
+        wl_resource_destroy(gr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    g->resource = gr;
+    wl_list_insert(&s->swipe_gestures, &g->link);
+    wl_resource_set_implementation(gr, &swipe_gesture_impl, g, gesture_resource_destroy);
+}
+
+static void pg_get_pinch(struct wl_client *client, struct wl_resource *res,
+                         uint32_t id, struct wl_resource *pointer) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    (void)pointer;
+    int ver = wl_resource_get_version(res);
+    if (ver > 2) ver = 2;
+    struct wl_resource *gr = wl_resource_create(client, &zwp_pointer_gesture_pinch_v1_interface,
+                                                ver, id);
+    if (!gr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_pointer_gesture *g = calloc(1, sizeof(*g));
+    if (!g) {
+        wl_resource_destroy(gr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    g->resource = gr;
+    wl_list_insert(&s->pinch_gestures, &g->link);
+    wl_resource_set_implementation(gr, &pinch_gesture_impl, g, gesture_resource_destroy);
+}
+
+static void pg_release(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void pg_get_hold(struct wl_client *client, struct wl_resource *res,
+                        uint32_t id, struct wl_resource *pointer) {
+    struct swm_server *s = wl_resource_get_user_data(res);
+    (void)pointer;
+    struct wl_resource *gr = wl_resource_create(client, &zwp_pointer_gesture_hold_v1_interface,
+                                                3, id);
+    if (!gr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_pointer_gesture *g = calloc(1, sizeof(*g));
+    if (!g) {
+        wl_resource_destroy(gr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    g->resource = gr;
+    wl_list_insert(&s->hold_gestures, &g->link);
+    wl_resource_set_implementation(gr, &hold_gesture_impl, g, gesture_resource_destroy);
+}
+
+static const struct zwp_pointer_gestures_v1_interface pointer_gestures_impl = {
+    .get_swipe_gesture = pg_get_swipe,
+    .get_pinch_gesture = pg_get_pinch,
+    .release = pg_release,
+    .get_hold_gesture = pg_get_hold,
+};
+
+static void bind_pointer_gestures(struct wl_client *client, void *data,
+                                  uint32_t version, uint32_t id) {
+    uint32_t v = version < 3 ? version : 3;
+    struct wl_resource *res = wl_resource_create(client, &zwp_pointer_gestures_v1_interface,
+                                                 (int)v, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &pointer_gestures_impl, data, NULL);
+}
+
+void swm_pointer_gesture_swipe_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers) {
+    if (!s || s->session_lock_active) return;
+    struct wl_resource *surf_res = swm_seat_active_ptr_surface_res(s);
+    if (!surf_res) return;
+    struct wl_client *c = wl_resource_get_client(surf_res);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->swipe_gestures, link) {
+        if (g->resource && wl_resource_get_client(g->resource) == c) {
+            g->active = true;
+            zwp_pointer_gesture_swipe_v1_send_begin(g->resource, serial, time_ms, surf_res, fingers);
+        }
+    }
+}
+
+void swm_pointer_gesture_swipe_update(struct swm_server *s, uint32_t time_ms, double dx, double dy) {
+    if (!s || s->session_lock_active) return;
+    wl_fixed_t fdx = wl_fixed_from_double(dx);
+    wl_fixed_t fdy = wl_fixed_from_double(dy);
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->swipe_gestures, link) {
+        if (g->active && g->resource) {
+            zwp_pointer_gesture_swipe_v1_send_update(g->resource, time_ms, fdx, fdy);
+        }
+    }
+}
+
+void swm_pointer_gesture_swipe_end(struct swm_server *s, uint32_t time_ms, bool cancelled) {
+    if (!s || !s->display) return;
+    uint32_t serial = 0;
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->swipe_gestures, link) {
+        if (g->active && g->resource) {
+            if (serial == 0) serial = wl_display_next_serial(s->display);
+            g->active = false;
+            zwp_pointer_gesture_swipe_v1_send_end(g->resource, serial, time_ms, cancelled ? 1 : 0);
+        }
+    }
+}
+
+void swm_pointer_gesture_pinch_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers) {
+    if (!s || s->session_lock_active) return;
+    struct wl_resource *surf_res = swm_seat_active_ptr_surface_res(s);
+    if (!surf_res) return;
+    struct wl_client *c = wl_resource_get_client(surf_res);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->pinch_gestures, link) {
+        if (g->resource && wl_resource_get_client(g->resource) == c) {
+            g->active = true;
+            zwp_pointer_gesture_pinch_v1_send_begin(g->resource, serial, time_ms, surf_res, fingers);
+        }
+    }
+}
+
+void swm_pointer_gesture_pinch_update(struct swm_server *s, uint32_t time_ms,
+                                      double dx, double dy, double scale, double rotation) {
+    if (!s || s->session_lock_active) return;
+    wl_fixed_t fdx = wl_fixed_from_double(dx);
+    wl_fixed_t fdy = wl_fixed_from_double(dy);
+    wl_fixed_t fsc = wl_fixed_from_double(scale);
+    wl_fixed_t frot = wl_fixed_from_double(rotation);
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->pinch_gestures, link) {
+        if (g->active && g->resource) {
+            zwp_pointer_gesture_pinch_v1_send_update(g->resource, time_ms, fdx, fdy, fsc, frot);
+        }
+    }
+}
+
+void swm_pointer_gesture_pinch_end(struct swm_server *s, uint32_t time_ms, bool cancelled) {
+    if (!s || !s->display) return;
+    uint32_t serial = 0;
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->pinch_gestures, link) {
+        if (g->active && g->resource) {
+            if (serial == 0) serial = wl_display_next_serial(s->display);
+            g->active = false;
+            zwp_pointer_gesture_pinch_v1_send_end(g->resource, serial, time_ms, cancelled ? 1 : 0);
+        }
+    }
+}
+
+void swm_pointer_gesture_hold_begin(struct swm_server *s, uint32_t time_ms, uint32_t fingers) {
+    if (!s || s->session_lock_active) return;
+    struct wl_resource *surf_res = swm_seat_active_ptr_surface_res(s);
+    if (!surf_res) return;
+    struct wl_client *c = wl_resource_get_client(surf_res);
+    uint32_t serial = wl_display_next_serial(s->display);
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->hold_gestures, link) {
+        if (g->resource && wl_resource_get_client(g->resource) == c) {
+            g->active = true;
+            zwp_pointer_gesture_hold_v1_send_begin(g->resource, serial, time_ms, surf_res, fingers);
+        }
+    }
+}
+
+void swm_pointer_gesture_hold_end(struct swm_server *s, uint32_t time_ms, bool cancelled) {
+    if (!s || !s->display) return;
+    uint32_t serial = 0;
+    struct swm_pointer_gesture *g;
+    wl_list_for_each(g, &s->hold_gestures, link) {
+        if (g->active && g->resource) {
+            if (serial == 0) serial = wl_display_next_serial(s->display);
+            g->active = false;
+            zwp_pointer_gesture_hold_v1_send_end(g->resource, serial, time_ms, cancelled ? 1 : 0);
+        }
+    }
+}
+
 bool swm_protocols_ext_init(struct swm_server *s) {
     wl_list_init(&s->idle_notifications);
     wl_list_init(&s->idle_inhibitors);
     wl_list_init(&s->activation_tokens);
+    wl_list_init(&s->screencopy_pending);
+    wl_list_init(&s->swipe_gestures);
+    wl_list_init(&s->pinch_gestures);
+    wl_list_init(&s->hold_gestures);
     s->fractional_scale_global = wl_global_create(s->display,
                                                   &wp_fractional_scale_manager_v1_interface, 1,
                                                   s, bind_fractional_scale);
@@ -1275,8 +1679,11 @@ bool swm_protocols_ext_init(struct swm_server *s) {
                                                 s, bind_xdg_activation);
     s->screencopy_global = wl_global_create(s->display, &zwlr_screencopy_manager_v1_interface, 3,
                                             s, bind_screencopy_mgr);
+    s->pointer_gestures_global = wl_global_create(s->display, &zwp_pointer_gestures_v1_interface, 3,
+                                                  s, bind_pointer_gestures);
     return s->fractional_scale_global && s->viewporter_global &&
            s->idle_notifier_global && s->idle_inhibit_global &&
            s->session_lock_global && s->cursor_shape_global &&
-           s->xdg_activation_global && s->screencopy_global;
+           s->xdg_activation_global && s->screencopy_global &&
+           s->pointer_gestures_global;
 }

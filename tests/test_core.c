@@ -41,6 +41,7 @@ void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) { (void)s; (voi
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) { (void)s; (void)view; }
 bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
+struct wl_resource *swm_seat_active_ptr_surface_res(struct swm_server *s) { (void)s; return NULL; }
 struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y,
                                         double *out_sx, double *out_sy) {
     (void)s; (void)x; (void)y; (void)out_sx; (void)out_sy;
@@ -1377,6 +1378,104 @@ static void test_v0130_idle_wake_and_parent_view(void) {
     printf("[PASS] v0.13.0 frame_timer_armed idle-wake regression & parent_view float/cleanup\n");
 }
 
+static void test_v0140_p0_protocols(void) {
+    /* 1. Screencopy overlay_cursor alpha-blending & bounds clipping */
+    uint32_t fb[16 * 16];
+    for (int i = 0; i < 16 * 16; i++) fb[i] = 0xFF102030u;
+
+    uint32_t cur[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE];
+    memset(cur, 0, sizeof(cur));
+    cur[0] = 0xFFFFFFFFu;                   /* opaque white at (0,0) */
+    cur[1] = 0x80800000u;                   /* ~50% premul red at (1,0) */
+    cur[SWM_CURSOR_SIZE + 0] = 0x00000000u; /* transparent at (0,1) */
+
+    /* Blend inside capture region (cap_x=100, cap_y=200, 16x16), cursor at (104, 205) */
+    swm_screencopy_blend_cursor(fb, 16u * 4u, 100u, 200u, 16u, 16u, cur, 104, 205);
+    assert(fb[5 * 16 + 4] == 0xFFFFFFFFu); /* opaque overwrites */
+    assert(fb[6 * 16 + 4] == 0xFF102030u); /* transparent preserves bg */
+    uint32_t blended = fb[5 * 16 + 5];
+    assert(((blended >> 24) & 0xFFu) == 0xFFu);
+    assert(((blended >> 16) & 0xFFu) > 0x80u); /* red increased */
+    assert(((blended >> 8) & 0xFFu) < 0x20u);  /* green attenuated */
+
+    /* Partial clip at negative top-left offset: cur_x=99 -> rel_x=-1, so cx=1 lands at dx=0 */
+    for (int i = 0; i < 16 * 16; i++) fb[i] = 0xFF000000u;
+    swm_screencopy_blend_cursor(fb, 16u * 4u, 100u, 200u, 16u, 16u, cur, 99, 200);
+    assert(((fb[0] >> 16) & 0xFFu) == 0x80u); /* cx=1 blended onto dx=0 without OOB */
+
+    /* Completely out-of-bounds cursor must be a clean no-op */
+    for (int i = 0; i < 16 * 16; i++) fb[i] = 0xFF112233u;
+    swm_screencopy_blend_cursor(fb, 16u * 4u, 100u, 200u, 16u, 16u, cur, 500, 500);
+    swm_screencopy_blend_cursor(fb, 16u * 4u, 100u, 200u, 16u, 16u, cur, 0, 0);
+    for (int i = 0; i < 16 * 16; i++) assert(fb[i] == 0xFF112233u);
+
+    /* 2. Data-control MIME validation & session-lock gating */
+    assert(swm_data_mime_valid("text/plain;charset=utf-8"));
+    assert(!swm_data_mime_valid(NULL));
+    assert(!swm_data_mime_valid(""));
+    char max_mime[129];
+    memset(max_mime, 'a', 128);
+    max_mime[128] = '\0';
+    assert(swm_data_mime_valid(max_mime));
+    char over_mime[130];
+    memset(over_mime, 'a', 129);
+    over_mime[129] = '\0';
+    assert(!swm_data_mime_valid(over_mime));
+
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.display = wl_display_create();
+    assert(s.display != NULL);
+    s.loop = wl_display_get_event_loop(s.display);
+
+    assert(swm_data_device_init(&s));
+    assert(s.data_control_global != NULL);
+    assert(swm_protocols_ext_init(&s));
+    assert(s.pointer_gestures_global != NULL);
+    assert(swm_text_input_init(&s));
+    assert(s.text_input_global != NULL);
+    assert(s.input_method_global != NULL);
+
+    /* Session lock must block data-control delivery */
+    assert(swm_data_control_can_deliver(&s));
+    s.session_lock_active = true;
+    assert(!swm_data_control_can_deliver(&s));
+    assert(!swm_data_control_can_deliver(NULL));
+    swm_data_control_on_lock_change(&s, true);
+    s.session_lock_active = false;
+    assert(swm_data_control_can_deliver(&s));
+
+    /* Screencopy pending helpers safe on empty list */
+    swm_screencopy_flush_pending(&s);
+    swm_screencopy_fail_all(&s);
+
+    /* 3. Text-input / IME focus & session-lock state transitions */
+    struct swm_surface dummy_surf;
+    memset(&dummy_surf, 0, sizeof(dummy_surf));
+    assert(!swm_text_input_has_active_im(&s));
+    assert(!swm_text_input_is_enabled(&s));
+
+    swm_text_input_set_focus(&s, &dummy_surf);
+    assert(s.text_input_focus == &dummy_surf);
+
+    /* Lock immediately clears text-input focus and refuses focus while locked */
+    s.session_lock_active = true;
+    swm_text_input_on_lock_change(&s, true);
+    assert(s.text_input_focus == NULL);
+    swm_text_input_set_focus(&s, &dummy_surf);
+    assert(s.text_input_focus == NULL);
+
+    /* Unlock restores ability to focus; surface destroy clears focus cleanly */
+    s.session_lock_active = false;
+    swm_text_input_set_focus(&s, &dummy_surf);
+    assert(s.text_input_focus == &dummy_surf);
+    swm_text_input_on_surface_destroy(&s, &dummy_surf);
+    assert(s.text_input_focus == NULL);
+
+    wl_display_destroy(s.display);
+    printf("[PASS] v0.14.0 screencopy cursor overlay, data-control lock/MIME, pointer gestures & IME\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1399,6 +1498,7 @@ int main(void) {
     test_v0100_screencopy_and_dnd();
     test_v0110_external_display_and_scale();
     test_v0130_idle_wake_and_parent_view();
+    test_v0140_p0_protocols();
     printf("All wls-wm tests passed!\n");
     return 0;
 }
