@@ -190,12 +190,21 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_FOCUS_RIGHT:     snprintf(act_buf, act_sz, "focus right column"); break;
     case SWM_ACT_FOCUS_UP:        snprintf(act_buf, act_sz, "focus up / prev workspace"); break;
     case SWM_ACT_FOCUS_DOWN:      snprintf(act_buf, act_sz, "focus down / next workspace"); break;
-    case SWM_ACT_WORKSPACE_UP:    snprintf(act_buf, act_sz, "switch workspace up"); break;
-    case SWM_ACT_WORKSPACE_DOWN:  snprintf(act_buf, act_sz, "switch workspace down"); break;
-    case SWM_ACT_MOVE_LEFT:       snprintf(act_buf, act_sz, "move column left"); break;
-    case SWM_ACT_MOVE_RIGHT:      snprintf(act_buf, act_sz, "move column right"); break;
-    case SWM_ACT_MOVE_WS_UP:      snprintf(act_buf, act_sz, "throw window workspace up"); break;
-    case SWM_ACT_MOVE_WS_DOWN:    snprintf(act_buf, act_sz, "throw window workspace down"); break;
+    case SWM_ACT_WORKSPACE_UP:      snprintf(act_buf, act_sz, "switch workspace up"); break;
+    case SWM_ACT_WORKSPACE_DOWN:    snprintf(act_buf, act_sz, "switch workspace down"); break;
+    case SWM_ACT_FOCUS_WORKSPACE:
+        snprintf(act_buf, act_sz, "focus workspace %s", b->arg ? b->arg : "0");
+        break;
+    case SWM_ACT_FOCUS_COLUMN:
+        snprintf(act_buf, act_sz, "focus column %s", b->arg ? b->arg : "0");
+        break;
+    case SWM_ACT_MOVE_LEFT:         snprintf(act_buf, act_sz, "move column left"); break;
+    case SWM_ACT_MOVE_RIGHT:        snprintf(act_buf, act_sz, "move column right"); break;
+    case SWM_ACT_MOVE_WS_UP:        snprintf(act_buf, act_sz, "throw window workspace up"); break;
+    case SWM_ACT_MOVE_WS_DOWN:      snprintf(act_buf, act_sz, "throw window workspace down"); break;
+    case SWM_ACT_MOVE_TO_WORKSPACE:
+        snprintf(act_buf, act_sz, "move window to workspace %s", b->arg ? b->arg : "0");
+        break;
     case SWM_ACT_CONSUME_WINDOW:  snprintf(act_buf, act_sz, "stack right window into column"); break;
     case SWM_ACT_EXPEL_WINDOW:    snprintf(act_buf, act_sz, "expel window to new column"); break;
     case SWM_ACT_CYCLE_WIDTH:       snprintf(act_buf, act_sz, "cycle column width preset"); break;

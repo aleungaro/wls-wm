@@ -984,7 +984,9 @@ static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource 
                                 s->xkb_keymap_fd, s->xkb_keymap_size);
     }
     if (wl_resource_get_version(kbd) >= 4) {
-        wl_keyboard_send_repeat_info(kbd, 35, 250);
+        int rate = (s && s->config.repeat_rate > 0) ? s->config.repeat_rate : 35;
+        int delay = (s && s->config.repeat_delay > 0) ? s->config.repeat_delay : 250;
+        wl_keyboard_send_repeat_info(kbd, rate, delay);
     }
     /* If this client owns the currently focused surface, deliver enter immediately */
     struct wl_resource *foc_res = s ? active_kb_surface_res(s) : NULL;
@@ -1481,36 +1483,117 @@ void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms,
 
 /* ---------- XKB Keymap Setup ---------- */
 
-static bool init_xkb(struct swm_server *s) {
-    s->xkb_keymap_fd = -1;
-    s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!s->xkb_ctx) return false;
+static bool compile_xkb_keymap(struct xkb_context *ctx, const struct swm_config *cfg,
+                               struct xkb_keymap **out_km, struct xkb_state **out_st,
+                               int *out_fd, uint32_t *out_size) {
+    struct xkb_rule_names names = { 0 };
+    if (cfg) {
+        names.layout  = (cfg->xkb_layout  && cfg->xkb_layout[0])  ? cfg->xkb_layout  : NULL;
+        names.variant = (cfg->xkb_variant && cfg->xkb_variant[0]) ? cfg->xkb_variant : NULL;
+        names.options = (cfg->xkb_options && cfg->xkb_options[0]) ? cfg->xkb_options : NULL;
+    }
 
-    s->xkb_keymap = xkb_keymap_new_from_names(s->xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!s->xkb_keymap) return false;
+    struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!km && (names.layout || names.variant || names.options)) {
+        fprintf(stderr, "[scrollwm] invalid XKB config (layout='%s' variant='%s' options='%s'); "
+                "falling back to system default\n",
+                names.layout ? names.layout : "",
+                names.variant ? names.variant : "",
+                names.options ? names.options : "");
+        km = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
+    if (!km) return false;
 
-    s->xkb_state = xkb_state_new(s->xkb_keymap);
-    if (!s->xkb_state) return false;
+    struct xkb_state *st = xkb_state_new(km);
+    if (!st) {
+        xkb_keymap_unref(km);
+        return false;
+    }
 
-    char *keymap_str = xkb_keymap_get_as_string(s->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    if (!keymap_str) return false;
+    char *keymap_str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!keymap_str) {
+        xkb_state_unref(st);
+        xkb_keymap_unref(km);
+        return false;
+    }
 
     size_t len = strlen(keymap_str) + 1;
     int fd = memfd_create("scrollwm-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) {
         free(keymap_str);
+        xkb_state_unref(st);
+        xkb_keymap_unref(km);
         return false;
     }
     if (ftruncate(fd, (off_t)len) < 0 || write(fd, keymap_str, len) != (ssize_t)len) {
         close(fd);
         free(keymap_str);
+        xkb_state_unref(st);
+        xkb_keymap_unref(km);
         return false;
     }
     /* Seal keymap memfd read-only so untrusted clients cannot mutate or truncate it */
     fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
     free(keymap_str);
-    s->xkb_keymap_fd = fd;
-    s->xkb_keymap_size = (uint32_t)len;
+
+    *out_km = km;
+    *out_st = st;
+    *out_fd = fd;
+    *out_size = (uint32_t)len;
+    return true;
+}
+
+static bool init_xkb(struct swm_server *s) {
+    s->xkb_keymap_fd = -1;
+    s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!s->xkb_ctx) return false;
+
+    return compile_xkb_keymap(s->xkb_ctx, &s->config,
+                              &s->xkb_keymap, &s->xkb_state,
+                              &s->xkb_keymap_fd, &s->xkb_keymap_size);
+}
+
+bool swm_seat_reload_xkb(struct swm_server *s) {
+    if (!s || !s->xkb_ctx) return false;
+
+    struct xkb_keymap *new_km = NULL;
+    struct xkb_state *new_st = NULL;
+    int new_fd = -1;
+    uint32_t new_size = 0;
+
+    if (!compile_xkb_keymap(s->xkb_ctx, &s->config, &new_km, &new_st, &new_fd, &new_size)) {
+        return false;
+    }
+
+    if (s->xkb_keymap_fd >= 0) close(s->xkb_keymap_fd);
+    if (s->xkb_state) xkb_state_unref(s->xkb_state);
+    if (s->xkb_keymap) xkb_keymap_unref(s->xkb_keymap);
+
+    s->xkb_keymap = new_km;
+    s->xkb_state = new_st;
+    s->xkb_keymap_fd = new_fd;
+    s->xkb_keymap_size = new_size;
+    s->mods_depressed = 0;
+    s->mods_latched = 0;
+    s->mods_locked = 0;
+    s->mods_group = 0;
+
+    int rate = s->config.repeat_rate > 0 ? s->config.repeat_rate : 35;
+    int delay = s->config.repeat_delay > 0 ? s->config.repeat_delay : 250;
+
+    struct swm_seat_client *sc;
+    wl_list_for_each(sc, &s->seat_clients, link) {
+        struct wl_resource *kbd;
+        wl_resource_for_each(kbd, &sc->keyboards) {
+            wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                    s->xkb_keymap_fd, s->xkb_keymap_size);
+            if (wl_resource_get_version(kbd) >= 4) {
+                wl_keyboard_send_repeat_info(kbd, rate, delay);
+            }
+        }
+    }
+    swm_seat_send_modifiers(s);
+    swm_ipc_mark_dirty(s);
     return true;
 }
 

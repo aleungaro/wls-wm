@@ -15,6 +15,7 @@ static void print_usage(void) {
             "Usage: scrollwm-msg [-s <socket>] <command> [args...]\n"
             "Commands:\n"
             "  get-state                  Print live compositor JSON state\n"
+            "  get-windows                Print JSON array of mapped windows\n"
             "  subscribe                  Stream NDJSON state updates as they happen\n"
             "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1)\n");
 }

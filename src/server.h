@@ -355,6 +355,7 @@ bool swm_layout_focus_workspace(struct swm_layout *l, int index);
 bool swm_layout_focus_column(struct swm_layout *l, int index);
 void swm_layout_move_column(struct swm_layout *l, int dir);
 void swm_layout_move_to_workspace(struct swm_layout *l, int dir);
+bool swm_layout_move_to_workspace_index(struct swm_layout *l, int index);
 void swm_layout_consume_window(struct swm_layout *l);
 void swm_layout_expel_window(struct swm_layout *l);
 void swm_layout_cycle_width(struct swm_layout *l);
@@ -451,10 +452,13 @@ enum swm_action_type {
     SWM_ACT_FOCUS_DOWN,
     SWM_ACT_WORKSPACE_UP,
     SWM_ACT_WORKSPACE_DOWN,
+    SWM_ACT_FOCUS_WORKSPACE,
+    SWM_ACT_FOCUS_COLUMN,
     SWM_ACT_MOVE_LEFT,
     SWM_ACT_MOVE_RIGHT,
     SWM_ACT_MOVE_WS_UP,
     SWM_ACT_MOVE_WS_DOWN,
+    SWM_ACT_MOVE_TO_WORKSPACE,
     SWM_ACT_CONSUME_WINDOW,
     SWM_ACT_EXPEL_WINDOW,
     SWM_ACT_CYCLE_WIDTH,
@@ -534,6 +538,13 @@ struct swm_config {
     bool natural_scroll;
     bool tap_to_click;
     double accel_speed; /* -1.0 .. 1.0 */
+
+    /* XKB keyboard layout & repeat rate */
+    char *xkb_layout;
+    char *xkb_variant;
+    char *xkb_options;
+    int repeat_rate;   /* keys/sec, default 35, clamp 1..200 */
+    int repeat_delay;  /* ms, default 250, clamp 50..2000 */
 
     int output_w;      /* Startup resolution width (default 1280) */
     int output_h;      /* Startup resolution height (default 720) */
@@ -716,6 +727,7 @@ void swm_configure_all_views(struct swm_server *s);
 /* wl_core.c */
 bool swm_wl_core_init(struct swm_server *s);
 void swm_wl_core_finish(struct swm_server *s);
+bool swm_seat_reload_xkb(struct swm_server *s);
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view);
 void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls);
 void swm_seat_leave_lock_surface(struct swm_server *s);
@@ -822,6 +834,7 @@ void swm_ipc_finish(struct swm_server *s);
 void swm_ipc_mark_dirty(struct swm_server *s);
 void swm_ipc_flush(struct swm_server *s);
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
+size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap);
 
 /* main.c */
 void swm_schedule_redraw(struct swm_server *s);

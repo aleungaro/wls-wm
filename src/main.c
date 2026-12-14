@@ -22,8 +22,19 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         if (s->session_lock_active || !arg) return false;
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
-        if (end == arg || idx < 0 || idx > 256) return false;
+        if (end == arg || *end != '\0' || idx < 0 || idx > 256) return false;
         if (!swm_layout_focus_column(&s->layout, (int)idx)) return false;
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        return true;
+    }
+    if (strcmp(act, "move-to-workspace") == 0) {
+        if (s->session_lock_active || !arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0' || idx < 0 || idx > 16) return false;
+        if (!swm_layout_move_to_workspace_index(&s->layout, (int)idx)) return false;
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         return true;

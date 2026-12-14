@@ -793,6 +793,29 @@ void swm_layout_move_to_workspace(struct swm_layout *l, int dir) {
     trigger_minimap(l);
 }
 
+bool swm_layout_move_to_workspace_index(struct swm_layout *l, int index) {
+    if (!l || !l->active_ws || index < 0 || index > 16) return false;
+    struct swm_view *view = swm_layout_focused_view(l);
+    if (!view || view->sticky) return false;
+
+    struct swm_workspace *dst_ws = get_or_create_ws_index(l, index);
+    if (!dst_ws || dst_ws == l->active_ws) return false;
+
+    if (view->floating) {
+        view->float_ws = dst_ws;
+        l->active_ws = dst_ws;
+        maintain_dynamic_workspaces(l);
+        trigger_minimap(l);
+        return true;
+    }
+
+    l->active_ws = dst_ws;
+    swm_layout_remove_view(l, view);
+    swm_layout_add_view(l, view);
+    trigger_minimap(l);
+    return true;
+}
+
 void swm_layout_consume_window(struct swm_layout *l) {
     if (!l || !l->active_ws || l->focused_floating) return;
     struct swm_workspace *ws = l->active_ws;

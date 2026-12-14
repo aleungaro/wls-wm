@@ -104,6 +104,32 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
+    case SWM_ACT_FOCUS_WORKSPACE:
+        if (arg) {
+            char *end = NULL;
+            long idx = strtol(arg, &end, 10);
+            if (end != arg && *end == '\0' && idx >= 0 && idx <= 64) {
+                swm_popups_dismiss_all(s);
+                if (swm_layout_focus_workspace(&s->layout, (int)idx)) {
+                    swm_configure_all_views(s);
+                    swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+                    swm_schedule_redraw(s);
+                }
+            }
+        }
+        break;
+    case SWM_ACT_FOCUS_COLUMN:
+        if (arg) {
+            char *end = NULL;
+            long idx = strtol(arg, &end, 10);
+            if (end != arg && *end == '\0' && idx >= 0 && idx <= 256) {
+                if (swm_layout_focus_column(&s->layout, (int)idx)) {
+                    swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+                    swm_schedule_redraw(s);
+                }
+            }
+        }
+        break;
     case SWM_ACT_MOVE_LEFT:
         swm_layout_move_column(&s->layout, -1);
         swm_schedule_redraw(s);
@@ -123,6 +149,20 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_MOVE_TO_WORKSPACE:
+        if (arg) {
+            char *end = NULL;
+            long idx = strtol(arg, &end, 10);
+            if (end != arg && *end == '\0' && idx >= 0 && idx <= 16) {
+                swm_popups_dismiss_all(s);
+                if (swm_layout_move_to_workspace_index(&s->layout, (int)idx)) {
+                    swm_configure_all_views(s);
+                    swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+                    swm_schedule_redraw(s);
+                }
+            }
+        }
         break;
     case SWM_ACT_CONSUME_WINDOW:
         swm_layout_consume_window(&s->layout);
@@ -199,6 +239,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         if (swm_config_reload(&s->config)) {
             swm_config_resolve_mod(&s->config, s->backend && s->backend->is_drm);
             swm_layout_apply_config(&s->layout, &s->config);
+            swm_seat_reload_xkb(s);
             if (s->backend && s->backend->ops->apply_input_config) {
                 s->backend->ops->apply_input_config(s->backend);
             }
@@ -396,10 +437,14 @@ static void host_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t ser
     struct swm_server *s = nb->base.server;
     (void)kbd; (void)serial;
 
+    uint32_t prev_group = s->mods_group;
     s->mods_depressed = depressed;
     s->mods_latched = latched;
     s->mods_locked = locked;
     s->mods_group = group;
+    if (group != prev_group) {
+        swm_ipc_mark_dirty(s);
+    }
 
     xkb_state_update_mask(s->xkb_state, depressed, latched, locked, 0, 0, group);
 

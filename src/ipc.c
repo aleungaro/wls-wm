@@ -113,6 +113,59 @@ static int column_index_of(const struct swm_workspace *ws, const struct swm_colu
     return -1;
 }
 
+static void format_short_kb_layout(const struct swm_server *s, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!s) return;
+
+    if (s->config.xkb_layout && s->config.xkb_layout[0] != '\0') {
+        const char *p = s->config.xkb_layout;
+        uint32_t target = s->mods_group;
+        uint32_t cur = 0;
+        const char *seg_start = p;
+        const char *seg_end = NULL;
+        while (*p) {
+            if (*p == ',') {
+                if (cur == target) {
+                    seg_end = p;
+                    break;
+                }
+                cur++;
+                seg_start = p + 1;
+            }
+            p++;
+        }
+        if (!seg_end) {
+            if (cur == target) {
+                seg_end = p;
+            } else {
+                /* Group index out of range: fall back to first configured layout */
+                seg_start = s->config.xkb_layout;
+                const char *comma = strchr(seg_start, ',');
+                seg_end = comma ? comma : (seg_start + strlen(seg_start));
+            }
+        }
+        while (seg_start < seg_end && isspace((unsigned char)*seg_start)) seg_start++;
+        while (seg_end > seg_start && isspace((unsigned char)*(seg_end - 1))) seg_end--;
+        size_t n = (size_t)(seg_end - seg_start);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, seg_start, n);
+        out[n] = '\0';
+        return;
+    }
+
+    if (s->xkb_keymap) {
+        xkb_layout_index_t num = xkb_keymap_num_layouts(s->xkb_keymap);
+        if (num > 0) {
+            xkb_layout_index_t grp = s->mods_group < num ? s->mods_group : 0;
+            const char *name = xkb_keymap_layout_get_name(s->xkb_keymap, grp);
+            if (name && name[0] != '\0') {
+                snprintf(out, cap, "%s", name);
+            }
+        }
+    }
+}
+
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     if (!s || !buf || cap < 4) return 0;
     buf[0] = '\0';
@@ -145,6 +198,10 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     jb_append_int(&jb, l->active_ws ? l->active_ws->index : 0);
     jb_append(&jb, ",\"workspace_count\":");
     jb_append_int(&jb, l->workspace_count);
+    char kb_layout[32];
+    format_short_kb_layout(s, kb_layout, sizeof(kb_layout));
+    jb_append(&jb, ",\"kb_layout\":");
+    jb_append_str(&jb, kb_layout);
 
     if (foc) {
         bool is_max = foc->floating
@@ -194,6 +251,83 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     return jb.len;
 }
 
+static void format_window_entry(char *out, size_t cap, int ws_idx, int col_idx,
+                                bool focused, bool floating, bool maximized,
+                                const char *app_id, const char *title) {
+    out[0] = '\0';
+    struct json_buf jb = { .data = out, .cap = cap, .len = 0 };
+    jb_append(&jb, "{\"ws\":");
+    jb_append_int(&jb, ws_idx);
+    jb_append(&jb, ",\"col\":");
+    jb_append_int(&jb, col_idx);
+    jb_append(&jb, ",\"focused\":");
+    jb_append_bool(&jb, focused);
+    jb_append(&jb, ",\"floating\":");
+    jb_append_bool(&jb, floating);
+    jb_append(&jb, ",\"maximized\":");
+    jb_append_bool(&jb, maximized);
+    jb_append(&jb, ",\"app_id\":");
+    jb_append_str(&jb, app_id ? app_id : "");
+    jb_append(&jb, ",\"title\":");
+    jb_append_str(&jb, title ? title : "");
+    jb_append(&jb, "}");
+}
+
+size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap) {
+    if (!s || !buf || cap < 4) return 0;
+    buf[0] = '\0';
+    /* Reserve 3 bytes for "]\n\0" so output is always valid terminated JSON */
+    struct json_buf jb = { .data = buf, .cap = cap - 2, .len = 0 };
+    jb_append(&jb, "[");
+
+    const struct swm_layout *l = &s->layout;
+    const struct swm_view *foc = swm_layout_focused_view(l);
+    bool first = true;
+    char entry[1024];
+
+    const struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        int col_idx = 0;
+        const struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            const struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (!v->mapped) continue;
+                format_window_entry(entry, sizeof(entry), ws->index, col_idx,
+                                    v == foc, false, col->maximized,
+                                    v->app_id, v->title);
+                size_t elen = strlen(entry);
+                size_t need = elen + (first ? 0u : 1u);
+                if (jb.len + need >= jb.cap) goto done;
+                if (!first) jb_append(&jb, ",");
+                first = false;
+                jb_append(&jb, entry);
+            }
+            col_idx++;
+        }
+    }
+
+    const struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (!fv->mapped) continue;
+        int ws_idx = fv->sticky ? -1 : (fv->float_ws ? fv->float_ws->index : 0);
+        format_window_entry(entry, sizeof(entry), ws_idx, -1,
+                            fv == foc, true, fv->float_maximized,
+                            fv->app_id, fv->title);
+        size_t elen = strlen(entry);
+        size_t need = elen + (first ? 0u : 1u);
+        if (jb.len + need >= jb.cap) goto done;
+        if (!first) jb_append(&jb, ",");
+        first = false;
+        jb_append(&jb, entry);
+    }
+
+done:
+    jb.cap = cap;
+    jb_append(&jb, "]\n");
+    return jb.len;
+}
+
 /* ---------- Client Transport ---------- */
 
 static void ipc_close_client(struct swm_ipc_client *c) {
@@ -237,6 +371,15 @@ static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
         char state[SWM_IPC_STATE_CAP];
         size_t slen = swm_ipc_format_state(ipc->server, state, sizeof(state));
         if (!ipc_send_raw(c, state, slen)) {
+            ipc_close_client(c);
+        }
+        return;
+    }
+
+    if (strcmp(line, "get-windows") == 0) {
+        char wins[SWM_IPC_STATE_CAP];
+        size_t wlen = swm_ipc_format_windows(ipc->server, wins, sizeof(wins));
+        if (!ipc_send_raw(c, wins, wlen)) {
             ipc_close_client(c);
         }
         return;

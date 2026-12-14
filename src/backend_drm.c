@@ -633,10 +633,14 @@ static void handle_li_key(struct drm_backend *drm, struct libinput_event_keyboar
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_state, kc);
 
     xkb_state_update_key(s->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    uint32_t prev_group = s->mods_group;
     s->mods_depressed = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_DEPRESSED);
     s->mods_latched   = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_LATCHED);
     s->mods_locked    = xkb_state_serialize_mods(s->xkb_state, XKB_STATE_MODS_LOCKED);
     s->mods_group     = xkb_state_serialize_layout(s->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (s->mods_group != prev_group) {
+        swm_ipc_mark_dirty(s);
+    }
 
     uint32_t mods = 0;
     if (xkb_state_mod_name_is_active(s->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)

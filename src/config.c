@@ -30,6 +30,11 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   natural_scroll = false                (libinput touchpad/wheel natural scrolling)\n"
     "#   tap_to_click   = true                 (libinput touchpad tap-to-click)\n"
     "#   accel_speed    = 0.0                  (libinput pointer speed: -1.0..1.0)\n"
+    "#   xkb_layout     = us                   (XKB keyboard layout, e.g. us, br, us,br)\n"
+    "#   xkb_variant    =                      (optional XKB variant, e.g. intl)\n"
+    "#   xkb_options    =                      (optional XKB options, e.g. grp:alt_shift_toggle)\n"
+    "#   repeat_rate    = 35                   (key repeat rate in Hz: 1..200)\n"
+    "#   repeat_delay   = 250                  (key repeat delay in ms: 50..2000)\n"
     "#\n"
     "# Startup commands (executed once on launch with WAYLAND_DISPLAY & SCROLLWM_SOCKET):\n"
     "#   exec = /home/ungaro/Projects/scrolltb/build/scrolltb\n"
@@ -42,10 +47,10 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "# Edges: top-left, top-right, bottom-left, bottom-right, left, right, top, bottom\n"
     "# Actions:\n"
     "#   spawn <cmd...> | focus-left | focus-right | focus-up | focus-down\n"
-    "#   workspace-up | workspace-down | move-left | move-right\n"
-    "#   move-workspace-up | move-workspace-down | consume-window | expel-window\n"
-    "#   cycle-width | maximize-column | toggle-fullscreen | resize-grow | resize-shrink\n"
-    "#   center-column | toggle-floating | toggle-sticky\n"
+    "#   workspace-up | workspace-down | focus-workspace <N> | focus-column <N> (0-based)\n"
+    "#   move-left | move-right | move-workspace-up | move-workspace-down | move-to-workspace <N>\n"
+    "#   consume-window | expel-window | cycle-width | maximize-column | toggle-fullscreen\n"
+    "#   resize-grow | resize-shrink | center-column | toggle-floating | toggle-sticky\n"
     "#   toggle-overview | close | show-hotkeys | reload-config | quit\n"
     "\n"
     "backend        = auto\n"
@@ -104,6 +109,20 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "bind = Mod+Shift+question, show-hotkeys\n"
     "bind = Mod+Shift+r,        reload-config\n"
     "bind = Mod+Shift+e,        quit\n"
+    "\n"
+    "# Direct workspace / column binds (0-based index):\n"
+    "# bind = Mod+1,              focus-workspace 0\n"
+    "# bind = Mod+2,              focus-workspace 1\n"
+    "# bind = Mod+Shift+1,        move-to-workspace 0\n"
+    "# bind = Mod+Shift+2,        move-to-workspace 1\n"
+    "# bind = Mod+Alt+1,          focus-column 0\n"
+    "\n"
+    "# Media & brightness keys (SIGUSR1 refreshes scrolltb volume instantly):\n"
+    "# bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 scrolltb\n"
+    "# bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 scrolltb\n"
+    "# bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 scrolltb\n"
+    "# bind = XF86MonBrightnessUp,   spawn brightnessctl set 5%+\n"
+    "# bind = XF86MonBrightnessDown, spawn brightnessctl set 5%-\n"
 };
 
 static char *trim(char *s) {
@@ -193,6 +212,12 @@ void swm_config_free(struct swm_config *cfg) {
     cfg->autostart_count = 0;
     free(cfg->output_name);
     cfg->output_name = NULL;
+    free(cfg->xkb_layout);
+    cfg->xkb_layout = NULL;
+    free(cfg->xkb_variant);
+    cfg->xkb_variant = NULL;
+    free(cfg->xkb_options);
+    cfg->xkb_options = NULL;
     free(cfg->path);
     cfg->path = NULL;
 }
@@ -220,6 +245,8 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     cfg->natural_scroll = false;
     cfg->tap_to_click = true;
     cfg->accel_speed = 0.0;
+    cfg->repeat_rate = 35;
+    cfg->repeat_delay = 250;
     cfg->output_w = 1280;
     cfg->output_h = 720;
     cfg->output_hz = 60;
@@ -503,6 +530,30 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
         *out_act = SWM_ACT_SPAWN;
         *out_arg = arg;
         return true;
+    } else if (streq_ci(s, "focus-workspace")) {
+        if (!arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0' || idx < 0 || idx > 64) return false;
+        *out_act = SWM_ACT_FOCUS_WORKSPACE;
+        *out_arg = arg;
+        return true;
+    } else if (streq_ci(s, "move-to-workspace")) {
+        if (!arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0' || idx < 0 || idx > 16) return false;
+        *out_act = SWM_ACT_MOVE_TO_WORKSPACE;
+        *out_arg = arg;
+        return true;
+    } else if (streq_ci(s, "focus-column")) {
+        if (!arg) return false;
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == arg || *end != '\0' || idx < 0 || idx > 256) return false;
+        *out_act = SWM_ACT_FOCUS_COLUMN;
+        *out_arg = arg;
+        return true;
     } else if (streq_ci(s, "focus-left"))          { *out_act = SWM_ACT_FOCUS_LEFT; return true; }
     else if (streq_ci(s, "focus-right"))           { *out_act = SWM_ACT_FOCUS_RIGHT; return true; }
     else if (streq_ci(s, "focus-up"))              { *out_act = SWM_ACT_FOCUS_UP; return true; }
@@ -551,6 +602,8 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.natural_scroll = false;
     next.tap_to_click = true;
     next.accel_speed = 0.0;
+    next.repeat_rate = 35;
+    next.repeat_delay = 250;
     next.output_w = 1280;
     next.output_h = 720;
     next.output_hz = 60;
@@ -634,6 +687,37 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
             next.accel_speed = spd;
+        } else if (streq_ci(key, "xkb_layout")) {
+            free(next.xkb_layout);
+            next.xkb_layout = (*val == '\0') ? NULL : strdup(val);
+        } else if (streq_ci(key, "xkb_variant")) {
+            free(next.xkb_variant);
+            next.xkb_variant = (*val == '\0') ? NULL : strdup(val);
+        } else if (streq_ci(key, "xkb_options")) {
+            free(next.xkb_options);
+            next.xkb_options = (*val == '\0') ? NULL : strdup(val);
+        } else if (streq_ci(key, "repeat_rate")) {
+            char *end = NULL;
+            long rate = strtol(val, &end, 10);
+            if (end == val || *end != '\0') {
+                fprintf(stderr, "[config] %s:%d: invalid repeat_rate '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+            if (rate < 1) rate = 1;
+            if (rate > 200) rate = 200;
+            next.repeat_rate = (int)rate;
+        } else if (streq_ci(key, "repeat_delay")) {
+            char *end = NULL;
+            long delay = strtol(val, &end, 10);
+            if (end == val || *end != '\0') {
+                fprintf(stderr, "[config] %s:%d: invalid repeat_delay '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+            if (delay < 50) delay = 50;
+            if (delay > 2000) delay = 2000;
+            next.repeat_delay = (int)delay;
         } else if (streq_ci(key, "resolution")) {
             if (!parse_resolution(val, &next.output_w, &next.output_h, &next.output_hz)) {
                 fprintf(stderr, "[config] %s:%d: invalid resolution '%s' (use WxH or WxH@Hz)\n",

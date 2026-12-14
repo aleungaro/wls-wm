@@ -918,6 +918,130 @@ static void test_v082_hardening_invariants(void) {
     printf("[PASS] v0.8.2 hardening invariants (cursor overflow/bounds, idle-inhibit floor, lock state)\n");
 }
 
+static void test_v090_input_config_and_ipc(void) {
+    /* 1. XKB & repeat_rate/repeat_delay defaults + parsing + clamping */
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(cfg.xkb_layout == NULL && cfg.xkb_variant == NULL && cfg.xkb_options == NULL);
+    assert(cfg.repeat_rate == 35 && cfg.repeat_delay == 250);
+
+    const char *cfg_path = "/tmp/scrollwm_v090_cfg.conf";
+    FILE *f = fopen(cfg_path, "w");
+    assert(f != NULL);
+    fprintf(f,
+            "xkb_layout   = us,br\n"
+            "xkb_variant  = intl,\n"
+            "xkb_options  = grp:alt_shift_toggle\n"
+            "repeat_rate  = 500\n"
+            "repeat_delay = 10\n"
+            "bind = Mod+1, focus-workspace 0\n"
+            "bind = Mod+2, focus-workspace 2\n"
+            "bind = Mod+Shift+2, move-to-workspace 2\n"
+            "bind = Mod+Alt+3, focus-column 3\n");
+    fclose(f);
+
+    assert(swm_config_load_file(&cfg, cfg_path));
+    assert(cfg.xkb_layout && strcmp(cfg.xkb_layout, "us,br") == 0);
+    assert(cfg.xkb_variant && strcmp(cfg.xkb_variant, "intl,") == 0);
+    assert(cfg.xkb_options && strcmp(cfg.xkb_options, "grp:alt_shift_toggle") == 0);
+    assert(cfg.repeat_rate == 200);  /* clamped from 500 -> 200 */
+    assert(cfg.repeat_delay == 50);  /* clamped from 10 -> 50 */
+
+    const struct swm_keybind *b_ws = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_2);
+    assert(b_ws && b_ws->action == SWM_ACT_FOCUS_WORKSPACE && b_ws->arg && strcmp(b_ws->arg, "2") == 0);
+    const struct swm_keybind *b_mv = swm_config_match_bind(&cfg, SWM_MOD_ALT | SWM_MOD_SHIFT, XKB_KEY_2);
+    assert(b_mv && b_mv->action == SWM_ACT_MOVE_TO_WORKSPACE && b_mv->arg && strcmp(b_mv->arg, "2") == 0);
+    const struct swm_keybind *b_col = swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_3);
+    assert(b_col && b_col->action == SWM_ACT_FOCUS_COLUMN && b_col->arg && strcmp(b_col->arg, "3") == 0);
+
+    /* Reject missing / invalid workspace index */
+    const char *bad_path = "/tmp/scrollwm_v090_bad.conf";
+    f = fopen(bad_path, "w");
+    assert(f != NULL);
+    fprintf(f, "bind = Mod+1, focus-workspace\n");
+    fclose(f);
+    assert(!swm_config_load_file(&cfg, bad_path));
+    unlink(bad_path);
+
+    /* 2. Direct move-to-workspace + IPC kb_layout + get-windows */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.config = cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    swm_layout_init(&s.layout, 1920.0, 1080.0, 1.0);
+
+    struct swm_view v1 = { .mapped = true, .app_id = "foot", .title = "term \"1\"" };
+    struct swm_view v2 = { .mapped = true, .app_id = "mpv", .title = "video" };
+    swm_layout_add_view(&s.layout, &v1);
+    swm_layout_add_floating(&s.layout, &v2, 640.0, 360.0, false);
+    swm_layout_recompute(&s.layout);
+
+    /* State JSON includes kb_layout for active group (0 -> "us", 1 -> "br") */
+    char state[4096];
+    s.mods_group = 0;
+    swm_ipc_format_state(&s, state, sizeof(state));
+    assert(strstr(state, "\"kb_layout\":\"us\"") != NULL);
+    s.mods_group = 1;
+    swm_ipc_format_state(&s, state, sizeof(state));
+    assert(strstr(state, "\"kb_layout\":\"br\"") != NULL);
+
+    /* Move focused floating view v2 directly to workspace 1 (ws 0 stays occupied by v1) */
+    assert(swm_layout_move_to_workspace_index(&s.layout, 1));
+    assert(s.layout.active_ws->index == 1);
+    assert(v2.float_ws == s.layout.active_ws);
+
+    /* IPC get-windows formatting */
+    char wins[4096];
+    size_t wlen = swm_ipc_format_windows(&s, wins, sizeof(wins));
+    assert(wlen > 10 && wins[0] == '[' && strcmp(wins + wlen - 2, "]\n") == 0);
+    assert(strstr(wins, "\"app_id\":\"foot\"") != NULL);
+    assert(strstr(wins, "\"title\":\"term \\\"1\\\"\"") != NULL);
+    assert(strstr(wins, "\"app_id\":\"mpv\"") != NULL);
+    assert(strstr(wins, "\"floating\":true") != NULL);
+    assert(strstr(wins, "\"ws\":1,\"col\":-1") != NULL);
+
+    /* Truncation safety on tiny buffer: still produces valid closed JSON array */
+    char tiny[32];
+    size_t tlen = swm_ipc_format_windows(&s, tiny, sizeof(tiny));
+    assert(tlen == 3 && strcmp(tiny, "[]\n") == 0);
+
+    /* Live Unix socket get-windows round-trip */
+    struct wl_display *dpy = wl_display_create();
+    assert(dpy != NULL);
+    s.display = dpy;
+    s.loop = wl_display_get_event_loop(dpy);
+    const char *sock_path = "/tmp/scrollwm_v090_ipc_test.sock";
+    assert(swm_ipc_init(&s, sock_path, NULL));
+
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(cfd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    assert(connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    wl_event_loop_dispatch(s.loop, 0);
+
+    const char *req = "get-windows\n";
+    assert(write(cfd, req, strlen(req)) == (ssize_t)strlen(req));
+    wl_event_loop_dispatch(s.loop, 0);
+
+    char resp[4096] = { 0 };
+    ssize_t rn = read(cfd, resp, sizeof(resp) - 1);
+    assert(rn > 10 && resp[0] == '[' && strstr(resp, "\"app_id\":\"foot\"") != NULL);
+    close(cfd);
+
+    swm_ipc_finish(&s);
+    wl_display_destroy(dpy);
+    swm_layout_remove_view(&s.layout, &v1);
+    swm_layout_remove_view(&s.layout, &v2);
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    unlink(cfg_path);
+
+    printf("[PASS] v0.9.0 XKB/repeat config, direct ws/col binds, IPC kb_layout & get-windows\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -936,6 +1060,7 @@ int main(void) {
     test_overlay_truncation_safety();
     test_cursor_shapes_and_shm();
     test_v082_hardening_invariants();
+    test_v090_input_config_and_ipc();
     printf("All scrollwm tests passed!\n");
     return 0;
 }
