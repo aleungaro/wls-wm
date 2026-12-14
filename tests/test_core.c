@@ -265,8 +265,8 @@ static void test_config_parser(void) {
     assert(b && b->action == SWM_ACT_MOVE_LEFT);
 
     /* Test custom px widths, center_mode = always, edge bindings, and transactional rollback */
-    const char *good_path = "/tmp/scrollwm_test_good.conf";
-    const char *bad_path = "/tmp/scrollwm_test_bad.conf";
+    const char *good_path = "/tmp/wls_wm_test_good.conf";
+    const char *bad_path = "/tmp/wls_wm_test_bad.conf";
 
     FILE *fg = fopen(good_path, "w");
     assert(fg);
@@ -313,14 +313,15 @@ static void test_config_parser(void) {
     swm_config_free(&cfg);
 
     /* XDG_CONFIG_HOME auto-bootstrap on first run */
-    const char *xdg_tmp = "/tmp/scrollwm_xdg_test";
-    const char *xdg_dir = "/tmp/scrollwm_xdg_test/scrollwm";
-    const char *xdg_file = "/tmp/scrollwm_xdg_test/scrollwm/config.conf";
+    const char *xdg_tmp = "/tmp/wls_wm_xdg_test";
+    const char *xdg_dir = "/tmp/wls_wm_xdg_test/wls-wm";
+    const char *xdg_file = "/tmp/wls_wm_xdg_test/wls-wm/config.conf";
     unlink(xdg_file);
     rmdir(xdg_dir);
     rmdir(xdg_tmp);
 
     setenv("XDG_CONFIG_HOME", xdg_tmp, 1);
+    unsetenv("WLS_WM_CONFIG");
     unsetenv("SCROLLWM_CONFIG");
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
@@ -330,7 +331,7 @@ static void test_config_parser(void) {
     assert(cfg.rule_count == 2);
     /* SS5: default bootstrap config must not autostart a hardcoded user path */
     assert(cfg.autostart_count == 0);
-    assert(cfg.binds[0].arg && strcmp(cfg.binds[0].arg, "niri-term") == 0);
+    assert(cfg.binds[0].arg && strcmp(cfg.binds[0].arg, "wls-term") == 0);
 
     unlink(xdg_file);
     rmdir(xdg_dir);
@@ -448,7 +449,7 @@ static void test_maximize_fullscreen_and_resize(void) {
 
 static void test_remember_rule_workspace_uaf_regression(void) {
     /* S1 audit regression: rule targeting an empty non-last workspace must not UAF */
-    const char *p = "/tmp/scrollwm_s1_rule_test.conf";
+    const char *p = "/tmp/wls_wm_s1_rule_test.conf";
     FILE *f = fopen(p, "w");
     assert(f);
     fprintf(f, "rule = app_id:target, workspace=1\n");
@@ -485,7 +486,7 @@ static void test_remember_rule_workspace_uaf_regression(void) {
 }
 
 static void test_v04_drm_config_and_mod_auto(void) {
-    const char *p = "/tmp/scrollwm_v04_cfg.conf";
+    const char *p = "/tmp/wls_wm_v04_cfg.conf";
     FILE *f = fopen(p, "w");
     assert(f);
     fprintf(f,
@@ -521,7 +522,7 @@ static void test_v04_drm_config_and_mod_auto(void) {
     assert(swm_config_match_bind(&cfg, SWM_MOD_ALT, XKB_KEY_Return) == NULL);
 
     /* Composite mod = super+ctrl (e.g. macOS keyd Cmd+Ctrl layer) */
-    const char *p2 = "/tmp/scrollwm_mod_combo.conf";
+    const char *p2 = "/tmp/wls_wm_mod_combo.conf";
     FILE *f2 = fopen(p2, "w");
     assert(f2);
     fprintf(f2,
@@ -583,7 +584,7 @@ static void test_v05_ipc_socket_and_json(void) {
     assert(strlen(tiny) < sizeof(tiny));
 
     /* Live Unix domain socket server with 0600 permissions */
-    const char *sock_path = "/tmp/scrollwm_ipc_test.sock";
+    const char *sock_path = "/tmp/wls_wm_ipc_test.sock";
     unlink(sock_path);
     assert(swm_ipc_init(&s, sock_path, test_ipc_action_cb));
 
@@ -758,9 +759,10 @@ static void test_v062_audit_regressions(void) {
     struct swm_config cfg;
     swm_config_init_defaults(&cfg);
     assert(cfg.path == NULL);
+    unsetenv("WLS_WM_CONFIG");
     unsetenv("SCROLLWM_CONFIG");
     unsetenv("XDG_CONFIG_HOME");
-    setenv("HOME", "/nonexistent_scrollwm_home_test", 1);
+    setenv("HOME", "/nonexistent_wls_wm_home_test", 1);
     assert(swm_config_reload(&cfg));
     assert(swm_config_reload(&cfg));
     assert(cfg.autostart_count == 0);
@@ -944,7 +946,7 @@ static void test_v090_input_config_and_ipc(void) {
     assert(cfg.xkb_layout == NULL && cfg.xkb_variant == NULL && cfg.xkb_options == NULL);
     assert(cfg.repeat_rate == 35 && cfg.repeat_delay == 250);
 
-    const char *cfg_path = "/tmp/scrollwm_v090_cfg.conf";
+    const char *cfg_path = "/tmp/wls_wm_v090_cfg.conf";
     FILE *f = fopen(cfg_path, "w");
     assert(f != NULL);
     fprintf(f,
@@ -974,7 +976,7 @@ static void test_v090_input_config_and_ipc(void) {
     assert(b_col && b_col->action == SWM_ACT_FOCUS_COLUMN && b_col->arg && strcmp(b_col->arg, "3") == 0);
 
     /* Reject missing / invalid workspace index */
-    const char *bad_path = "/tmp/scrollwm_v090_bad.conf";
+    const char *bad_path = "/tmp/wls_wm_v090_bad.conf";
     f = fopen(bad_path, "w");
     assert(f != NULL);
     fprintf(f, "bind = Mod+1, focus-workspace\n");
@@ -1029,7 +1031,7 @@ static void test_v090_input_config_and_ipc(void) {
     assert(dpy != NULL);
     s.display = dpy;
     s.loop = wl_display_get_event_loop(dpy);
-    const char *sock_path = "/tmp/scrollwm_v090_ipc_test.sock";
+    const char *sock_path = "/tmp/wls_wm_v090_ipc_test.sock";
     assert(swm_ipc_init(&s, sock_path, NULL));
 
     int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1164,7 +1166,7 @@ static void test_v0110_external_display_and_scale(void) {
     struct swm_config cfg;
     swm_config_init_defaults(&cfg);
 
-    const char *cfg_path = "/tmp/scrollwm_v0110_cfg.conf";
+    const char *cfg_path = "/tmp/wls_wm_v0110_cfg.conf";
     FILE *f = fopen(cfg_path, "w");
     assert(f != NULL);
     fprintf(f,
@@ -1193,7 +1195,7 @@ static void test_v0110_external_display_and_scale(void) {
            b_sw2->arg && strcmp(b_sw2->arg, "DP-1") == 0);
 
     /* Reject invalid output-scale and switch-output syntax */
-    const char *bad_path = "/tmp/scrollwm_v0110_bad.conf";
+    const char *bad_path = "/tmp/wls_wm_v0110_bad.conf";
     const char *bad_cases[] = {
         "bind = Mod+F6, output-scale\n",
         "bind = Mod+F7, output-scale abc\n",
@@ -1288,6 +1290,6 @@ int main(void) {
     test_v090_input_config_and_ipc();
     test_v0100_screencopy_and_dnd();
     test_v0110_external_display_and_scale();
-    printf("All scrollwm tests passed!\n");
+    printf("All wls-wm tests passed!\n");
     return 0;
 }

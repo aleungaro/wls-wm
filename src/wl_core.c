@@ -704,7 +704,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         } else if (surf->has_buffer && !view->mapped) {
             view->mapped = true;
             visual_change = true;
-            fprintf(stderr, "[scrollwm] mapped view (%dx%d, app_id=%s, title=%s)\n",
+            fprintf(stderr, "[wls-wm] mapped view (%dx%d, app_id=%s, title=%s)\n",
                     surf->width, surf->height,
                     view->app_id ? view->app_id : "",
                     view->title ? view->title : "(untitled)");
@@ -913,13 +913,13 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
     int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
     int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
     wl_output_send_geometry(res, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                            "scrollwm", "output-0", WL_OUTPUT_TRANSFORM_NORMAL);
+                            "wls-wm", "output-0", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, hz_mhz);
     if (v >= 4) {
         const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
             ? s->backend->ops->get_output_name(s->backend) : NULL;
-        wl_output_send_name(res, (oname && oname[0] != '\0') ? oname : "scrollwm-0");
-        wl_output_send_description(res, "scrollwm primary output");
+        wl_output_send_name(res, (oname && oname[0] != '\0') ? oname : "wls-wm-0");
+        wl_output_send_description(res, "wls-wm primary output");
     }
     if (v >= 2) {
         int32_t int_scale = (int32_t)ceil(sc);
@@ -1601,7 +1601,7 @@ static bool compile_xkb_keymap(struct xkb_context *ctx, const struct swm_config 
 
     struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (!km && (names.layout || names.variant || names.options)) {
-        fprintf(stderr, "[scrollwm] invalid XKB config (layout='%s' variant='%s' options='%s'); "
+        fprintf(stderr, "[wls-wm] invalid XKB config (layout='%s' variant='%s' options='%s'); "
                 "falling back to system default\n",
                 names.layout ? names.layout : "",
                 names.variant ? names.variant : "",
@@ -1624,7 +1624,7 @@ static bool compile_xkb_keymap(struct xkb_context *ctx, const struct swm_config 
     }
 
     size_t len = strlen(keymap_str) + 1;
-    int fd = memfd_create("scrollwm-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int fd = memfd_create("wls-wm-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) {
         free(keymap_str);
         xkb_state_unref(st);
@@ -1711,7 +1711,7 @@ bool swm_wl_core_init(struct swm_server *s) {
     swm_cursor_init(s);
 
     if (!init_xkb(s)) {
-        fprintf(stderr, "[scrollwm] failed to initialize XKB keymap\n");
+        fprintf(stderr, "[wls-wm] failed to initialize XKB keymap\n");
         return false;
     }
 

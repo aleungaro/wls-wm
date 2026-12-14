@@ -274,12 +274,12 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
         setenv("WAYLAND_DISPLAY", s->socket_name, 1);
     }
     if (s->ipc_socket_path) {
-        setenv("SCROLLWM_SOCKET", s->ipc_socket_path, 1);
+        setenv("WLS_WM_SOCKET", s->ipc_socket_path, 1);
     }
     unsetenv("DISPLAY");
 
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-    fprintf(stderr, "[scrollwm] failed to exec '%s'\n", cmd);
+    fprintf(stderr, "[wls-wm] failed to exec '%s'\n", cmd);
     _exit(127);
 }
 
@@ -334,7 +334,7 @@ int main(int argc, char **argv) {
 
     server.display = wl_display_create();
     if (!server.display) {
-        fprintf(stderr, "[scrollwm] failed to create wl_display\n");
+        fprintf(stderr, "[wls-wm] failed to create wl_display\n");
         return 1;
     }
     server.loop = wl_display_get_event_loop(server.display);
@@ -348,7 +348,7 @@ int main(int argc, char **argv) {
         !swm_layer_shell_init(&server) ||
         !swm_protocols_ext_init(&server) ||
         !swm_dmabuf_init(&server)) {
-        fprintf(stderr, "[scrollwm] failed to initialize Wayland globals\n");
+        fprintf(stderr, "[wls-wm] failed to initialize Wayland globals\n");
         return 1;
     }
 
@@ -377,7 +377,7 @@ int main(int argc, char **argv) {
             server.backend->ops->get_wl_surface(server.backend),
             (uint32_t)width, (uint32_t)height);
         if (!server.vk) {
-            fprintf(stderr, "[scrollwm] failed to initialize Vulkan renderer\n");
+            fprintf(stderr, "[wls-wm] failed to initialize Vulkan renderer\n");
             server.backend->ops->destroy(server.backend);
             return 1;
         }
@@ -385,17 +385,17 @@ int main(int argc, char **argv) {
 
     server.socket_name = wl_display_add_socket_auto(server.display);
     if (!server.socket_name) {
-        fprintf(stderr, "[scrollwm] failed to bind Wayland socket\n");
+        fprintf(stderr, "[wls-wm] failed to bind Wayland socket\n");
         return 1;
     }
 
     if (swm_ipc_init(&server, NULL, on_ipc_action)) {
-        setenv("SCROLLWM_SOCKET", server.ipc_socket_path, 1);
+        setenv("WLS_WM_SOCKET", server.ipc_socket_path, 1);
     }
 
-    /* Launch configured startup programs (e.g. scrolltb) once sockets are ready */
+    /* Launch configured startup programs (e.g. wls-topbar) once sockets are ready */
     for (int i = 0; i < server.config.autostart_count; i++) {
-        fprintf(stderr, "[scrollwm] autostart: %s\n", server.config.autostart[i]);
+        fprintf(stderr, "[wls-wm] autostart: %s\n", server.config.autostart[i]);
         swm_spawn_cmd(&server, server.config.autostart[i]);
     }
 
@@ -413,7 +413,7 @@ int main(int argc, char **argv) {
     if (ml > 0) mod_str[ml - 1] = '\0';
 
     fprintf(stderr,
-            "[scrollwm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)\n",
+            "[wls-wm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)\n",
             server.socket_name,
             use_drm ? "DRM/KMS" : "nested",
             width, height, server.config.output_hz,

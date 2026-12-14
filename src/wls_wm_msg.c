@@ -12,7 +12,7 @@
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: scrollwm-msg [-s <socket>] <command> [args...]\n"
+            "Usage: wls-wm-msg [-s <socket>] <command> [args...]\n"
             "Commands:\n"
             "  get-state                  Print live compositor JSON state\n"
             "  get-windows                Print JSON array of mapped windows\n"
@@ -22,7 +22,10 @@ static void print_usage(void) {
 }
 
 static bool find_socket_path(char *out, size_t cap) {
-    const char *env = getenv("SCROLLWM_SOCKET");
+    const char *env = getenv("WLS_WM_SOCKET");
+    if (!env || env[0] == '\0') {
+        env = getenv("SCROLLWM_SOCKET");
+    }
     if (env && env[0] != '\0') {
         snprintf(out, cap, "%s", env);
         return true;
@@ -37,9 +40,9 @@ static bool find_socket_path(char *out, size_t cap) {
     uid_t my_uid = geteuid();
     char prefix[48];
     if (use_tmp) {
-        snprintf(prefix, sizeof(prefix), "scrollwm-%u-", (unsigned)my_uid);
+        snprintf(prefix, sizeof(prefix), "wls-wm-%u-", (unsigned)my_uid);
     } else {
-        snprintf(prefix, sizeof(prefix), "scrollwm-");
+        snprintf(prefix, sizeof(prefix), "wls-wm-");
     }
     size_t prefix_len = strlen(prefix);
 
@@ -91,7 +94,7 @@ int main(int argc, char **argv) {
     if (sock_override) {
         snprintf(sock_path, sizeof(sock_path), "%s", sock_override);
     } else if (!find_socket_path(sock_path, sizeof(sock_path))) {
-        fprintf(stderr, "scrollwm-msg: no scrollwm socket found (set SCROLLWM_SOCKET)\n");
+        fprintf(stderr, "wls-wm-msg: no wls-wm socket found (set WLS_WM_SOCKET)\n");
         return 1;
     }
 
@@ -105,14 +108,14 @@ int main(int argc, char **argv) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(sock_path) >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "scrollwm-msg: socket path too long\n");
+        fprintf(stderr, "wls-wm-msg: socket path too long\n");
         close(fd);
         return 1;
     }
     memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr, "scrollwm-msg: connect(%s): %s\n", sock_path, strerror(errno));
+        fprintf(stderr, "wls-wm-msg: connect(%s): %s\n", sock_path, strerror(errno));
         close(fd);
         return 1;
     }
@@ -121,7 +124,7 @@ int main(int argc, char **argv) {
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
         cred_len != sizeof(cred) || cred.uid != geteuid()) {
-        fprintf(stderr, "scrollwm-msg: refusing socket owned by uid %u\n",
+        fprintf(stderr, "wls-wm-msg: refusing socket owned by uid %u\n",
                 (unsigned)cred.uid);
         close(fd);
         return 1;
@@ -134,7 +137,7 @@ int main(int argc, char **argv) {
         if (i > argi && pos + 1 < sizeof(cmd)) cmd[pos++] = ' ';
         int n = snprintf(cmd + pos, sizeof(cmd) - pos, "%s", argv[i]);
         if (n < 0 || pos + (size_t)n >= sizeof(cmd) - 2) {
-            fprintf(stderr, "scrollwm-msg: command too long\n");
+            fprintf(stderr, "wls-wm-msg: command too long\n");
             close(fd);
             return 1;
         }

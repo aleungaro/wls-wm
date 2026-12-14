@@ -231,7 +231,7 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
             snprintf(act_buf, act_sz, "cycle DRM output");
         }
         break;
-    case SWM_ACT_QUIT:            snprintf(act_buf, act_sz, "quit scrollwm"); break;
+    case SWM_ACT_QUIT:            snprintf(act_buf, act_sz, "quit wls-wm"); break;
     default:                      snprintf(act_buf, act_sz, "(none)"); break;
     }
 }
@@ -285,7 +285,7 @@ void swm_overlay_rebuild(struct swm_server *s) {
     fill_rect(pixels, w, h, 0, 0, w, h, col_bg);
 
     /* Header */
-    draw_text(pixels, w, h, pad_x, pad_y, scale, col_title, "SCROLLWM KEYBINDINGS");
+    draw_text(pixels, w, h, pad_x, pad_y, scale, col_title, "WLS-WM KEYBINDINGS");
     fill_rect(pixels, w, h, pad_x, pad_y + 30, w - pad_x * 2, 2, col_div);
 
     /* Keybinding rows */

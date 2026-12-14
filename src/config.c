@@ -11,11 +11,11 @@
 #include <unistd.h>
 
 static const char *const DEFAULT_CONFIG_PARTS[] = {
-    "# scrollwm configuration (v0.4 — Bare-Metal DRM/KMS + Vulkan edition)\n"
+    "# wls-wm configuration (v0.12.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
-    "#   2. $SCROLLWM_CONFIG\n"
-    "#   3. $XDG_CONFIG_HOME/scrollwm/config.conf (default: ~/.config/scrollwm/config.conf)\n"
+    "#   2. $WLS_WM_CONFIG\n"
+    "#   3. $XDG_CONFIG_HOME/wls-wm/config.conf (default: ~/.config/wls-wm/config.conf)\n"
     "#\n"
     "# Output, backend & input options:\n"
     "#   backend        = auto | nested | drm  (auto picks DRM on TTY, nested under Wayland)\n"
@@ -37,8 +37,8 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   repeat_rate    = 35                   (key repeat rate in Hz: 1..200)\n"
     "#   repeat_delay   = 250                  (key repeat delay in ms: 50..2000)\n"
     "#\n"
-    "# Startup commands (executed once on launch with WAYLAND_DISPLAY & SCROLLWM_SOCKET):\n"
-    "#   exec = /home/ungaro/Projects/scrolltb/build/scrolltb\n"
+    "# Startup commands (executed once on launch with WAYLAND_DISPLAY & WLS_WM_SOCKET):\n"
+    "#   exec = /home/ungaro/Projects/wls-topbar/build/wls-topbar\n"
     "#\n"
     "# Enlightenment Remember window rules:\n"
     "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
@@ -77,10 +77,10 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "edge = top-left, toggle-overview\n"
     "\n"
     "# Startup applications\n"
-    "# exec = scrolltb\n"
+    "# exec = wls-topbar\n"
     "\n"
     "# Keybindings\n"
-    "bind = Mod+Return,         spawn niri-term\n"
+    "bind = Mod+Return,         spawn wls-term\n"
     "bind = Mod+b,              spawn gtk-launch $(xdg-settings get default-web-browser)\n"
     "bind = Mod+Tab,            toggle-overview\n"
     "bind = Mod+h,              focus-left\n"
@@ -119,10 +119,10 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "# bind = Mod+Shift+2,        move-to-workspace 1\n"
     "# bind = Mod+Alt+1,          focus-column 0\n"
     "\n"
-    "# Media & brightness keys (SIGUSR1 refreshes scrolltb volume instantly):\n"
-    "# bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 scrolltb\n"
-    "# bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 scrolltb\n"
-    "# bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 scrolltb\n"
+    "# Media & brightness keys (SIGUSR1 refreshes wls-topbar volume instantly):\n"
+    "# bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar\n"
+    "# bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar\n"
+    "# bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar\n"
     "# bind = XF86MonBrightnessUp,   spawn brightnessctl set 5%+\n"
     "# bind = XF86MonBrightnessDown, spawn brightnessctl set 5%-\n"
 };
@@ -260,7 +260,7 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_edge_bind(cfg, SWM_EDGE_TOP_LEFT, SWM_ACT_TOGGLE_OVERVIEW, NULL);
 
     uint32_t m = SWM_MOD_DEFAULT;
-    add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "niri-term");
+    add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "wls-term");
     add_bind(cfg, m,                 XKB_KEY_b,            SWM_ACT_SPAWN,           "gtk-launch $(xdg-settings get default-web-browser)");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
@@ -929,11 +929,16 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         return true;
     }
 
-    const char *env_cfg = getenv("SCROLLWM_CONFIG");
+    const char *env_cfg = getenv("WLS_WM_CONFIG");
+    const char *env_name = "WLS_WM_CONFIG";
+    if (!env_cfg || env_cfg[0] == '\0') {
+        env_cfg = getenv("SCROLLWM_CONFIG");
+        env_name = "SCROLLWM_CONFIG";
+    }
     if (env_cfg && env_cfg[0] != '\0') {
         if (!swm_config_load_file(cfg, env_cfg)) {
-            fprintf(stderr, "[config] failed to load SCROLLWM_CONFIG='%s', keeping built-in defaults\n",
-                    env_cfg);
+            fprintf(stderr, "[config] failed to load %s='%s', keeping built-in defaults\n",
+                    env_name, env_cfg);
             return false;
         }
         return true;
@@ -945,9 +950,9 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
     const char *home = getenv("HOME");
 
     if (xdg && xdg[0] != '\0') {
-        snprintf(dir, sizeof(dir), "%s/scrollwm", xdg);
+        snprintf(dir, sizeof(dir), "%s/wls-wm", xdg);
     } else if (home && home[0] != '\0') {
-        snprintf(dir, sizeof(dir), "%s/.config/scrollwm", home);
+        snprintf(dir, sizeof(dir), "%s/.config/wls-wm", home);
     } else {
         dir[0] = '\0';
     }

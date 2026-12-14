@@ -75,7 +75,7 @@ PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
 .PHONY: all clean test check-core
 
-all: $(BUILD)/scrollwm $(BUILD)/scrollwm-msg
+all: $(BUILD)/wls-wm $(BUILD)/wls-wm-msg
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -185,10 +185,10 @@ $(BUILD)/%.o: $(SRC)/%.c $(SRC)/server.h $(PROTO_HDRS) $(SPV_HDRS) | $(BUILD)
 $(BUILD)/%-protocol.o: $(BUILD)/%-protocol.c | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-pedantic -c $< -o $@
 
-$(BUILD)/scrollwm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
+$(BUILD)/wls-wm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
 	$(CC) $^ $(LDFLAGS) -o $@
 
-$(BUILD)/scrollwm-msg: $(SRC)/scrollwm_msg.c | $(BUILD)
+$(BUILD)/wls-wm-msg: $(SRC)/wls_wm_msg.c | $(BUILD)
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L $< -o $@
 
 # Verify all non-Vulkan C objects + protocol glue + shaders compile cleanly

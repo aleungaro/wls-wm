@@ -1270,12 +1270,13 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
     };
     const char *val_layers[] = { "VK_LAYER_KHRONOS_validation" };
-    bool use_val = getenv("SWM_VK_VALIDATION") != NULL;
+    bool use_val = getenv("WLS_WM_VK_VALIDATION") != NULL ||
+                   getenv("SWM_VK_VALIDATION") != NULL;
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "scrollwm",
-        .applicationVersion = VK_MAKE_VERSION(0, 1, 0),
+        .pApplicationName = "wls-wm",
+        .applicationVersion = VK_MAKE_VERSION(0, 12, 0),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {
@@ -1563,12 +1564,13 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     }
 
     const char *val_layers[] = { "VK_LAYER_KHRONOS_validation" };
-    bool use_val = getenv("SWM_VK_VALIDATION") != NULL;
+    bool use_val = getenv("WLS_WM_VK_VALIDATION") != NULL ||
+                   getenv("SWM_VK_VALIDATION") != NULL;
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "scrollwm",
-        .applicationVersion = VK_MAKE_VERSION(0, 4, 0),
+        .pApplicationName = "wls-wm",
+        .applicationVersion = VK_MAKE_VERSION(0, 12, 0),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {

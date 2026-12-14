@@ -866,7 +866,7 @@ void swm_overlay_rebuild(struct swm_server *s);
 void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t key_sz,
                              char *act_buf, size_t act_sz);
 
-/* ipc.c (Unix domain socket NDJSON IPC for bars & scrollwm-msg) */
+/* ipc.c (Unix domain socket NDJSON IPC for bars & wls-wm-msg) */
 typedef bool (*swm_ipc_action_fn)(struct swm_server *s, const char *action, const char *arg);
 bool swm_ipc_init(struct swm_server *s, const char *override_path, swm_ipc_action_fn on_action);
 void swm_ipc_finish(struct swm_server *s);

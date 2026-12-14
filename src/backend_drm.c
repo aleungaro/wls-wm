@@ -1603,7 +1603,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->drm_dev_id = -1;
     drm->inotify_fd = -1;
     drm->uevent_fd = -1;
-    drm->debug_input = getenv("SWM_DEBUG_INPUT") != NULL;
+    drm->debug_input = getenv("WLS_WM_DEBUG_INPUT") != NULL ||
+                       getenv("SWM_DEBUG_INPUT") != NULL;
     init_scanout_slot(&drm->scanout_active);
     init_scanout_slot(&drm->scanout_pending);
     for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {

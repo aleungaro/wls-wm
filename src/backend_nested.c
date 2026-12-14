@@ -63,7 +63,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     }
     switch (action) {
     case SWM_ACT_SPAWN:
-        fprintf(stderr, "[scrollwm] spawn: %s\n", arg ? arg : "");
+        fprintf(stderr, "[wls-wm] spawn: %s\n", arg ? arg : "");
         if (s->layout.overview_active) {
             swm_layout_set_overview(&s->layout, false);
         }
@@ -854,7 +854,7 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
 
     nb->host_display = wl_display_connect(NULL);
     if (!nb->host_display) {
-        fprintf(stderr, "[scrollwm] failed to connect to host Wayland display (is WAYLAND_DISPLAY set?)\n");
+        fprintf(stderr, "[wls-wm] failed to connect to host Wayland display (is WAYLAND_DISPLAY set?)\n");
         free(nb);
         return NULL;
     }
@@ -864,7 +864,7 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
     wl_display_roundtrip(nb->host_display);
 
     if (!nb->host_compositor || !nb->host_wm_base) {
-        fprintf(stderr, "[scrollwm] host compositor missing wl_compositor or xdg_wm_base\n");
+        fprintf(stderr, "[wls-wm] host compositor missing wl_compositor or xdg_wm_base\n");
         nested_destroy(&nb->base);
         return NULL;
     }
@@ -875,8 +875,8 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
 
     nb->host_toplevel = xdg_surface_get_toplevel(nb->host_xdg_surface);
     xdg_toplevel_add_listener(nb->host_toplevel, &host_toplevel_listener, nb);
-    xdg_toplevel_set_title(nb->host_toplevel, "scrollwm (Vulkan nested)");
-    xdg_toplevel_set_app_id(nb->host_toplevel, "scrollwm");
+    xdg_toplevel_set_title(nb->host_toplevel, "wls-wm (Vulkan nested)");
+    xdg_toplevel_set_app_id(nb->host_toplevel, "wls-wm");
 
     wl_surface_commit(nb->host_surface);
     wl_display_roundtrip(nb->host_display);

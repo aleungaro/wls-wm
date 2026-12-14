@@ -639,13 +639,13 @@ bool swm_ipc_init(struct swm_server *s, const char *override_path, swm_ipc_actio
         snprintf(ipc->socket_path, sizeof(ipc->socket_path), "%s", override_path);
     } else {
         const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-        const char *wd = s->socket_name ? s->socket_name : "scrollwm";
+        const char *wd = s->socket_name ? s->socket_name : "wls-wm";
         if (xdg_rt && xdg_rt[0] != '\0') {
             snprintf(ipc->socket_path, sizeof(ipc->socket_path),
-                     "%s/scrollwm-%s.sock", xdg_rt, wd);
+                     "%s/wls-wm-%s.sock", xdg_rt, wd);
         } else {
             snprintf(ipc->socket_path, sizeof(ipc->socket_path),
-                     "/tmp/scrollwm-%u-%s.sock", (unsigned)geteuid(), wd);
+                     "/tmp/wls-wm-%u-%s.sock", (unsigned)geteuid(), wd);
         }
     }
 
