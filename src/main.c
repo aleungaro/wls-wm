@@ -199,22 +199,29 @@ static void render_and_pace(struct swm_server *s) {
      */
     if (s->backend && s->backend->present_deferred) {
         wl_event_source_timer_update(s->frame_timer, 0);
+        s->frame_timer_armed = false;
         s->last_frame_ns = 0;
     } else if (s->needs_redraw) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+        s->frame_timer_armed = true;
     } else if (animating) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : next_ms);
+        s->frame_timer_armed = true;
     } else if (next_ms > 0) {
         wl_event_source_timer_update(s->frame_timer, next_ms);
+        s->frame_timer_armed = true;
         s->last_frame_ns = 0;
     } else {
         wl_event_source_timer_update(s->frame_timer, 0);
+        s->frame_timer_armed = false;
         s->last_frame_ns = 0;
     }
 }
 
 static int on_frame_timer(void *data) {
-    render_and_pace(data);
+    struct swm_server *s = data;
+    s->frame_timer_armed = false;
+    render_and_pace(s);
     return 0;
 }
 
@@ -231,29 +238,11 @@ void swm_on_host_frame_done(struct swm_server *s) {
 }
 
 void swm_schedule_redraw(struct swm_server *s) {
-    if (!s || !s->frame_timer) return;
-    if (!s->needs_redraw) {
-        s->needs_redraw = true;
-        if (s->backend && s->backend->present_deferred) {
-            return;
-        }
-        /* If waiting for host VBlank, arm a 32ms fallback so redraws can never stall */
-        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
-    }
+    swm_pacing_schedule_redraw(s);
 }
 
 void swm_schedule_frame_done_only(struct swm_server *s) {
-    if (!s || !s->frame_timer) return;
-    if (!s->needs_redraw && !s->frame_done_pending) {
-        s->frame_done_pending = true;
-        if (s->backend && s->backend->present_deferred) {
-            return;
-        }
-        int hz = s->config.output_hz > 0 ? s->config.output_hz : 60;
-        int delay_ms = 1000 / hz;
-        if (delay_ms < 4) delay_ms = 4;
-        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : delay_ms);
-    }
+    swm_pacing_schedule_frame_done_only(s);
 }
 
 void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
@@ -392,6 +381,19 @@ int main(int argc, char **argv) {
     if (swm_ipc_init(&server, NULL, on_ipc_action)) {
         setenv("WLS_WM_SOCKET", server.ipc_socket_path, 1);
     }
+
+    /* Export session environment to D-Bus / systemd user activation (0 new libs) */
+    const char *cur_desktop = getenv("XDG_CURRENT_DESKTOP");
+    if (!cur_desktop || cur_desktop[0] == '\0') {
+        setenv("XDG_CURRENT_DESKTOP", "wls-wm", 1);
+    }
+    const char *sess_type = getenv("XDG_SESSION_TYPE");
+    if (!sess_type || sess_type[0] == '\0') {
+        setenv("XDG_SESSION_TYPE", "wayland", 1);
+    }
+    swm_spawn_cmd(&server,
+                  "dbus-update-activation-environment --systemd "
+                  "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1");
 
     /* Launch configured startup programs (e.g. wls-topbar) once sockets are ready */
     for (int i = 0; i < server.config.autostart_count; i++) {

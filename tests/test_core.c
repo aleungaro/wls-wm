@@ -544,6 +544,7 @@ static void test_v04_drm_config_and_mod_auto(void) {
     assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
     assert(cfg.autostart_count == 2);
     assert(strstr(cfg.autostart[1], "swayidle") != NULL);
+    assert(strstr(cfg.autostart[1], "before-sleep") != NULL);
     assert(swm_config_load_file(&cfg, "config.nested.conf"));
     assert(cfg.backend_pref == SWM_BACKEND_NESTED);
     assert(cfg.mod_mask == SWM_MOD_ALT);
@@ -1269,6 +1270,113 @@ static void test_v0110_external_display_and_scale(void) {
     printf("[PASS] v0.11.0 output-scale/switch-output config, DRM connector names & IPC output name\n");
 }
 
+static int g_test_frame_timer_fires = 0;
+
+static int on_test_frame_timer(void *data) {
+    struct swm_server *s = data;
+    s->frame_timer_armed = false;
+    g_test_frame_timer_fires++;
+    return 0;
+}
+
+static void test_v0130_idle_wake_and_parent_view(void) {
+    /* 1. Regression: deferred redraw during DPMS off / VT switch must arm frame_timer on wake */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.display = wl_display_create();
+    assert(s.display != NULL);
+    s.loop = wl_display_get_event_loop(s.display);
+    s.config.output_hz = 60;
+    s.frame_timer = wl_event_loop_add_timer(s.loop, on_test_frame_timer, &s);
+    assert(s.frame_timer != NULL);
+
+    struct swm_backend mock_be;
+    memset(&mock_be, 0, sizeof(mock_be));
+    mock_be.server = &s;
+    mock_be.is_drm = true;
+    mock_be.present_deferred = true; /* Simulates DPMS off / inactive VT */
+    s.backend = &mock_be;
+
+    g_test_frame_timer_fires = 0;
+
+    /* Client commits while display is off: needs_redraw latches true, timer stays disarmed */
+    swm_pacing_schedule_redraw(&s);
+    assert(s.needs_redraw);
+    assert(!s.frame_timer_armed);
+
+    /* Display wakes (present_deferred cleared) and calls swm_schedule_redraw again:
+     * MUST arm frame_timer even though needs_redraw was already true! */
+    mock_be.present_deferred = false;
+    swm_pacing_schedule_redraw(&s);
+    assert(s.needs_redraw);
+    assert(s.frame_timer_armed);
+
+    wl_event_loop_dispatch(s.loop, 50);
+    assert(g_test_frame_timer_fires == 1);
+    assert(!s.frame_timer_armed);
+
+    /* Same regression check for frame_done_pending latched while deferred */
+    s.needs_redraw = false;
+    s.frame_done_pending = false;
+    mock_be.present_deferred = true;
+    swm_pacing_schedule_frame_done_only(&s);
+    assert(s.frame_done_pending);
+    assert(!s.frame_timer_armed);
+
+    mock_be.present_deferred = false;
+    swm_pacing_schedule_frame_done_only(&s);
+    assert(s.frame_timer_armed);
+
+    wl_event_loop_dispatch(s.loop, 50);
+    assert(g_test_frame_timer_fires == 2);
+    assert(!s.frame_timer_armed);
+
+    wl_event_source_remove(s.frame_timer);
+    wl_display_destroy(s.display);
+
+    /* 2. Modal dialog parenting: auto-float centered over parent_view, clamped, & UAF-safe cleanup */
+    struct swm_layout l;
+    swm_layout_init(&l, 1920.0, 1080.0, 1.0);
+    l.strut_top = 32.0;
+
+    struct swm_view parent = { .mapped = true, .app_id = "firefox", .title = "Main" };
+    swm_layout_add_view(&l, &parent);
+    swm_spring_snap(&l.active_ws->cam_x, 0.0);
+    swm_spring_snap(&l.cam_y, 0.0);
+
+    struct swm_view child = { .mapped = true, .app_id = "firefox", .title = "Save File",
+                              .parent_view = &parent };
+    swm_layout_add_floating_over_parent(&l, &child, 400.0, 300.0);
+    assert(child.floating && !child.sticky);
+    assert(fabs(child.w - 400.0) < 1e-6 && fabs(child.h - 300.0) < 1e-6);
+    double expected_cx = swm_snap_px(parent.x + (parent.w - child.w) * 0.5, 1.0);
+    double expected_cy = swm_snap_px(parent.y + (parent.h - child.h) * 0.5, 1.0);
+    assert(fabs(child.x - expected_cx) < 1e-6);
+    assert(fabs(child.y - expected_cy) < 1e-6);
+
+    /* Viewport clamping when parent is partially off-screen to the left */
+    swm_spring_snap(&l.active_ws->cam_x, parent.x + parent.w);
+    struct swm_view child2 = { .mapped = true, .app_id = "firefox", .title = "Alert",
+                               .parent_view = &parent };
+    swm_layout_add_floating_over_parent(&l, &child2, 320.0, 200.0);
+    assert(child2.floating);
+    assert(child2.x >= l.strut_left - 1e-6);
+    assert(child2.y >= l.strut_top - 1e-6);
+    assert(child2.x + child2.w <= l.viewport_w + 1e-6);
+    assert(child2.y + child2.h <= l.viewport_h + 1e-6);
+
+    /* Removing parent MUST clear parent_view on all children (no dangling pointer / UAF) */
+    swm_layout_remove_view(&l, &parent);
+    assert(child.parent_view == NULL);
+    assert(child2.parent_view == NULL);
+
+    swm_layout_remove_view(&l, &child);
+    swm_layout_remove_view(&l, &child2);
+    swm_layout_finish(&l);
+
+    printf("[PASS] v0.13.0 frame_timer_armed idle-wake regression & parent_view float/cleanup\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1290,6 +1398,7 @@ int main(void) {
     test_v090_input_config_and_ipc();
     test_v0100_screencopy_and_dnd();
     test_v0110_external_display_and_scale();
+    test_v0130_idle_wake_and_parent_view();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

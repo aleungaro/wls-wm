@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.13.0 (2026-12-14)
+- **Idle-Wake & VT-Resume Freeze Fix:** Tracked `frame_timer_armed` so redraws and frame callbacks latched while `present_deferred` (DPMS off or inactive VT) always arm the frame timer on wake; cleared stale `page_flip_pending`/`host_frame_pending` and restored the HW cursor on DPMS power-on and CRTC fallback; added input auto-wake if `swayidle` is not connected.
+- **D-Bus & systemd Activation Environment:** Exported `XDG_CURRENT_DESKTOP=wls-wm`, `XDG_SESSION_TYPE=wayland`, `WAYLAND_DISPLAY`, and `WLS_WM_SOCKET` to `dbus-update-activation-environment --systemd` at startup before autostart (zero new dependencies).
+- **VT-Switch & Suspend Reliability:** Reset depressed/latched XKB modifiers (`swm_seat_reset_modifiers`), cleared backend modifier state, and cancelled active drags, DnD, and swipe gestures on `disable_seat`; added `before-sleep 'swaylock -f'` to `config.tty.conf`.
+- **CSD Interactive Move/Resize & Modal Parenting:** Implemented `xdg_toplevel.move`, `xdg_toplevel.resize`, and `xdg_toplevel.set_parent` (auto-floating modal/child dialogs centered over their parent and clamped to the viewport, with UAF-safe parent cleanup on view destroy).
+
 ## v0.12.1 (2026-12-14)
 - **Default Media & Brightness Keybinds:** Enabled `XF86MonBrightnessUp`/`Down` (`brightnessctl -c backlight` + `pkill -USR1 wls-topbar`) and `XF86AudioRaiseVolume`/`LowerVolume`/`Mute` (`wpctl` + `pkill -USR1 wls-topbar`) by default across all configs.
 

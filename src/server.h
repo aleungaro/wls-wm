@@ -180,6 +180,7 @@ struct swm_view {
 
     struct swm_column *column;
     struct swm_workspace *float_ws; /* Owning workspace if floating && !sticky */
+    struct swm_view *parent_view;   /* Optional xdg_toplevel parent (modal/dialog) */
     struct wl_list link;            /* swm_column.views OR swm_layout.floating_views */
 
     char *title;
@@ -344,6 +345,9 @@ void swm_layout_recompute(struct swm_layout *l);
 void swm_layout_add_view(struct swm_layout *l, struct swm_view *view);
 void swm_layout_add_floating(struct swm_layout *l, struct swm_view *view,
                              double w, double h, bool sticky);
+void swm_layout_add_floating_over_parent(struct swm_layout *l, struct swm_view *view,
+                                         double w, double h);
+void swm_layout_clear_parent_view(struct swm_layout *l, const struct swm_view *target);
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view);
 void swm_layout_toggle_floating(struct swm_layout *l);
 void swm_layout_toggle_sticky(struct swm_layout *l);
@@ -716,6 +720,7 @@ struct swm_server {
 
     /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
+    bool frame_timer_armed;
     bool needs_redraw;
     bool frame_done_pending;
     bool animating;
@@ -749,6 +754,7 @@ void swm_seat_leave_lock_surface(struct swm_server *s);
 void swm_seat_sync_lock_focus(struct swm_server *s, bool locked);
 void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
 void swm_seat_send_modifiers(struct swm_server *s);
+void swm_seat_reset_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t button, uint32_t state);
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
@@ -878,6 +884,39 @@ size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector
                                      char *buf, size_t cap);
 
 /* main.c */
+static inline void swm_pacing_schedule_redraw(struct swm_server *s) {
+    if (!s || !s->frame_timer) return;
+    bool was_pending = s->needs_redraw;
+    s->needs_redraw = true;
+    if (s->backend && s->backend->present_deferred) {
+        return;
+    }
+    if (!was_pending || !s->frame_timer_armed) {
+        /* If waiting for host VBlank, arm a 32ms fallback so redraws can never stall */
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+        s->frame_timer_armed = true;
+    }
+}
+
+static inline void swm_pacing_schedule_frame_done_only(struct swm_server *s) {
+    if (!s || !s->frame_timer) return;
+    bool was_pending = s->frame_done_pending;
+    s->frame_done_pending = true;
+    if (s->backend && s->backend->present_deferred) {
+        return;
+    }
+    if (!s->needs_redraw && (!was_pending || !s->frame_timer_armed)) {
+        int hz = s->config.output_hz > 0 ? s->config.output_hz : 60;
+        int delay_ms = 1000 / hz;
+        if (delay_ms < 4) delay_ms = 4;
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : delay_ms);
+        s->frame_timer_armed = true;
+    } else if (!s->frame_timer_armed) {
+        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+        s->frame_timer_armed = true;
+    }
+}
+
 void swm_schedule_redraw(struct swm_server *s);
 void swm_schedule_frame_done_only(struct swm_server *s);
 void swm_on_host_frame_done(struct swm_server *s);

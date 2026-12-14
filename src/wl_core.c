@@ -709,7 +709,18 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                     view->app_id ? view->app_id : "",
                     view->title ? view->title : "(untitled)");
             if (!view->column && !view->floating) {
-                swm_layout_add_view(&s->layout, view);
+                if (view->parent_view && view->parent_view->mapped) {
+                    double buf_sc = surf->buffer_scale > 0 ? (double)surf->buffer_scale : 1.0;
+                    double dw = (view->has_geom && view->geom_w > 0) ? (double)view->geom_w
+                        : ((surf->has_vp_dst && surf->vp_dst_w > 0) ? (double)surf->vp_dst_w
+                           : (double)surf->width / buf_sc);
+                    double dh = (view->has_geom && view->geom_h > 0) ? (double)view->geom_h
+                        : ((surf->has_vp_dst && surf->vp_dst_h > 0) ? (double)surf->vp_dst_h
+                           : (double)surf->height / buf_sc);
+                    swm_layout_add_floating_over_parent(&s->layout, view, dw, dh);
+                } else {
+                    swm_layout_add_view(&s->layout, view);
+                }
             }
             /* Re-check Remember rules now that title/app_id are guaranteed set */
             swm_layout_apply_view_rules(&s->layout, &s->config, view);
@@ -1271,6 +1282,16 @@ void swm_seat_send_modifiers(struct swm_server *s) {
             }
         }
     }
+}
+
+void swm_seat_reset_modifiers(struct swm_server *s) {
+    if (!s) return;
+    if (s->xkb_state) {
+        xkb_state_update_mask(s->xkb_state, 0, 0, s->mods_locked, 0, 0, s->mods_group);
+    }
+    s->mods_depressed = 0;
+    s->mods_latched = 0;
+    swm_seat_send_modifiers(s);
 }
 
 static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {

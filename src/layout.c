@@ -461,8 +461,81 @@ void swm_layout_add_floating(struct swm_layout *l, struct swm_view *view,
     maintain_dynamic_workspaces(l);
 }
 
+void swm_layout_add_floating_over_parent(struct swm_layout *l, struct swm_view *view,
+                                         double w, double h) {
+    if (!l || !view) return;
+    swm_layout_add_floating(l, view, w, h, false);
+
+    struct swm_view *pv = view->parent_view;
+    if (!pv || !pv->mapped) return;
+
+    double px = 0.0, py = 0.0, pw = 0.0, ph = 0.0;
+    if (pv->fullscreen) {
+        px = 0.0;
+        py = 0.0;
+        pw = l->viewport_w;
+        ph = l->viewport_h;
+    } else if (pv->floating) {
+        px = pv->x;
+        py = pv->y;
+        pw = pv->w;
+        ph = pv->h;
+    } else if (pv->column && pv->column->ws) {
+        double ws_y = (double)pv->column->ws->index * l->viewport_h - l->cam_y.pos;
+        px = pv->x - pv->column->ws->cam_x.pos;
+        py = pv->y + ws_y;
+        pw = pv->w;
+        ph = pv->h;
+    } else {
+        px = pv->x;
+        py = pv->y;
+        pw = pv->w;
+        ph = pv->h;
+    }
+
+    double cx = px + (pw - view->w) * 0.5;
+    double cy = py + (ph - view->h) * 0.5;
+
+    double min_x = l->strut_left;
+    double max_x = l->viewport_w - l->strut_right - view->w;
+    double min_y = l->strut_top;
+    double max_y = l->viewport_h - l->strut_bottom - view->h;
+    if (max_x < min_x) max_x = min_x;
+    if (max_y < min_y) max_y = min_y;
+    if (cx < min_x) cx = min_x;
+    if (cx > max_x) cx = max_x;
+    if (cy < min_y) cy = min_y;
+    if (cy > max_y) cy = max_y;
+
+    view->x = swm_snap_px(cx, l->scale);
+    view->y = swm_snap_px(cy, l->scale);
+}
+
+void swm_layout_clear_parent_view(struct swm_layout *l, const struct swm_view *target) {
+    if (!l || !target) return;
+    struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (fv->parent_view == target) {
+            fv->parent_view = NULL;
+        }
+    }
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (v->parent_view == target) {
+                    v->parent_view = NULL;
+                }
+            }
+        }
+    }
+}
+
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
     if (!l || !view) return;
+    swm_layout_clear_parent_view(l, view);
     view->fullscreen = false;
     view->float_maximized = false;
 

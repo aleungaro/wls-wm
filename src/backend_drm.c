@@ -837,6 +837,8 @@ static void handle_li_swipe_end(struct drm_backend *drm, struct libinput_event_g
     }
 }
 
+static void drm_set_output_power(struct swm_backend *b, bool on);
+
 static int on_libinput_event(int fd, uint32_t mask, void *data) {
     struct drm_backend *drm = data;
     struct swm_server *s = drm->base.server;
@@ -847,6 +849,24 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
     struct libinput_event *ev;
     while ((ev = libinput_get_event(drm->li)) != NULL) {
         enum libinput_event_type type = libinput_event_get_type(ev);
+        if (drm->output_off && wl_list_empty(&s->idle_notifications)) {
+            switch (type) {
+            case LIBINPUT_EVENT_KEYBOARD_KEY:
+            case LIBINPUT_EVENT_POINTER_MOTION:
+            case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+            case LIBINPUT_EVENT_POINTER_BUTTON:
+            case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+            case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+            case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+            case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+            case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+            case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+                drm_set_output_power(&drm->base, true);
+                break;
+            default:
+                break;
+            }
+        }
         switch (type) {
         case LIBINPUT_EVENT_DEVICE_ADDED:
             configure_li_device(drm, libinput_event_get_device(ev));
@@ -934,10 +954,24 @@ static void on_seat_enable(struct libseat *seat, void *data) {
 
 static void on_seat_disable(struct libseat *seat, void *data) {
     struct drm_backend *drm = data;
+    struct swm_server *s = drm->base.server;
     drm->seat_active = false;
     drm->page_flip_pending = false;
     drm->base.present_deferred = true;
-    drm->base.server->host_frame_pending = false;
+    s->host_frame_pending = false;
+    drm->mods = 0;
+    swm_seat_reset_modifiers(s);
+    if (s->drag_view) {
+        s->drag_view = NULL;
+        s->drag_mode = SWM_DRAG_NONE;
+    }
+    if (swm_dnd_is_active(s)) {
+        swm_dnd_cancel(s);
+    }
+    drm->swipe_active = false;
+    drm->swipe_fingers = 0;
+    drm->swipe_dx = 0.0;
+    drm->swipe_dy = 0.0;
     if (drm->li) {
         libinput_suspend(drm->li);
     }
@@ -1474,6 +1508,7 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
         if (drm->dpms_prop_id == 0) {
             drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
         }
+        drm->page_flip_pending = false;
         drm->base.present_deferred = true;
         drm->base.server->host_frame_pending = false;
     } else {
@@ -1483,6 +1518,8 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
                            0, 0, &drm->connector_id, 1, &drm->mode);
         }
         drm->base.present_deferred = false;
+        drm->base.server->host_frame_pending = false;
+        drm_update_cursor(&drm->base);
         swm_schedule_redraw(drm->base.server);
     }
 }
@@ -1522,6 +1559,7 @@ static bool drm_present_frame(struct swm_backend *b) {
                        0, 0, &drm->connector_id, 1, &drm->mode);
         release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
         release_scanout_slot(drm, &drm->scanout_active, NULL);
+        drm_update_cursor(&drm->base);
         return true;
     }
 

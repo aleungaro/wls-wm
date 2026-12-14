@@ -692,6 +692,15 @@ static void detach_view_from_server(struct swm_view *view) {
     if (!view || !view->server) return;
     struct swm_server *s = view->server;
     dismiss_child_popups_of_view(s, view);
+    /* Clear parent_view back-pointers across all mapped and unmapped views to prevent UAF */
+    view->parent_view = NULL;
+    swm_layout_clear_parent_view(&s->layout, view);
+    struct swm_surface *surf;
+    wl_list_for_each(surf, &s->surfaces, link) {
+        if (surf->view && surf->view->parent_view == view) {
+            surf->view->parent_view = NULL;
+        }
+    }
     if (s->pointer_focus == view) s->pointer_focus = NULL;
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
     if (s->drag_view == view) {
@@ -725,7 +734,24 @@ static void toplevel_destroy(struct wl_client *c, struct wl_resource *r) {
 }
 static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r,
                                 struct wl_resource *parent) {
-    (void)c; (void)r; (void)parent;
+    (void)c;
+    struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view) return;
+    if (!parent) {
+        view->parent_view = NULL;
+        return;
+    }
+    struct swm_view *pv = wl_resource_get_user_data(parent);
+    if (!pv || pv == view) {
+        view->parent_view = NULL;
+        return;
+    }
+    /* Reject parent cycles */
+    int guard = 0;
+    for (struct swm_view *cur = pv; cur && guard < 64; cur = cur->parent_view, guard++) {
+        if (cur == view) return;
+    }
+    view->parent_view = pv;
 }
 static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *title) {
     (void)c;
@@ -750,11 +776,54 @@ static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r
 }
 static void toplevel_move(struct wl_client *c, struct wl_resource *r,
                           struct wl_resource *seat, uint32_t serial) {
-    (void)c; (void)r; (void)seat; (void)serial;
+    (void)seat; (void)serial;
+    struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view || !view->server) return;
+    struct swm_server *s = view->server;
+    if (s->session_lock_active || s->layout.overview_active ||
+        !view->mapped || view->fullscreen ||
+        !swm_seat_client_has_pointer_focus(s, c)) {
+        return;
+    }
+    swm_layout_focus_view(&s->layout, view);
+    swm_seat_set_keyboard_focus(s, view);
+    if (!view->floating) {
+        swm_layout_toggle_floating(&s->layout);
+        swm_configure_all_views(s);
+        swm_ipc_mark_dirty(s);
+    }
+    if (view->floating) {
+        if (s->pointer_x < view->x || s->pointer_x > view->x + view->w ||
+            s->pointer_y < view->y || s->pointer_y > view->y + view->h) {
+            view->x = swm_snap_px(s->pointer_x - view->w * 0.5, s->layout.scale);
+            view->y = swm_snap_px(s->pointer_y - 16.0, s->layout.scale);
+        }
+        s->drag_view = view;
+        s->drag_mode = SWM_DRAG_MOVE;
+        s->drag_off_x = s->pointer_x - view->x;
+        s->drag_off_y = s->pointer_y - view->y;
+        swm_schedule_redraw(s);
+    }
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
                             struct wl_resource *seat, uint32_t serial, uint32_t edges) {
-    (void)c; (void)r; (void)seat; (void)serial; (void)edges;
+    (void)seat; (void)serial; (void)edges;
+    struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view || !view->server) return;
+    struct swm_server *s = view->server;
+    if (s->session_lock_active || s->layout.overview_active ||
+        !view->mapped || view->fullscreen ||
+        !swm_seat_client_has_pointer_focus(s, c)) {
+        return;
+    }
+    swm_layout_focus_view(&s->layout, view);
+    swm_seat_set_keyboard_focus(s, view);
+    s->drag_view = view;
+    s->drag_mode = SWM_DRAG_RESIZE;
+    s->drag_start_x = s->pointer_x;
+    s->drag_start_y = s->pointer_y;
+    s->drag_start_w = view->w;
+    s->drag_start_h = view->h;
 }
 static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
     (void)c; (void)r; (void)w; (void)h;
