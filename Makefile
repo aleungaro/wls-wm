@@ -7,6 +7,8 @@ BUILD    := build
 PROTO    := protocols
 SHADERS  := shaders
 SRC      := src
+PREFIX   ?= /usr/local
+DESTDIR  ?=
 
 PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm gbm libseat libinput
 CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wno-unused-parameter \
@@ -73,7 +75,7 @@ CORE_OBJS  := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 VK_OBJS    := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(VK_SRCS))
 PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
-.PHONY: all clean test check-core
+.PHONY: all clean test check-core install uninstall
 
 all: $(BUILD)/wls-wm $(BUILD)/wls-wm-msg
 
@@ -201,6 +203,30 @@ $(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/sp
 
 test: $(BUILD)/test_core
 	./$(BUILD)/test_core
+
+install: all
+	install -Dm755 $(BUILD)/wls-wm $(DESTDIR)$(PREFIX)/bin/wls-wm
+	install -Dm755 $(BUILD)/wls-wm-msg $(DESTDIR)$(PREFIX)/bin/wls-wm-msg
+	install -Dm644 extra/wls-wm.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1
+	install -Dm644 extra/wls-wm-msg.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1
+	install -Dm644 extra/wls-wm.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop
+	install -Dm644 config.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.conf
+	install -Dm644 config.tty.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.tty.conf
+	install -Dm644 config.nested.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.nested.conf
+	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/wls-wm/LICENSE
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/wls-wm \
+	      $(DESTDIR)$(PREFIX)/bin/wls-wm-msg \
+	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1 \
+	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1 \
+	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop \
+	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.conf \
+	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.tty.conf \
+	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.nested.conf \
+	      $(DESTDIR)$(PREFIX)/share/licenses/wls-wm/LICENSE
+	rmdir --ignore-fail-on-non-empty $(DESTDIR)$(PREFIX)/share/wls-wm 2>/dev/null || true
+	rmdir --ignore-fail-on-non-empty $(DESTDIR)$(PREFIX)/share/licenses/wls-wm 2>/dev/null || true
 
 clean:
 	rm -rf $(BUILD)

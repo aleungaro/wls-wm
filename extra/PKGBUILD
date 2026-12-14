@@ -1,0 +1,52 @@
+# Maintainer: ungaro <aleungaro@gmail.com>
+pkgname=wls-wm
+pkgver=0.12.0
+pkgrel=1
+pkgdesc='Minimal, low-dependency, scrollable-tiling Wayland compositor in C11 + Vulkan'
+arch=('x86_64' 'aarch64')
+url='https://github.com/aleungaro/wls-wm'
+license=('MIT')
+depends=(
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'libdrm'
+  'mesa'
+  'seatd'
+  'libinput'
+)
+makedepends=(
+  'gcc'
+  'make'
+  'pkgconf'
+  'wayland'
+  'shaderc'
+  'xxd'
+  'vulkan-headers'
+)
+optdepends=(
+  'wls-topbar: companion macOS-inspired Wayland top bar'
+  'wls-term: default native Wayland terminal emulator'
+  'swaylock: screen locker via ext-session-lock-v1'
+  'swayidle: idle daemon via ext-idle-notify-v1'
+  'grim: screenshot utility via wlr-screencopy-v1'
+  'slurp: region selector for grim screenshots'
+  'wl-clipboard: Wayland clipboard utilities'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver" || return
+  make all
+}
+
+check() {
+  cd "$pkgname-$pkgver" || return
+  make test
+}
+
+package() {
+  cd "$pkgname-$pkgver" || return
+  make PREFIX=/usr DESTDIR="$pkgdir" install
+}

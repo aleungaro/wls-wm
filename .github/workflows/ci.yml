@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install build and validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            make \
+            pkg-config \
+            libwayland-dev \
+            libwayland-bin \
+            libxkbcommon-dev \
+            libvulkan-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libseat-dev \
+            libinput-dev \
+            glslc \
+            xxd \
+            groff \
+            shellcheck
+
+      - name: Validate packaging, man pages, and desktop entry
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash -n extra/PKGBUILD
+          shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
+
+          for page in extra/wls-wm.1 extra/wls-wm-msg.1; do
+            GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z "$page" 2>&1)"
+            if [[ -n "$GROFF_WARNINGS" ]]; then
+              echo "Manpage warnings in $page:" >&2
+              echo "$GROFF_WARNINGS" >&2
+              exit 1
+            fi
+          done
+
+          grep -qx '\[Desktop Entry\]' extra/wls-wm.desktop
+          grep -qx 'Name=wls-wm' extra/wls-wm.desktop
+          grep -qx 'Exec=wls-wm' extra/wls-wm.desktop
+          grep -qx 'Type=Application' extra/wls-wm.desktop
+          grep -qx 'DesktopNames=wls-wm' extra/wls-wm.desktop
+
+      - name: Build and run unit/IPC tests
+        run: make clean all test
+
+      - name: Verify staged install and uninstall
+        run: |
+          make DESTDIR=/tmp/wls-wm-stage PREFIX=/usr install
+          test -x /tmp/wls-wm-stage/usr/bin/wls-wm
+          test -x /tmp/wls-wm-stage/usr/bin/wls-wm-msg
+          test -f /tmp/wls-wm-stage/usr/share/man/man1/wls-wm.1
+          test -f /tmp/wls-wm-stage/usr/share/man/man1/wls-wm-msg.1
+          test -f /tmp/wls-wm-stage/usr/share/wayland-sessions/wls-wm.desktop
+          test -f /tmp/wls-wm-stage/usr/share/wls-wm/config.conf
+          test -f /tmp/wls-wm-stage/usr/share/licenses/wls-wm/LICENSE
+          make DESTDIR=/tmp/wls-wm-stage PREFIX=/usr uninstall
+          rm -rf /tmp/wls-wm-stage

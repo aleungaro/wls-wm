@@ -38,7 +38,7 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   repeat_delay   = 250                  (key repeat delay in ms: 50..2000)\n"
     "#\n"
     "# Startup commands (executed once on launch with WAYLAND_DISPLAY & WLS_WM_SOCKET):\n"
-    "#   exec = /home/ungaro/Projects/wls-topbar/build/wls-topbar\n"
+    "#   exec = wls-topbar\n"
     "#\n"
     "# Enlightenment Remember window rules:\n"
     "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"

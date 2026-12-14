@@ -1,0 +1,83 @@
+.TH WLS-WM-MSG 1 "2026-12-14" "wls-wm 0.12.0" "User Commands"
+.SH NAME
+wls-wm-msg \- IPC command-line client for wls-wm
+.SH SYNOPSIS
+.B wls-wm-msg
+.RB [ \-s | \-\-socket
+.IR PATH ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B wls-wm-msg
+communicates with a running
+.BR wls-wm (1)
+compositor over its peer-UID-verified NDJSON Unix domain socket to query
+compositor state, list mapped windows, subscribe to live state updates, or
+dispatch window manager actions.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-socket " " \fIPATH\fR
+Connect to the Unix domain socket at
+.I PATH
+instead of using
+.B WLS_WM_SOCKET
+or auto-discovering a socket owned by the current UID in
+.BR XDG_RUNTIME_DIR .
+.TP
+.BR \-h ", " \-\-help
+Display usage information and exit.
+.SH COMMANDS
+.TP
+.B get-state
+Print a single JSON object describing the live compositor state (workspaces,
+columns, active window, overview/fullscreen flags, output geometry, and scale).
+.TP
+.B get-windows
+Print a JSON array of all currently mapped windows with their IDs, titles,
+app_ids, workspace/column indices, and geometry.
+.TP
+.B subscribe
+Stream newline-delimited JSON (NDJSON) state updates to standard output as
+compositor state changes occur.
+.TP
+.BI action " NAME " [ ARG ]
+Dispatch a compositor action.
+Raw shell \fBspawn\fR is intentionally disallowed over IPC.
+Supported actions include:
+.RS
+.IP \(bu 2
+\fBfocus-left\fR, \fBfocus-right\fR, \fBfocus-up\fR, \fBfocus-down\fR
+.IP \(bu 2
+\fBworkspace-up\fR, \fBworkspace-down\fR, \fBfocus-workspace\fR \fIN\fR, \fBfocus-column\fR \fIN\fR
+.IP \(bu 2
+\fBmove-left\fR, \fBmove-right\fR, \fBmove-workspace-up\fR, \fBmove-workspace-down\fR, \fBmove-to-workspace\fR \fIN\fR
+.IP \(bu 2
+\fBconsume-window\fR, \fBexpel-window\fR, \fBcycle-width\fR, \fBmaximize-column\fR, \fBtoggle-fullscreen\fR
+.IP \(bu 2
+\fBresize-grow\fR, \fBresize-shrink\fR, \fBcenter-column\fR, \fBtoggle-floating\fR, \fBtoggle-sticky\fR
+.IP \(bu 2
+\fBtoggle-overview\fR, \fBclose\fR, \fBshow-hotkeys\fR, \fBreload-config\fR
+.IP \(bu 2
+\fBoutput-scale\fR \fIFACTOR\fR, \fBswitch-output\fR [\fICONNECTOR\fR], \fBoutput-off\fR, \fBoutput-on\fR, \fBquit\fR
+.RE
+.SH ENVIRONMENT
+.TP
+.B WLS_WM_SOCKET
+Default IPC socket path when \fB\-s\fR / \fB\-\-socket\fR is not specified.
+.TP
+.B XDG_RUNTIME_DIR
+Directory searched for \fIwls-wm-*.sock\fR when \fBWLS_WM_SOCKET\fR is unset.
+.SH EXAMPLES
+.nf
+wls-wm-msg get-state
+wls-wm-msg get-windows
+wls-wm-msg subscribe
+wls-wm-msg action focus-workspace 1
+wls-wm-msg action output-scale 1.5
+wls-wm-msg action switch-output DP-1
+.fi
+.SH SEE ALSO
+.BR wls-wm (1),
+.BR wls-topbar (1)
+.SH LICENSE
+MIT License.

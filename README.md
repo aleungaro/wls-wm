@@ -2,7 +2,7 @@
 
 A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.12.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
-Pairs natively with [wls-topbar](../wls-topbar), a lean macOS-inspired top bar.
+Pairs natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (a lean macOS-inspired top bar) and [wls-term](https://github.com/aleungaro/wls-term) (default native Wayland terminal).
 
 ## Key Features
 
@@ -24,13 +24,33 @@ Arch Linux:
 sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc libxkbcommon libdrm mesa seatd libinput vim
 ```
 
-## Build & Test
+## Build, Test & Install
 
 ```bash
 make clean all test   # Clean build (wls-wm + wls-wm-msg) and run all unit & live IPC tests
 make                  # Build ./build/wls-wm and ./build/wls-wm-msg
 make test             # Build and run ./build/test_core
 ```
+
+### Install / Uninstall
+
+```bash
+sudo make PREFIX=/usr/local install     # Install binaries, man pages, session entry, configs & LICENSE
+sudo make PREFIX=/usr/local uninstall   # Remove installed files
+```
+
+Supports `DESTDIR` for staged packaging (e.g. `make PREFIX=/usr DESTDIR=/tmp/stage install`).
+
+### Arch Linux
+
+An Arch Linux `PKGBUILD` and `.SRCINFO` are provided in [`extra/`](extra/):
+
+```bash
+cd extra
+makepkg -si
+```
+
+Installed files include `/usr/bin/wls-wm`, `/usr/bin/wls-wm-msg`, `/usr/share/wayland-sessions/wls-wm.desktop`, `/usr/share/wls-wm/config*.conf`, and man pages (`man wls-wm`, `man wls-wm-msg`).
 
 ## How to Run
 
@@ -117,3 +137,9 @@ Two ready-to-use configs are included in the repo:
 | 4-finger swipe U/D (TTY) | Open / close Scale Windows Overview |
 
 Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `output-scale <f>`, `switch-output [name]`, `output-off`, `output-on`.
+
+## Documentation & License
+
+- Man pages: `man wls-wm` ([`extra/wls-wm.1`](extra/wls-wm.1)), `man wls-wm-msg` ([`extra/wls-wm-msg.1`](extra/wls-wm-msg.1))
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- License: [MIT](LICENSE)
