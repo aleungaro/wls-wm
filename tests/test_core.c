@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,14 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
 void swm_schedule_redraw(struct swm_server *s) {
     (void)s;
 }
+
+void swm_seat_leave_lock_surface(struct swm_server *s) { (void)s; }
+void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) { (void)s; (void)locked; }
+void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) { (void)s; (void)view; }
+bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
+bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
+void swm_popups_dismiss_all(struct swm_server *s) { (void)s; }
+void swm_configure_all_views(struct swm_server *s) { (void)s; }
 
 static void test_spring_critically_damped(void) {
     struct swm_spring s;
@@ -831,6 +840,84 @@ static void test_cursor_shapes_and_shm(void) {
     printf("[PASS] cursor shapes (default/hand/text/hide) and SHM cursor upload\n");
 }
 
+static void test_v082_hardening_invariants(void) {
+    /* 1. Cursor SHM overflow, dimension bounds, buffer_scale clamp, and int64 hotspot clamping */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.layout.scale = 2.0;
+    s.layout.viewport_w = 1920.0;
+    s.layout.viewport_h = 1080.0;
+    wl_list_init(&s.idle_notifications);
+    wl_list_init(&s.idle_inhibitors);
+    wl_list_init(&s.activation_tokens);
+
+    swm_cursor_init(&s);
+    uint32_t shm_buf[4 * 4];
+    for (int i = 0; i < 16; i++) shm_buf[i] = 0x00AABBCCu;
+
+    /* Extreme positive hotspot + extreme buffer_scale must clamp to SWM_CURSOR_SIZE - 1 without UB */
+    s.cursor_mode = SWM_CURSOR_SURFACE;
+    s.cursor_hotspot_x = INT32_MAX;
+    s.cursor_hotspot_y = INT32_MAX;
+    swm_cursor_upload_shm(&s, shm_buf, 4, 4, 16, WL_SHM_FORMAT_XRGB8888, INT32_MAX);
+    assert(s.cursor_phys_hot_x == SWM_CURSOR_SIZE - 1);
+    assert(s.cursor_phys_hot_y == SWM_CURSOR_SIZE - 1);
+    assert(s.cursor_pixels[0] == 0xFFAABBCCu);
+
+    /* Extreme negative hotspot must clamp to 0 without UB */
+    s.cursor_hotspot_x = INT32_MIN;
+    s.cursor_hotspot_y = INT32_MIN;
+    swm_cursor_upload_shm(&s, shm_buf, 4, 4, 16, WL_SHM_FORMAT_XRGB8888, 16);
+    assert(s.cursor_phys_hot_x == 0);
+    assert(s.cursor_phys_hot_y == 0);
+
+    /* Oversized width (> SWM_MAX_BUFFER_DIM) and signed width*4 overflow must be rejected */
+    s.cursor_dirty = false;
+    swm_cursor_upload_shm(&s, shm_buf, SWM_MAX_BUFFER_DIM + 1, 4, (SWM_MAX_BUFFER_DIM + 1) * 4,
+                          WL_SHM_FORMAT_ARGB8888, 1);
+    assert(!s.cursor_dirty);
+    swm_cursor_upload_shm(&s, shm_buf, (INT32_MAX / 4) + 10, 4, 16,
+                          WL_SHM_FORMAT_ARGB8888, 1);
+    assert(!s.cursor_dirty);
+    swm_cursor_upload_shm(&s, shm_buf, 4, 4, -16, WL_SHM_FORMAT_ARGB8888, 1);
+    assert(!s.cursor_dirty);
+
+    /* Unchanged swm_cursor_set_surface must early-return without marking cursor_dirty */
+    struct swm_surface surf;
+    memset(&surf, 0, sizeof(surf));
+    surf.buffer_scale = 1;
+    surf.has_buffer = true;
+    swm_cursor_set_surface(&s, &surf, 5, 7);
+    s.cursor_dirty = false;
+    swm_cursor_set_surface(&s, &surf, 5, 7);
+    assert(!s.cursor_dirty);
+
+    /* Hotspot-only change on same surface must update phys hotspot safely */
+    swm_cursor_set_surface(&s, &surf, INT32_MAX, -10);
+    assert(s.cursor_dirty);
+    assert(s.cursor_phys_hot_x == SWM_CURSOR_SIZE - 1);
+    assert(s.cursor_phys_hot_y == 0);
+
+    /* 2. Idle-inhibit re-arm floor prevents 1 kHz wakeup storm on timeout=0 */
+    assert(swm_idle_inhibited_rearm_ms(0) == 5000);
+    assert(swm_idle_inhibited_rearm_ms(1) == 5000);
+    assert(swm_idle_inhibited_rearm_ms(4999) == 5000);
+    assert(swm_idle_inhibited_rearm_ms(5000) == 5000);
+    assert(swm_idle_inhibited_rearm_ms(60000) == 60000);
+    assert(swm_idle_inhibited_rearm_ms(UINT32_MAX) == INT_MAX);
+
+    /* 3. Session lock invariants: inhibited=false while locked, active lock surface NULL when unlocked */
+    s.session_lock_active = false;
+    assert(swm_lock_active_surface(&s) == NULL);
+    assert(!swm_lock_surface_mapped(&s));
+    s.session_lock_active = true;
+    assert(!swm_idle_is_inhibited(&s));
+    assert(swm_lock_active_surface(&s) == NULL);
+    assert(!swm_lock_surface_mapped(&s));
+
+    printf("[PASS] v0.8.2 hardening invariants (cursor overflow/bounds, idle-inhibit floor, lock state)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -848,6 +935,7 @@ int main(void) {
     test_v062_audit_regressions();
     test_overlay_truncation_safety();
     test_cursor_shapes_and_shm();
+    test_v082_hardening_invariants();
     printf("All scrollwm tests passed!\n");
     return 0;
 }

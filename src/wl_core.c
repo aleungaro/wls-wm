@@ -415,8 +415,100 @@ static void surface_set_buffer_transform(struct wl_client *client, struct wl_res
 static void surface_set_buffer_scale(struct wl_client *client, struct wl_resource *res,
                                      int32_t scale) {
     struct swm_surface *surf = wl_resource_get_user_data(res);
-    if (scale > 0) {
+    (void)client;
+    if (surf && scale > 0) {
+        if (scale > 16) scale = 16;
         surf->buffer_scale = scale;
+    }
+}
+
+static bool surface_is_visible(const struct swm_server *s, const struct swm_surface *surf) {
+    if (!s || !surf) return false;
+    if (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE) return true;
+    const struct swm_surface *root = surf;
+    for (int depth = 0; root->parent && depth < 16; depth++) {
+        root = root->parent;
+    }
+    if (s->session_lock_active) {
+        return root->lock_surface != NULL;
+    }
+    if (root->view) {
+        return root->view->mapped && swm_layout_is_view_visible(&s->layout, root->view);
+    }
+    if (root->popup && root->popup->parent_view) {
+        return root->popup->mapped &&
+               swm_layout_is_view_visible(&s->layout, root->popup->parent_view);
+    }
+    return true;
+}
+
+static void surface_upload_shm_now(struct swm_server *s, struct swm_surface *surf,
+                                   int32_t dmg_x1, int32_t dmg_y1,
+                                   int32_t dmg_x2, int32_t dmg_y2,
+                                   bool dmg_has_rect, bool dmg_full) {
+    if (!s || !surf || !surf->current_buffer) return;
+    struct wl_shm_buffer *shm = wl_shm_buffer_get(surf->current_buffer);
+    if (!shm) return;
+
+    wl_shm_buffer_begin_access(shm);
+    int32_t w = wl_shm_buffer_get_width(shm);
+    int32_t h = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
+    void *data = wl_shm_buffer_get_data(shm);
+
+    bool valid_fmt = (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888);
+    bool valid_dim = (w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM &&
+                      h <= SWM_MAX_BUFFER_DIM && stride > 0 &&
+                      (uint64_t)stride >= (uint64_t)w * (uint64_t)4);
+
+    if (valid_fmt && valid_dim && data) {
+        surf->width = w;
+        surf->height = h;
+        surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
+        surf->is_y_inverted = false;
+
+        if (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE) {
+            swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
+        } else if (s->vk) {
+            int32_t dx = 0, dy = 0, dw = w, dh = h;
+            bool full = dmg_full || !dmg_has_rect;
+            if (!full) {
+                if (dmg_x1 < 0) dmg_x1 = 0;
+                if (dmg_y1 < 0) dmg_y1 = 0;
+                if (dmg_x2 > w) dmg_x2 = w;
+                if (dmg_y2 > h) dmg_y2 = h;
+                if (dmg_x2 > dmg_x1 && dmg_y2 > dmg_y1) {
+                    dx = dmg_x1;
+                    dy = dmg_y1;
+                    dw = dmg_x2 - dmg_x1;
+                    dh = dmg_y2 - dmg_y1;
+                } else {
+                    full = true;
+                }
+            }
+            swm_vk_upload_shm(s->vk, surf, data, (uint32_t)w, (uint32_t)h,
+                              (uint32_t)stride, fmt, dx, dy, dw, dh, full);
+        }
+    }
+    wl_shm_buffer_end_access(shm);
+    surf->buffer_dirty = false;
+    /* SHM was copied into GPU staging memory; safe to release immediately (once) */
+    if (surf->current_buffer && !surf->current_buf_released) {
+        wl_buffer_send_release(surf->current_buffer);
+        surf->current_buf_released = true;
+    }
+}
+
+void swm_surfaces_flush_deferred_shm(struct swm_server *s) {
+    if (!s || !s->vk) return;
+    struct swm_surface *surf;
+    wl_list_for_each(surf, &s->surfaces, link) {
+        if (surf->buffer_dirty && surf->current_buffer && surface_is_visible(s, surf)) {
+            if (wl_shm_buffer_get(surf->current_buffer)) {
+                surface_upload_shm_now(s, surf, 0, 0, 0, 0, false, true);
+            }
+        }
     }
 }
 
@@ -425,6 +517,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     struct swm_server *s = surf->server;
     (void)client;
 
+    bool was_visible = surface_is_visible(s, surf);
     bool visual_change = false;
     bool had_frame_cbs = !wl_list_empty(&surf->pending_frame_cbs);
     wl_list_insert_list(surf->frame_cbs.prev, &surf->pending_frame_cbs);
@@ -445,7 +538,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         struct wl_resource *next_buf = surf->pending_buffer;
         detach_pending_buffer(surf);
 
-        if (surf->current_buffer && surf->current_buffer != next_buf) {
+        if (surf->current_buffer && surf->current_buffer != next_buf &&
+            !surf->current_buf_released) {
             struct swm_dmabuf *old_dma = swm_dmabuf_from_resource(surf->current_buffer);
             if (old_dma && old_dma->scanout_refs > 0) {
                 /* Defer wl_buffer.release until KMS page flip retires this scanout buffer */
@@ -453,6 +547,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             } else {
                 wl_buffer_send_release(surf->current_buffer);
             }
+            surf->current_buf_released = true;
         }
         detach_current_buffer(surf);
         /* Clear non-owned (DMA-BUF) texture pointer immediately before upload/import (WS3) */
@@ -461,6 +556,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
 
         surf->current_buffer = next_buf;
+        surf->current_buf_released = false;
         if (next_buf) {
             wl_resource_add_destroy_listener(next_buf, &surf->current_buf_destroy);
             surf->has_buffer = true;
@@ -491,51 +587,27 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     if (surf->current_buffer && surf->buffer_dirty) {
         struct wl_shm_buffer *shm = wl_shm_buffer_get(surf->current_buffer);
         if (shm) {
-            wl_shm_buffer_begin_access(shm);
-            int32_t w = wl_shm_buffer_get_width(shm);
-            int32_t h = wl_shm_buffer_get_height(shm);
-            int32_t stride = wl_shm_buffer_get_stride(shm);
-            uint32_t fmt = wl_shm_buffer_get_format(shm);
-            void *data = wl_shm_buffer_get_data(shm);
-
-            bool valid_fmt = (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888);
-            bool valid_dim = (w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM &&
-                              h <= SWM_MAX_BUFFER_DIM && stride > 0 &&
-                              (uint64_t)stride >= (uint64_t)w * (uint64_t)4);
-
-            if (valid_fmt && valid_dim && data) {
-                surf->width = w;
-                surf->height = h;
-                surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
-                surf->is_y_inverted = false;
-
-                if (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE) {
-                    swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
-                } else if (s->vk) {
-                    int32_t dx = 0, dy = 0, dw = w, dh = h;
-                    bool full = dmg_full || !dmg_has_rect;
-                    if (!full) {
-                        if (dmg_x1 < 0) dmg_x1 = 0;
-                        if (dmg_y1 < 0) dmg_y1 = 0;
-                        if (dmg_x2 > w) dmg_x2 = w;
-                        if (dmg_y2 > h) dmg_y2 = h;
-                        if (dmg_x2 > dmg_x1 && dmg_y2 > dmg_y1) {
-                            dx = dmg_x1;
-                            dy = dmg_y1;
-                            dw = dmg_x2 - dmg_x1;
-                            dh = dmg_y2 - dmg_y1;
-                        } else {
-                            full = true;
-                        }
-                    }
-                    swm_vk_upload_shm(s->vk, surf, data, (uint32_t)w, (uint32_t)h,
-                                      (uint32_t)stride, fmt, dx, dy, dw, dh, full);
+            bool is_cursor = (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE);
+            bool deferred = !is_cursor &&
+                            ((s->backend && s->backend->present_deferred) ||
+                             (surf->view && surf->view->mapped && !was_visible));
+            if (deferred) {
+                /* Record dimensions without staging into Vulkan while display is off / surface hidden */
+                int32_t w = wl_shm_buffer_get_width(shm);
+                int32_t h = wl_shm_buffer_get_height(shm);
+                int32_t stride = wl_shm_buffer_get_stride(shm);
+                uint32_t fmt = wl_shm_buffer_get_format(shm);
+                if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
+                    w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
+                    stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL) {
+                    surf->width = w;
+                    surf->height = h;
+                    surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
+                    surf->is_y_inverted = false;
                 }
-            }
-            wl_shm_buffer_end_access(shm);
-            /* SHM was copied into GPU staging memory; safe to release immediately */
-            if (surf->current_buffer) {
-                wl_buffer_send_release(surf->current_buffer);
+            } else {
+                surface_upload_shm_now(s, surf, dmg_x1, dmg_y1, dmg_x2, dmg_y2,
+                                       dmg_has_rect, dmg_full);
             }
         } else if (swm_buffer_is_dmabuf(surf->current_buffer)) {
             struct swm_dmabuf *dma = swm_dmabuf_from_resource(surf->current_buffer);
@@ -549,8 +621,10 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                     swm_vk_import_dmabuf(s->vk, surf, dma);
                 }
             }
+            surf->buffer_dirty = false;
+        } else {
+            surf->buffer_dirty = false;
         }
-        surf->buffer_dirty = false;
     }
 
     /* Latch pending subsurface positions for self and direct children */
@@ -652,7 +726,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
     }
 
-    if (visual_change) {
+    bool now_visible = surface_is_visible(s, surf);
+    if (visual_change && (was_visible || now_visible)) {
         swm_schedule_redraw(s);
     } else if (had_frame_cbs || !wl_list_empty(&surf->frame_cbs)) {
         swm_schedule_frame_done_only(s);
@@ -839,10 +914,12 @@ static void keyboard_resource_destroy(struct wl_resource *res) {
 /* Helper to find server from seat client */
 static struct swm_server *g_server_ref = NULL;
 
+static struct wl_resource *active_kb_surface_res(struct swm_server *s);
+
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
                                uint32_t serial, struct wl_resource *surface,
                                int32_t hotspot_x, int32_t hotspot_y) {
-    (void)res; (void)serial;
+    (void)serial;
     struct swm_server *s = g_server_ref;
     if (!s || !swm_seat_client_has_pointer_focus(s, client)) return;
     if (!surface) {
@@ -850,6 +927,12 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
         return;
     }
     struct swm_surface *surf = wl_resource_get_user_data(surface);
+    if (!surf) return;
+    if (swm_surface_has_role(surf)) {
+        wl_resource_post_error(res, WL_POINTER_ERROR_ROLE,
+                               "wl_surface already has a role");
+        return;
+    }
     swm_cursor_set_surface(s, surf, hotspot_x, hotspot_y);
 }
 
@@ -904,14 +987,7 @@ static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource 
         wl_keyboard_send_repeat_info(kbd, 35, 250);
     }
     /* If this client owns the currently focused surface, deliver enter immediately */
-    struct wl_resource *foc_res = NULL;
-    if (s) {
-        if (s->layer_kb_focus && s->layer_kb_focus->surface) {
-            foc_res = s->layer_kb_focus->surface->resource;
-        } else if (s->keyboard_focus && s->keyboard_focus->surface) {
-            foc_res = s->keyboard_focus->surface->resource;
-        }
-    }
+    struct wl_resource *foc_res = s ? active_kb_surface_res(s) : NULL;
     if (foc_res && wl_resource_get_client(foc_res) == client) {
         struct wl_array keys;
         wl_array_init(&keys);
@@ -1025,6 +1101,14 @@ static void send_kb_leave_surface(struct swm_server *s, struct wl_resource *surf
                 wl_keyboard_send_leave(kbd, serial, surf_res);
             }
         }
+    }
+}
+
+void swm_seat_leave_lock_surface(struct swm_server *s) {
+    if (!s || !s->session_lock_active) return;
+    struct swm_surface *ls = swm_lock_active_surface(s);
+    if (ls && ls->resource) {
+        send_kb_leave_surface(s, ls->resource);
     }
 }
 
@@ -1162,6 +1246,12 @@ static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
     return NULL;
 }
 
+bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *client) {
+    if (!s || !client) return false;
+    struct wl_resource *res = active_kb_surface_res(s);
+    return res && wl_resource_get_client(res) == client;
+}
+
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client) {
     if (!s || !client) return false;
     struct wl_resource *res = active_ptr_surface_res(s);
@@ -1297,17 +1387,6 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         }
         return;
     }
-    if (s->layout.overview_active) {
-        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-            if (s->pointer_focus) {
-                swm_layout_focus_view(&s->layout, s->pointer_focus);
-                swm_seat_set_keyboard_focus(s, s->pointer_focus);
-            }
-            swm_layout_set_overview(&s->layout, false);
-            swm_schedule_redraw(s);
-        }
-        return;
-    }
     if (s->session_lock_active) {
         struct wl_resource *ptr_res = active_ptr_surface_res(s);
         if (ptr_res) {
@@ -1326,6 +1405,21 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
         }
         return;
     }
+    if (s->layout.overview_active) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            if (s->pointer_focus) {
+                struct swm_workspace *prev_ws = s->layout.active_ws;
+                swm_layout_focus_view(&s->layout, s->pointer_focus);
+                if (s->layout.active_ws != prev_ws) {
+                    swm_configure_all_views(s);
+                }
+                swm_seat_set_keyboard_focus(s, s->pointer_focus);
+            }
+            swm_layout_set_overview(&s->layout, false);
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         if (!s->popup_ptr_focus && !wl_list_empty(&s->popups)) {
             swm_popups_dismiss_all(s);
@@ -1340,7 +1434,11 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
             if (s->layer_kb_focus && s->layer_kb_focus->kb_interactivity != 1) {
                 swm_seat_set_layer_keyboard_focus(s, NULL);
             }
+            struct swm_workspace *prev_ws = s->layout.active_ws;
             swm_layout_focus_view(&s->layout, s->pointer_focus);
+            if (s->layout.active_ws != prev_ws) {
+                swm_configure_all_views(s);
+            }
             swm_seat_set_keyboard_focus(s, s->pointer_focus);
         }
     }

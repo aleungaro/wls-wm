@@ -55,6 +55,11 @@ void swm_configure_all_views(struct swm_server *s) {
 }
 
 void swm_execute_action(struct swm_server *s, enum swm_action_type action, const char *arg) {
+    if (s->session_lock_active &&
+        action != SWM_ACT_OUTPUT_OFF &&
+        action != SWM_ACT_OUTPUT_ON) {
+        return;
+    }
     switch (action) {
     case SWM_ACT_SPAWN:
         fprintf(stderr, "[scrollwm] spawn: %s\n", arg ? arg : "");
@@ -316,7 +321,14 @@ static enum swm_edge_zone detect_edge_zone(const struct swm_layout *l, double x,
 }
 
 static void update_hot_edge(struct swm_server *s, double x, double y) {
-    if (!s->edge_timer || s->config.edge_bind_count == 0) return;
+    if (!s->edge_timer || s->config.edge_bind_count == 0 || s->session_lock_active) {
+        if (s->edge_timer && s->active_edge != SWM_EDGE_NONE) {
+            s->active_edge = SWM_EDGE_NONE;
+            s->edge_fired = false;
+            wl_event_source_timer_update(s->edge_timer, 0);
+        }
+        return;
+    }
 
     enum swm_edge_zone z = detect_edge_zone(&s->layout, x, y);
     if (z == s->active_edge) {
@@ -512,7 +524,7 @@ static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
     double val = wl_fixed_to_double(value);
     bool mod_held = s->config.mod_mask != 0 &&
                     ((nb->mods & s->config.mod_mask) == s->config.mod_mask);
-    if (mod_held || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+    if (!s->session_lock_active && (mod_held || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL)) {
         /* Mod+Wheel or horizontal touchpad scroll pans the strip */
         swm_layout_scroll_delta(&s->layout, val * 6.0);
         swm_schedule_redraw(s);

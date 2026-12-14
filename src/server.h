@@ -116,6 +116,7 @@ struct swm_surface {
     bool is_y_inverted;
     bool sent_output_enter;
     bool buffer_dirty;
+    bool current_buf_released;
     uint64_t last_frame_done_ns;
     struct wl_list frame_cbs;
 
@@ -717,13 +718,16 @@ bool swm_wl_core_init(struct swm_server *s);
 void swm_wl_core_finish(struct swm_server *s);
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view);
 void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls);
+void swm_seat_leave_lock_surface(struct swm_server *s);
 void swm_seat_sync_lock_focus(struct swm_server *s, bool locked);
 void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
 void swm_seat_send_modifiers(struct swm_server *s);
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t button, uint32_t state);
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
+bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *client);
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client);
+void swm_surfaces_flush_deferred_shm(struct swm_server *s);
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
 
@@ -766,6 +770,7 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
 bool swm_protocols_ext_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
+int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms);
 bool swm_idle_is_inhibited(const struct swm_server *s);
 void swm_lock_surface_commit(struct swm_lock_surface *ls);
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);

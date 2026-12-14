@@ -520,11 +520,27 @@ void swm_cursor_hide(struct swm_server *s) {
     notify_cursor_changed(s);
 }
 
+static void cursor_compute_phys_hotspot(struct swm_server *s, int32_t buffer_scale, int mul) {
+    int64_t hx = (int64_t)s->cursor_hotspot_x * (int64_t)buffer_scale * (int64_t)mul;
+    int64_t hy = (int64_t)s->cursor_hotspot_y * (int64_t)buffer_scale * (int64_t)mul;
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx >= SWM_CURSOR_SIZE) hx = SWM_CURSOR_SIZE - 1;
+    if (hy >= SWM_CURSOR_SIZE) hy = SWM_CURSOR_SIZE - 1;
+    s->cursor_phys_hot_x = (int32_t)hx;
+    s->cursor_phys_hot_y = (int32_t)hy;
+}
+
 void swm_cursor_upload_shm(struct swm_server *s, const void *data,
                            int32_t width, int32_t height, int32_t stride,
                            uint32_t shm_format, int32_t buffer_scale) {
-    if (!s || !data || width <= 0 || height <= 0 || stride < width * 4) return;
+    if (!s || !data || width <= 0 || height <= 0 ||
+        width > SWM_MAX_BUFFER_DIM || height > SWM_MAX_BUFFER_DIM ||
+        stride <= 0 || (uint64_t)stride < (uint64_t)width * 4ULL) {
+        return;
+    }
     if (buffer_scale < 1) buffer_scale = 1;
+    if (buffer_scale > 16) buffer_scale = 16;
 
     double out_scale = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
     int mul = (int)llround(out_scale / (double)buffer_scale);
@@ -555,14 +571,7 @@ void swm_cursor_upload_shm(struct swm_server *s, const void *data,
         }
     }
 
-    int32_t hx = s->cursor_hotspot_x * buffer_scale * mul;
-    int32_t hy = s->cursor_hotspot_y * buffer_scale * mul;
-    if (hx < 0) hx = 0;
-    if (hy < 0) hy = 0;
-    if (hx >= SWM_CURSOR_SIZE) hx = SWM_CURSOR_SIZE - 1;
-    if (hy >= SWM_CURSOR_SIZE) hy = SWM_CURSOR_SIZE - 1;
-    s->cursor_phys_hot_x = hx;
-    s->cursor_phys_hot_y = hy;
+    cursor_compute_phys_hotspot(s, buffer_scale, mul);
 
     notify_cursor_changed(s);
 }
@@ -575,10 +584,31 @@ void swm_cursor_set_surface(struct swm_server *s, struct swm_surface *surf,
         return;
     }
 
+    if (s->cursor_mode == SWM_CURSOR_SURFACE &&
+        s->cursor_surface == surf &&
+        s->cursor_hotspot_x == hotspot_x &&
+        s->cursor_hotspot_y == hotspot_y) {
+        return;
+    }
+
+    bool same_surface = (s->cursor_mode == SWM_CURSOR_SURFACE && s->cursor_surface == surf);
     s->cursor_mode = SWM_CURSOR_SURFACE;
     s->cursor_surface = surf;
     s->cursor_hotspot_x = hotspot_x;
     s->cursor_hotspot_y = hotspot_y;
+
+    if (same_surface && surf->has_buffer) {
+        int32_t bscale = surf->buffer_scale;
+        if (bscale < 1) bscale = 1;
+        if (bscale > 16) bscale = 16;
+        double out_scale = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+        int mul = (int)llround(out_scale / (double)bscale);
+        if (mul < 1) mul = 1;
+        if (mul > 3) mul = 3;
+        cursor_compute_phys_hotspot(s, bscale, mul);
+        notify_cursor_changed(s);
+        return;
+    }
 
     /* If the client already committed an SHM buffer on this surface, apply it now */
     if (surf->current_buffer) {
@@ -591,7 +621,8 @@ void swm_cursor_set_surface(struct swm_server *s, struct swm_surface *surf,
             uint32_t fmt = wl_shm_buffer_get_format(shm);
             void *data = wl_shm_buffer_get_data(shm);
             if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
-                w > 0 && h > 0 && stride >= w * 4 && data) {
+                w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
+                stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
                 swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
             }
             wl_shm_buffer_end_access(shm);

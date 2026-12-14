@@ -195,6 +195,7 @@ struct swm_idle_notif {
     struct wl_event_source *timer;
     struct wl_list link;
     uint32_t timeout_ms;
+    uint64_t last_reset_ns;
     bool is_idled;
 };
 
@@ -204,12 +205,18 @@ static int idle_timer_ms(uint32_t timeout_ms) {
     return (int)timeout_ms;
 }
 
+int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms) {
+    int ms = idle_timer_ms(timeout_ms);
+    if (ms < 5000) ms = 5000;
+    return ms;
+}
+
 static int on_idle_timeout(void *data) {
     struct swm_idle_notif *n = data;
     if (!n || !n->resource) return 0;
     if (swm_idle_is_inhibited(n->server)) {
         if (n->timer) {
-            wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+            wl_event_source_timer_update(n->timer, swm_idle_inhibited_rearm_ms(n->timeout_ms));
         }
         return 0;
     }
@@ -274,6 +281,7 @@ static void idle_notifier_get_notif(struct wl_client *client, struct wl_resource
     n->server = s;
     n->resource = nr;
     n->timeout_ms = timeout;
+    n->last_reset_ns = swm_now_ns();
     n->timer = wl_event_loop_add_timer(s->loop, on_idle_timeout, n);
     if (!n->timer) {
         free(n);
@@ -304,14 +312,26 @@ static void bind_idle_notifier(struct wl_client *client, void *data,
 
 void swm_idle_notify_activity(struct swm_server *s) {
     if (!s || wl_list_empty(&s->idle_notifications)) return;
+    uint64_t now = swm_now_ns();
     struct swm_idle_notif *n;
     wl_list_for_each(n, &s->idle_notifications, link) {
-        if (n->is_idled && n->resource) {
+        bool was_idled = n->is_idled;
+        if (was_idled && n->resource) {
             n->is_idled = false;
             ext_idle_notification_v1_send_resumed(n->resource);
         }
         if (n->timer) {
-            wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+            uint64_t min_interval_ns = 1000000000ULL;
+            if (n->timeout_ms < 2000u) {
+                uint64_t half_ms = n->timeout_ms / 2u;
+                if (half_ms < 1u) half_ms = 1u;
+                min_interval_ns = half_ms * 1000000ULL;
+            }
+            if (was_idled || now < n->last_reset_ns ||
+                (now - n->last_reset_ns) >= min_interval_ns) {
+                n->last_reset_ns = now;
+                wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+            }
         }
     }
 }
@@ -406,6 +426,8 @@ static const struct ext_session_lock_surface_v1_interface lock_surf_impl = {
 
 static void lock_release_server(struct swm_server *s, struct wl_resource *lock_res) {
     if (!s || s->session_lock_res != lock_res) return;
+    /* Send wl_keyboard.leave to the lock surface before clearing session_lock_active */
+    swm_seat_leave_lock_surface(s);
     s->session_lock_active = false;
     s->session_lock_res = NULL;
     swm_seat_sync_lock_focus(s, false);
@@ -416,7 +438,11 @@ static void lock_release_server(struct swm_server *s, struct wl_resource *lock_r
 static void lock_resource_destroy(struct wl_resource *res) {
     struct swm_server *s = wl_resource_get_user_data(res);
     if (s && s->session_lock_res == res) {
-        lock_release_server(s, res);
+        /* Per ext-session-lock-v1: if the lock client crashes, disconnects, or calls
+         * invalid .destroy, remain locked (blank screen, input blocked). Only
+         * lock_unlock_and_destroy() may unlock the session. */
+        s->session_lock_res = NULL;
+        swm_schedule_redraw(s);
     }
 }
 
@@ -435,8 +461,19 @@ static void lock_get_lock_surface(struct wl_client *client, struct wl_resource *
                                     uint32_t id, struct wl_resource *surface_res,
                                     struct wl_resource *output_res) {
     struct swm_server *s = wl_resource_get_user_data(res);
-    struct swm_surface *surf = wl_resource_get_user_data(surface_res);
+    struct swm_surface *surf = surface_res ? wl_resource_get_user_data(surface_res) : NULL;
     (void)output_res;
+
+    if (!s || !s->session_lock_active || s->session_lock_res != res) {
+        /* Inert lock object (e.g. second client pipelining get_lock_surface before finished) */
+        struct wl_resource *lr = wl_resource_create(client, &ext_session_lock_surface_v1_interface, 1, id);
+        if (!lr) {
+            wl_client_post_no_memory(client);
+            return;
+        }
+        wl_resource_set_implementation(lr, &lock_surf_impl, NULL, NULL);
+        return;
+    }
 
     if (!surf || swm_surface_has_role(surf)) {
         wl_resource_post_error(res, EXT_SESSION_LOCK_V1_ERROR_ROLE,
@@ -509,6 +546,14 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
     s->show_hotkeys = false;
     s->drag_view = NULL;
     s->drag_mode = SWM_DRAG_NONE;
+    s->active_edge = SWM_EDGE_NONE;
+    s->edge_fired = false;
+    if (s->edge_timer) {
+        wl_event_source_timer_update(s->edge_timer, 0);
+    }
+    if (s->layout.overview_active) {
+        swm_layout_set_overview(&s->layout, false);
+    }
     swm_popups_dismiss_all(s);
     swm_seat_sync_lock_focus(s, true);
     swm_configure_all_views(s);
@@ -733,6 +778,7 @@ struct swm_activation_token {
     char token[33];
     uint64_t created_ns;
     bool committed;
+    bool valid;
     bool in_list;
 };
 
@@ -824,6 +870,9 @@ static void act_token_commit(struct wl_client *c, struct wl_resource *r) {
     }
 
     tok->committed = true;
+    tok->valid = !s->session_lock_active &&
+                 (swm_seat_client_has_keyboard_focus(s, c) ||
+                  swm_seat_client_has_pointer_focus(s, c));
     tok->created_ns = now;
     generate_token_hex(tok->token);
     wl_list_insert(&s->activation_tokens, &tok->link);
@@ -888,10 +937,14 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
     }
     if (!matched) return;
 
+    bool token_valid = matched->valid;
+
     /* Consume single-use token */
     wl_list_remove(&matched->link);
     matched->in_list = false;
     if (!matched->resource) free(matched);
+
+    if (!token_valid) return;
 
     struct swm_view *view = surf->view;
     if (!view || !view->mapped) return;

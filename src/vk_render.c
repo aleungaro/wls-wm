@@ -17,7 +17,7 @@
 #define MAX_FRAMES_IN_FLIGHT  2
 #define MAX_DESCRIPTORS       2048
 #define MAX_PENDING_UPLOADS   64
-#define INITIAL_STAGING_BYTES (16ULL * 1024ULL * 1024ULL)
+#define INITIAL_STAGING_BYTES (1ULL * 1024ULL * 1024ULL)
 
 struct swm_vk_shm_upload {
     VkImage dst_image;
@@ -1159,9 +1159,30 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm, int drm_fd) {
     vk->gfx_family = UINT32_MAX;
 
     for (uint32_t i = 0; i < dev_cnt; i++) {
-        if (is_drm &&
-            (!has_device_ext(devs[i], VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
-             !has_device_ext(devs[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME))) {
+        uint32_t ext_cnt = 0;
+        vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ext_cnt, NULL);
+        VkExtensionProperties *exts = ext_cnt > 0 ? calloc(ext_cnt, sizeof(*exts)) : NULL;
+        if (exts) {
+            vkEnumerateDeviceExtensionProperties(devs[i], NULL, &ext_cnt, exts);
+        }
+        bool has_ext_mem_fd = false;
+        bool has_ext_dmabuf = false;
+        bool has_drm_mod = false;
+        bool has_phys_drm = false;
+        for (uint32_t e = 0; exts && e < ext_cnt; e++) {
+            if (strcmp(exts[e].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) {
+                has_ext_mem_fd = true;
+            } else if (strcmp(exts[e].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) {
+                has_ext_dmabuf = true;
+            } else if (strcmp(exts[e].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) {
+                has_drm_mod = true;
+            } else if (strcmp(exts[e].extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0) {
+                has_phys_drm = true;
+            }
+        }
+        free(exts);
+
+        if (is_drm && (!has_ext_mem_fd || !has_ext_dmabuf)) {
             continue;
         }
         uint32_t qcnt = 0;
@@ -1185,14 +1206,7 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm, int drm_fd) {
         free(qprops);
         if (chosen_q == UINT32_MAX) continue;
 
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devs[i], &p);
-        int score = score_device_type(p.deviceType, prefer_dgpu);
-        if (has_device_ext(devs[i], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
-            score += 10;
-        }
-        if (has_drm_rdev &&
-            has_device_ext(devs[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+        if (has_drm_rdev && has_phys_drm) {
             VkPhysicalDeviceDrmPropertiesEXT drm_props = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
             };
@@ -1206,8 +1220,18 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm, int drm_fd) {
             bool match_render = drm_props.hasRender &&
                 drm_props.renderMajor == drm_major && drm_props.renderMinor == drm_minor;
             if (match_primary || match_render) {
-                score += 1000;
+                /* Exact match for the active KMS DRM node: short-circuit to avoid waking idle dGPUs */
+                vk->phys_dev = devs[i];
+                vk->gfx_family = chosen_q;
+                break;
             }
+        }
+
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        int score = score_device_type(p.deviceType, prefer_dgpu);
+        if (has_drm_mod) {
+            score += 10;
         }
         if (score > best_score) {
             best_score = score;
@@ -2306,7 +2330,9 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
     uint32_t fi = vk->frame_idx;
     prepare_frame_slot(vk);
 
-    if (s->cursor_dirty && vk->cursor_tex) {
+    bool need_sw_cursor = s->backend &&
+        (!s->backend->ops->has_hw_cursor || !s->backend->ops->has_hw_cursor(s->backend));
+    if (need_sw_cursor && s->cursor_dirty && vk->cursor_tex) {
         struct swm_surface tmp = { .vk_tex = vk->cursor_tex, .vk_tex_owned = true };
         swm_vk_upload_shm(vk, &tmp, s->cursor_pixels, SWM_CURSOR_SIZE, SWM_CURSOR_SIZE,
                           SWM_CURSOR_SIZE * 4, 0, 0, 0,

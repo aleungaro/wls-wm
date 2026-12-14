@@ -87,6 +87,7 @@ struct drm_backend {
     /* Hardware cursor plane (64x64 ARGB8888) */
     struct gbm_bo *cursor_bo;
     bool hw_cursor_ok;
+    bool cursor_pos_dirty;
 
     /* libinput (path backend + Linux inotify hotplug; zero libudev dep) */
     struct libinput *li;
@@ -95,6 +96,7 @@ struct drm_backend {
     int inotify_wd;
     struct wl_event_source *inotify_ev;
     uint32_t mods;
+    bool debug_input;
 
     /* Touchpad multi-finger swipe gesture state */
     int swipe_fingers;
@@ -145,7 +147,14 @@ static enum swm_edge_zone drm_detect_edge(const struct swm_layout *l, double x, 
 }
 
 static void drm_update_hot_edge(struct swm_server *s, double x, double y) {
-    if (!s->edge_timer || s->config.edge_bind_count == 0) return;
+    if (!s->edge_timer || s->config.edge_bind_count == 0 || s->session_lock_active) {
+        if (s->edge_timer && s->active_edge != SWM_EDGE_NONE) {
+            s->active_edge = SWM_EDGE_NONE;
+            s->edge_fired = false;
+            wl_event_source_timer_update(s->edge_timer, 0);
+        }
+        return;
+    }
 
     enum swm_edge_zone z = drm_detect_edge(&s->layout, x, y);
     if (z == s->active_edge) return;
@@ -422,7 +431,10 @@ static bool try_direct_scanout(struct drm_backend *drm) {
     int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
                               DRM_MODE_PAGE_FLIP_EVENT, drm);
     if (ret != 0) {
-        dma->drm_scanout_failed = true;
+        int err = (ret < 0 && ret != -1) ? -ret : errno;
+        if (err != EBUSY && err != EAGAIN) {
+            dma->drm_scanout_failed = true;
+        }
         return false;
     }
     pin_scanout_slot(&drm->scanout_pending, fs->surface->current_buffer, dma, fb_id);
@@ -639,7 +651,7 @@ static void handle_li_key(struct drm_backend *drm, struct libinput_event_keyboar
 
     swm_seat_send_modifiers(s);
 
-    if (getenv("SWM_DEBUG_INPUT") != NULL) {
+    if (drm->debug_input && !s->session_lock_active) {
         char kname[64] = { 0 };
         xkb_keysym_get_name(sym, kname, sizeof(kname));
         fprintf(stderr, "[drm-key] evdev=%u pressed=%d sym=0x%x(%s) mods=0x%x cfg_mod=0x%x\n",
@@ -675,7 +687,7 @@ static void handle_li_motion(struct drm_backend *drm, double nx, double ny, uint
     drm_update_hot_edge(s, nx, ny);
     swm_seat_pointer_motion(s, time_ms, nx, ny);
     if (drm->hw_cursor_ok) {
-        update_hw_cursor_pos(drm);
+        drm->cursor_pos_dirty = true;
     } else {
         swm_schedule_redraw(s);
     }
@@ -730,6 +742,20 @@ static void handle_li_button(struct drm_backend *drm, struct libinput_event_poin
 static void handle_li_axis(struct drm_backend *drm, struct libinput_event_pointer *pev) {
     struct swm_server *s = drm->base.server;
     uint32_t time_ms = libinput_event_pointer_get_time(pev);
+
+    if (s->session_lock_active) {
+        if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
+            double dx = libinput_event_pointer_get_scroll_value(
+                pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
+            swm_seat_pointer_axis(s, time_ms, 1u /* horizontal */, dx);
+        }
+        if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
+            double dy = libinput_event_pointer_get_scroll_value(
+                pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+            swm_seat_pointer_axis(s, time_ms, 0u /* vertical */, dy);
+        }
+        return;
+    }
 
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
         double dx = libinput_event_pointer_get_scroll_value(
@@ -875,6 +901,10 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
             break;
         }
         libinput_event_destroy(ev);
+    }
+    if (drm->cursor_pos_dirty) {
+        drm->cursor_pos_dirty = false;
+        update_hw_cursor_pos(drm);
     }
     return 0;
 }
@@ -1287,6 +1317,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->drm_fd = -1;
     drm->drm_dev_id = -1;
     drm->inotify_fd = -1;
+    drm->debug_input = getenv("SWM_DEBUG_INPUT") != NULL;
     init_scanout_slot(&drm->scanout_active);
     init_scanout_slot(&drm->scanout_pending);
     for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {

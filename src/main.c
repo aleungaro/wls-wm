@@ -8,17 +8,18 @@
 
 static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg) {
     if (strcmp(act, "focus-workspace") == 0) {
-        if (!arg) return false;
+        if (s->session_lock_active || !arg) return false;
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
         if (end == arg || idx < 0 || idx > 64) return false;
         if (!swm_layout_focus_workspace(&s->layout, (int)idx)) return false;
+        swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         return true;
     }
     if (strcmp(act, "focus-column") == 0) {
-        if (!arg) return false;
+        if (s->session_lock_active || !arg) return false;
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
         if (end == arg || idx < 0 || idx > 256) return false;
@@ -66,7 +67,8 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
 
 static int on_edge_timer(void *data) {
     struct swm_server *s = data;
-    if (!s->running || s->show_hotkeys || s->active_edge == SWM_EDGE_NONE || s->edge_fired) {
+    if (!s->running || s->session_lock_active || s->show_hotkeys ||
+        s->active_edge == SWM_EDGE_NONE || s->edge_fired) {
         return 0;
     }
     const struct swm_edge_bind *eb = swm_config_match_edge(&s->config, s->active_edge);
@@ -130,6 +132,9 @@ static void render_and_pace(struct swm_server *s) {
         }
         if (s->backend && s->backend->ops->prepare_frame) {
             s->backend->ops->prepare_frame(s->backend);
+        }
+        if (!s->backend || !s->backend->present_deferred) {
+            swm_surfaces_flush_deferred_shm(s);
         }
         bool presented = true;
         if (s->backend && s->backend->ops->present_frame) {

@@ -31,7 +31,7 @@ struct swm_data_device {
 };
 
 static bool client_has_seat_focus(const struct swm_server *s, const struct wl_client *client) {
-    if (!s || !client) return false;
+    if (!s || !client || s->session_lock_active) return false;
     if (s->layer_kb_focus && s->layer_kb_focus->surface && s->layer_kb_focus->surface->resource) {
         return wl_resource_get_client(s->layer_kb_focus->surface->resource) == client;
     }
@@ -355,9 +355,9 @@ static void ps_offer_resource_destroy(struct wl_resource *res) {
 
 static void ps_offer_receive(struct wl_client *client, struct wl_resource *res,
                              const char *mime_type, int32_t fd) {
-    (void)client;
     struct swm_primary_offer *off = wl_resource_get_user_data(res);
-    if (!off || !off->source || !off->source->resource || !mime_type) {
+    if (!off || !off->source || !off->source->resource || !off->source->server ||
+        !mime_type || !client_has_seat_focus(off->source->server, client)) {
         close(fd);
         return;
     }
@@ -442,7 +442,8 @@ static void ps_source_resource_destroy(struct wl_resource *res) {
 static void ps_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime_type) {
     (void)c;
     struct swm_primary_source *src = wl_resource_get_user_data(r);
-    if (!src || !mime_type || src->mime_count >= SWM_MAX_MIMES) return;
+    if (!src || !mime_type || mime_type[0] == '\0' || src->mime_count >= SWM_MAX_MIMES) return;
+    if (strlen(mime_type) > SWM_MAX_MIME_LEN) return;
     for (int i = 0; i < src->mime_count; i++) {
         if (strcmp(src->mimes[i], mime_type) == 0) return;
     }
