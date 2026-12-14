@@ -1,5 +1,5 @@
 pkgbase = wls-wm
-	pkgdesc = Minimal, low-dependency, scrollable-tiling Wayland compositor in C11 + Vulkan
+	pkgdesc = Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor
 	pkgver = 0.12.0
 	pkgrel = 1
 	url = https://github.com/aleungaro/wls-wm
@@ -20,8 +20,8 @@ pkgbase = wls-wm
 	depends = mesa
 	depends = seatd
 	depends = libinput
-	optdepends = wls-topbar: companion macOS-inspired Wayland top bar
-	optdepends = wls-term: default native Wayland terminal emulator
+	optdepends = wls-topbar: Wayland Simple Topbar (macOS-inspired Wayland top bar)
+	optdepends = wls-term: Wayland Simple Terminal (default native Wayland terminal)
 	optdepends = swaylock: screen locker via ext-session-lock-v1
 	optdepends = swayidle: idle daemon via ext-idle-notify-v1
 	optdepends = grim: screenshot utility via wlr-screencopy-v1

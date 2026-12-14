@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=wls-wm
-Comment=Minimal scrollable-tiling Wayland compositor
+Comment=Wayland Simple Window Manager (minimal scrollable-tiling Wayland compositor)
 Exec=wls-wm
 Type=Application
 DesktopNames=wls-wm

@@ -2,7 +2,7 @@
 pkgname=wls-wm
 pkgver=0.12.0
 pkgrel=1
-pkgdesc='Minimal, low-dependency, scrollable-tiling Wayland compositor in C11 + Vulkan'
+pkgdesc='Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor'
 arch=('x86_64' 'aarch64')
 url='https://github.com/aleungaro/wls-wm'
 license=('MIT')
@@ -25,8 +25,8 @@ makedepends=(
   'vulkan-headers'
 )
 optdepends=(
-  'wls-topbar: companion macOS-inspired Wayland top bar'
-  'wls-term: default native Wayland terminal emulator'
+  'wls-topbar: Wayland Simple Topbar (macOS-inspired Wayland top bar)'
+  'wls-term: Wayland Simple Terminal (default native Wayland terminal)'
   'swaylock: screen locker via ext-session-lock-v1'
   'swayidle: idle daemon via ext-idle-notify-v1'
   'grim: screenshot utility via wlr-screencopy-v1'

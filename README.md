@@ -1,8 +1,8 @@
-# wls-wm
+# wls-wm — Wayland Simple Window Manager
 
-A minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.12.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.12.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
-Pairs natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (a lean macOS-inspired top bar) and [wls-term](https://github.com/aleungaro/wls-term) (default native Wayland terminal).
+Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
 ## Key Features
 
