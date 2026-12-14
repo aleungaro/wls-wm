@@ -15,6 +15,8 @@ struct swm_data_source {
     struct wl_resource *resource;
     char *mimes[SWM_MAX_MIMES];
     int mime_count;
+    uint32_t dnd_actions;
+    bool actions_set;
     struct wl_list offers; /* struct swm_data_offer */
 };
 
@@ -22,6 +24,11 @@ struct swm_data_offer {
     struct swm_data_source *source;
     struct wl_resource *resource;
     struct wl_list link; /* source->offers */
+    bool is_dnd;
+    bool finished;
+    bool action_sent;
+    uint32_t dnd_actions;
+    uint32_t preferred_action;
 };
 
 struct swm_data_device {
@@ -41,26 +48,107 @@ static bool client_has_seat_focus(const struct swm_server *s, const struct wl_cl
     return false;
 }
 
+/* ---------- DnD Helpers ---------- */
+
+#define SWM_DND_VALID_ACTIONS \
+    (WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | \
+     WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE | \
+     WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK)
+
+bool swm_dnd_is_active(const struct swm_server *s) {
+    return s && (s->dnd_source != NULL || s->dnd_origin != NULL);
+}
+
+uint32_t swm_dnd_choose_action(uint32_t src_actions, uint32_t dst_actions,
+                               uint32_t dst_preferred) {
+    uint32_t avail = src_actions & dst_actions & SWM_DND_VALID_ACTIONS;
+    if (avail == 0) return WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    if (dst_preferred != 0 && (dst_preferred & (dst_preferred - 1u)) == 0 &&
+        (avail & dst_preferred)) {
+        return dst_preferred;
+    }
+    if (avail & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) {
+        return WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    }
+    if (avail & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) {
+        return WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+    }
+    if (avail & WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK) {
+        return WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
+    }
+    return WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+}
+
+static void send_dnd_leave_to_client(struct swm_server *s, struct wl_client *client) {
+    if (!s || !client) return;
+    struct swm_data_device *dd;
+    wl_list_for_each(dd, &s->data_devices, link) {
+        if (dd->resource && wl_resource_get_client(dd->resource) == client) {
+            wl_data_device_send_leave(dd->resource);
+        }
+    }
+}
+
+static struct swm_data_device *find_data_device_for_client(struct swm_server *s,
+                                                           struct wl_client *client) {
+    if (!s || !client) return NULL;
+    struct swm_data_device *dd;
+    wl_list_for_each(dd, &s->data_devices, link) {
+        if (dd->resource && wl_resource_get_client(dd->resource) == client) {
+            return dd;
+        }
+    }
+    return NULL;
+}
+
+static void dnd_clear_state(struct swm_server *s) {
+    if (!s) return;
+    s->dnd_source = NULL;
+    s->dnd_origin = NULL;
+    s->dnd_icon = NULL;
+    s->dnd_focus_surface = NULL;
+    s->dnd_offer = NULL;
+    s->dnd_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    s->dnd_accepted = false;
+}
+
 /* ---------- wl_data_offer ---------- */
 
 static void offer_resource_destroy(struct wl_resource *res) {
     struct swm_data_offer *offer = wl_resource_get_user_data(res);
     if (!offer) return;
+    if (offer->source && offer->source->server &&
+        offer->source->server->dnd_offer == offer) {
+        offer->source->server->dnd_offer = NULL;
+    }
     wl_list_remove(&offer->link);
     free(offer);
 }
 
 static void offer_accept(struct wl_client *c, struct wl_resource *r,
                          uint32_t serial, const char *mime) {
-    (void)c; (void)r; (void)serial; (void)mime;
+    (void)c; (void)serial;
+    struct swm_data_offer *offer = wl_resource_get_user_data(r);
+    if (!offer || !offer->is_dnd || !offer->source || !offer->source->server) return;
+    struct swm_server *s = offer->source->server;
+    if (s->dnd_offer != offer) return;
+    s->dnd_accepted = (mime != NULL);
+    if (offer->source->resource) {
+        wl_data_source_send_target(offer->source->resource, mime);
+    }
 }
 
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
     struct swm_data_offer *offer = wl_resource_get_user_data(r);
-    if (offer && offer->source && offer->source->resource && offer->source->server && mime &&
-        client_has_seat_focus(offer->source->server, c)) {
-        wl_data_source_send_send(offer->source->resource, mime, fd);
+    if (offer && offer->source && offer->source->resource && offer->source->server && mime) {
+        struct swm_server *s = offer->source->server;
+        bool allowed = offer->is_dnd
+            ? (!s->session_lock_active)
+            : client_has_seat_focus(s, c);
+        if (allowed) {
+            wl_data_source_send_send(offer->source->resource, mime, fd);
+        }
     }
     /* Wayland duplicated the fd when transmitting; compositor must close its copy */
     close(fd);
@@ -72,12 +160,58 @@ static void offer_destroy(struct wl_client *c, struct wl_resource *r) {
 }
 
 static void offer_finish(struct wl_client *c, struct wl_resource *r) {
-    (void)c; (void)r;
+    (void)c;
+    struct swm_data_offer *offer = wl_resource_get_user_data(r);
+    if (!offer || !offer->is_dnd) {
+        wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_FINISH,
+                               "finish called on non-DnD offer");
+        return;
+    }
+    if (offer->finished) return;
+    offer->finished = true;
+    if (offer->source) {
+        if (offer->source->resource && wl_resource_get_version(offer->source->resource) >= 3) {
+            wl_data_source_send_dnd_finished(offer->source->resource);
+        }
+        if (offer->source->server && offer->source->server->dnd_offer == offer) {
+            offer->source->server->dnd_offer = NULL;
+        }
+    }
 }
 
 static void offer_set_actions(struct wl_client *c, struct wl_resource *r,
                               uint32_t dnd_actions, uint32_t preferred_action) {
-    (void)c; (void)r; (void)dnd_actions; (void)preferred_action;
+    (void)c;
+    if (dnd_actions & ~SWM_DND_VALID_ACTIONS) {
+        wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK,
+                               "invalid dnd action mask");
+        return;
+    }
+    if ((preferred_action & ~SWM_DND_VALID_ACTIONS) ||
+        (preferred_action != 0 && (preferred_action & (preferred_action - 1u)) != 0)) {
+        wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_ACTION,
+                               "invalid preferred dnd action");
+        return;
+    }
+    struct swm_data_offer *offer = wl_resource_get_user_data(r);
+    if (!offer || !offer->is_dnd || !offer->source || !offer->source->server) return;
+    struct swm_server *s = offer->source->server;
+    if (s->dnd_offer != offer) return;
+
+    offer->dnd_actions = dnd_actions;
+    offer->preferred_action = preferred_action;
+    uint32_t chosen = swm_dnd_choose_action(offer->source->dnd_actions,
+                                            dnd_actions, preferred_action);
+    if (chosen != s->dnd_action || !offer->action_sent) {
+        s->dnd_action = chosen;
+        offer->action_sent = true;
+        if (wl_resource_get_version(r) >= 3) {
+            wl_data_offer_send_action(r, chosen);
+        }
+        if (offer->source->resource && wl_resource_get_version(offer->source->resource) >= 3) {
+            wl_data_source_send_action(offer->source->resource, chosen);
+        }
+    }
 }
 
 static const struct wl_data_offer_interface data_offer_impl = {
@@ -137,15 +271,27 @@ static void source_resource_destroy(struct wl_resource *res) {
     struct swm_data_source *src = wl_resource_get_user_data(res);
     if (!src) return;
 
+    struct swm_server *s = src->server;
+    if (s && s->dnd_source == src) {
+        s->dnd_source = NULL;
+        if (s->dnd_focus_surface && s->dnd_focus_surface->resource) {
+            send_dnd_leave_to_client(s, wl_resource_get_client(s->dnd_focus_surface->resource));
+        }
+        dnd_clear_state(s);
+        swm_schedule_redraw(s);
+    }
+
     /* Detach every outstanding wl_data_offer so none hold a dangling source pointer */
     struct swm_data_offer *offer, *tmp;
     wl_list_for_each_safe(offer, tmp, &src->offers, link) {
+        if (s && s->dnd_offer == offer) {
+            s->dnd_offer = NULL;
+        }
         offer->source = NULL;
         wl_list_remove(&offer->link);
         wl_list_init(&offer->link);
     }
 
-    struct swm_server *s = src->server;
     if (s && s->selection_source == src) {
         s->selection_source = NULL;
         struct wl_resource *kb_res = NULL;
@@ -187,7 +333,21 @@ static void source_destroy(struct wl_client *c, struct wl_resource *r) {
 }
 
 static void source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t actions) {
-    (void)c; (void)r; (void)actions;
+    (void)c;
+    if (actions & ~SWM_DND_VALID_ACTIONS) {
+        wl_resource_post_error(r, WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK,
+                               "invalid source dnd action mask");
+        return;
+    }
+    struct swm_data_source *src = wl_resource_get_user_data(r);
+    if (!src) return;
+    if (src->actions_set) {
+        wl_resource_post_error(r, WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK,
+                               "source dnd actions already set");
+        return;
+    }
+    src->dnd_actions = actions;
+    src->actions_set = true;
 }
 
 static const struct wl_data_source_interface data_source_impl = {
@@ -205,12 +365,203 @@ static void device_resource_destroy(struct wl_resource *res) {
     free(dd);
 }
 
+void swm_dnd_cancel(struct swm_server *s) {
+    if (!swm_dnd_is_active(s)) return;
+    struct swm_surface *focus = s->dnd_focus_surface;
+    struct swm_data_source *src = s->dnd_source;
+    dnd_clear_state(s);
+
+    if (focus && focus->resource) {
+        send_dnd_leave_to_client(s, wl_resource_get_client(focus->resource));
+    }
+    if (src && src->resource) {
+        wl_data_source_send_cancelled(src->resource);
+    }
+    swm_schedule_redraw(s);
+}
+
+void swm_dnd_on_surface_destroy(struct swm_server *s, struct swm_surface *surf) {
+    if (!s || !surf) return;
+    if (s->dnd_icon == surf) {
+        s->dnd_icon = NULL;
+        swm_schedule_redraw(s);
+    }
+    if (s->dnd_focus_surface == surf) {
+        s->dnd_focus_surface = NULL;
+        s->dnd_offer = NULL;
+        s->dnd_accepted = false;
+        s->dnd_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+        if (s->dnd_source && s->dnd_source->resource) {
+            wl_data_source_send_target(s->dnd_source->resource, NULL);
+            if (wl_resource_get_version(s->dnd_source->resource) >= 3) {
+                wl_data_source_send_action(s->dnd_source->resource,
+                                           WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+            }
+        }
+    }
+    if (s->dnd_origin == surf) {
+        swm_dnd_cancel(s);
+    }
+}
+
+void swm_dnd_motion(struct swm_server *s, uint32_t time_ms, double x, double y) {
+    if (!swm_dnd_is_active(s)) return;
+    if (s->session_lock_active) {
+        swm_dnd_cancel(s);
+        return;
+    }
+
+    double sx = 0.0, sy = 0.0;
+    struct swm_surface *target = swm_seat_surface_at(s, x, y, &sx, &sy);
+
+    if (target != s->dnd_focus_surface) {
+        if (s->dnd_focus_surface && s->dnd_focus_surface->resource) {
+            send_dnd_leave_to_client(s, wl_resource_get_client(s->dnd_focus_surface->resource));
+        }
+        s->dnd_focus_surface = target;
+        s->dnd_offer = NULL;
+        s->dnd_accepted = false;
+        s->dnd_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+        if (s->dnd_source && s->dnd_source->resource) {
+            wl_data_source_send_target(s->dnd_source->resource, NULL);
+            if (wl_resource_get_version(s->dnd_source->resource) >= 3) {
+                wl_data_source_send_action(s->dnd_source->resource,
+                                           WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+            }
+        }
+
+        if (target && target->resource) {
+            struct wl_client *tc = wl_resource_get_client(target->resource);
+            struct swm_data_device *dd = find_data_device_for_client(s, tc);
+            if (dd && dd->resource) {
+                struct wl_resource *offer_res = NULL;
+                if (s->dnd_source) {
+                    int ver = wl_resource_get_version(dd->resource);
+                    offer_res = wl_resource_create(tc, &wl_data_offer_interface, ver, 0);
+                    if (offer_res) {
+                        struct swm_data_offer *offer = calloc(1, sizeof(*offer));
+                        if (offer) {
+                            offer->source = s->dnd_source;
+                            offer->resource = offer_res;
+                            offer->is_dnd = true;
+                            wl_list_insert(&s->dnd_source->offers, &offer->link);
+                            wl_resource_set_implementation(offer_res, &data_offer_impl,
+                                                           offer, offer_resource_destroy);
+                            wl_data_device_send_data_offer(dd->resource, offer_res);
+                            for (int i = 0; i < s->dnd_source->mime_count; i++) {
+                                wl_data_offer_send_offer(offer_res, s->dnd_source->mimes[i]);
+                            }
+                            if (ver >= 3) {
+                                wl_data_offer_send_source_actions(offer_res,
+                                                                  s->dnd_source->dnd_actions);
+                            }
+                            s->dnd_offer = offer;
+                        } else {
+                            wl_resource_destroy(offer_res);
+                            offer_res = NULL;
+                        }
+                    }
+                }
+                uint32_t serial = wl_display_next_serial(s->display);
+                wl_data_device_send_enter(dd->resource, serial, target->resource,
+                                          wl_fixed_from_double(sx), wl_fixed_from_double(sy),
+                                          offer_res);
+            }
+        }
+        return;
+    }
+
+    if (target && target->resource) {
+        struct wl_client *tc = wl_resource_get_client(target->resource);
+        struct swm_data_device *dd = find_data_device_for_client(s, tc);
+        if (dd && dd->resource) {
+            wl_data_device_send_motion(dd->resource, time_ms,
+                                       wl_fixed_from_double(sx), wl_fixed_from_double(sy));
+        }
+    }
+}
+
+void swm_dnd_drop(struct swm_server *s) {
+    if (!swm_dnd_is_active(s)) return;
+    if (s->session_lock_active) {
+        swm_dnd_cancel(s);
+        return;
+    }
+
+    struct swm_surface *focus = s->dnd_focus_surface;
+    struct swm_data_source *src = s->dnd_source;
+    bool accepted = s->dnd_accepted;
+    if (src && src->actions_set && s->dnd_action == WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE) {
+        accepted = false;
+    }
+
+    if (focus && focus->resource && (accepted || !src)) {
+        struct wl_client *tc = wl_resource_get_client(focus->resource);
+        struct swm_data_device *dd = find_data_device_for_client(s, tc);
+        dnd_clear_state(s);
+        if (dd && dd->resource) {
+            wl_data_device_send_drop(dd->resource);
+        }
+        if (src && src->resource && wl_resource_get_version(src->resource) >= 3) {
+            wl_data_source_send_dnd_drop_performed(src->resource);
+        }
+        swm_schedule_redraw(s);
+    } else {
+        swm_dnd_cancel(s);
+    }
+}
+
 static void device_start_drag(struct wl_client *c, struct wl_resource *r,
                               struct wl_resource *source, struct wl_resource *origin,
                               struct wl_resource *icon, uint32_t serial) {
-    (void)c; (void)r; (void)source; (void)origin; (void)icon; (void)serial;
-    if (source) {
-        wl_data_source_send_cancelled(source);
+    (void)serial;
+    struct swm_data_device *dd = wl_resource_get_user_data(r);
+    if (!dd || !dd->server) {
+        if (source) wl_data_source_send_cancelled(source);
+        return;
+    }
+    struct swm_server *s = dd->server;
+
+    if (s->session_lock_active || !origin || wl_resource_get_client(origin) != c ||
+        (!swm_seat_client_has_pointer_focus(s, c) && !client_has_seat_focus(s, c))) {
+        if (source) {
+            wl_data_source_send_cancelled(source);
+        }
+        return;
+    }
+
+    struct swm_surface *origin_surf = wl_resource_get_user_data(origin);
+    if (!origin_surf) {
+        if (source) wl_data_source_send_cancelled(source);
+        return;
+    }
+
+    struct swm_surface *icon_surf = NULL;
+    if (icon) {
+        icon_surf = wl_resource_get_user_data(icon);
+        if (!icon_surf || swm_surface_has_role(icon_surf) || icon_surf == s->cursor_surface) {
+            wl_resource_post_error(r, WL_DATA_DEVICE_ERROR_ROLE,
+                                   "drag icon surface already has a role");
+            return;
+        }
+    }
+
+    if (swm_dnd_is_active(s)) {
+        swm_dnd_cancel(s);
+    }
+
+    s->dnd_source = source ? wl_resource_get_user_data(source) : NULL;
+    s->dnd_origin = origin_surf;
+    s->dnd_icon = icon_surf;
+    s->dnd_focus_surface = NULL;
+    s->dnd_offer = NULL;
+    s->dnd_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    s->dnd_accepted = false;
+
+    swm_seat_clear_pointer_focus(s);
+    swm_dnd_motion(s, swm_now_ms(), s->pointer_x, s->pointer_y);
+    if (s->dnd_icon) {
+        swm_schedule_redraw(s);
     }
 }
 

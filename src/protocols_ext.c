@@ -6,6 +6,7 @@
 #include "idle-inhibit-unstable-v1-server-protocol.h"
 #include "cursor-shape-v1-server-protocol.h"
 #include "xdg-activation-v1-server-protocol.h"
+#include "wlr-screencopy-unstable-v1-server-protocol.h"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -15,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <wayland-server-protocol.h>
 
 /* Minimal interface symbol required by cursor-shape-v1-protocol.c for get_tablet_tool_v2 */
 const struct wl_interface zwp_tablet_tool_v2_interface = {
@@ -546,6 +548,7 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
     s->show_hotkeys = false;
     s->drag_view = NULL;
     s->drag_mode = SWM_DRAG_NONE;
+    swm_dnd_cancel(s);
     s->active_edge = SWM_EDGE_NONE;
     s->edge_fired = false;
     if (s->edge_timer) {
@@ -983,6 +986,274 @@ static void bind_xdg_activation(struct wl_client *client, void *data,
     wl_resource_set_implementation(res, &act_mgr_impl, data, NULL);
 }
 
+/* ---------- zwlr_screencopy_manager_v1 (v3) ---------- */
+
+struct swm_screencopy_frame {
+    struct swm_server *server;
+    struct wl_resource *resource;
+    uint32_t x, y, w, h;
+    bool overlay_cursor;
+    bool used;
+    bool failed;
+};
+
+bool swm_screencopy_clamp_region(int32_t req_x, int32_t req_y, int32_t req_w, int32_t req_h,
+                                 double scale, uint32_t out_w, uint32_t out_h,
+                                 uint32_t *dst_x, uint32_t *dst_y,
+                                 uint32_t *dst_w, uint32_t *dst_h) {
+    if (req_w <= 0 || req_h <= 0 || out_w == 0 || out_h == 0 || !(scale > 0.0) ||
+        !dst_x || !dst_y || !dst_w || !dst_h) {
+        return false;
+    }
+    double sx1 = (double)req_x * scale;
+    double sy1 = (double)req_y * scale;
+    double sx2 = ((double)req_x + (double)req_w) * scale;
+    double sy2 = ((double)req_y + (double)req_h) * scale;
+
+    int64_t x1 = (int64_t)llround(sx1);
+    int64_t y1 = (int64_t)llround(sy1);
+    int64_t x2 = (int64_t)llround(sx2);
+    int64_t y2 = (int64_t)llround(sy2);
+
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > (int64_t)out_w) x2 = (int64_t)out_w;
+    if (y2 > (int64_t)out_h) y2 = (int64_t)out_h;
+
+    if (x2 <= x1 || y2 <= y1) return false;
+    int64_t cw = x2 - x1;
+    int64_t ch = y2 - y1;
+    if (cw > SWM_MAX_BUFFER_DIM || ch > SWM_MAX_BUFFER_DIM) return false;
+
+    *dst_x = (uint32_t)x1;
+    *dst_y = (uint32_t)y1;
+    *dst_w = (uint32_t)cw;
+    *dst_h = (uint32_t)ch;
+    return true;
+}
+
+bool swm_screencopy_validate_buffer(uint32_t fmt, int32_t w, int32_t h, int32_t stride,
+                                    uint32_t expected_w, uint32_t expected_h) {
+    if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888) {
+        return false;
+    }
+    if (expected_w == 0 || expected_h == 0 ||
+        expected_w > SWM_MAX_BUFFER_DIM || expected_h > SWM_MAX_BUFFER_DIM) {
+        return false;
+    }
+    if (w <= 0 || h <= 0 || (uint32_t)w != expected_w || (uint32_t)h != expected_h) {
+        return false;
+    }
+    if (stride <= 0 || (uint64_t)stride < (uint64_t)expected_w * 4ULL) {
+        return false;
+    }
+    return true;
+}
+
+static bool screencopy_output_dims(const struct swm_server *s, uint32_t *out_w, uint32_t *out_h) {
+    if (!s || !out_w || !out_h) return false;
+    if (s->vk && swm_vk_get_extent(s->vk, out_w, out_h) && *out_w > 0 && *out_h > 0) {
+        return *out_w <= SWM_MAX_BUFFER_DIM && *out_h <= SWM_MAX_BUFFER_DIM;
+    }
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    int64_t pw = (int64_t)llround(s->layout.viewport_w * sc);
+    int64_t ph = (int64_t)llround(s->layout.viewport_h * sc);
+    if (pw <= 0 || ph <= 0 || pw > SWM_MAX_BUFFER_DIM || ph > SWM_MAX_BUFFER_DIM) {
+        return false;
+    }
+    *out_w = (uint32_t)pw;
+    *out_h = (uint32_t)ph;
+    return true;
+}
+
+static void screencopy_frame_resource_destroy(struct wl_resource *res) {
+    struct swm_screencopy_frame *f = wl_resource_get_user_data(res);
+    free(f);
+}
+
+static void screencopy_frame_do_copy(struct wl_resource *frame_res,
+                                     struct wl_resource *buffer_res,
+                                     bool with_damage) {
+    struct swm_screencopy_frame *f = wl_resource_get_user_data(frame_res);
+    if (!f || !f->server) return;
+
+    if (f->used) {
+        wl_resource_post_error(frame_res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED,
+                               "screencopy frame already used");
+        return;
+    }
+    f->used = true;
+
+    if (f->failed) {
+        return;
+    }
+    if (f->server->session_lock_active) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(frame_res);
+        return;
+    }
+
+    struct wl_shm_buffer *shm = buffer_res ? wl_shm_buffer_get(buffer_res) : NULL;
+    if (!shm) {
+        wl_resource_post_error(frame_res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER,
+                               "screencopy buffer is not wl_shm");
+        return;
+    }
+
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
+    int32_t bw = wl_shm_buffer_get_width(shm);
+    int32_t bh = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    if (!swm_screencopy_validate_buffer(fmt, bw, bh, stride, f->w, f->h)) {
+        wl_resource_post_error(frame_res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER,
+                               "invalid screencopy buffer format, dimensions, or stride");
+        return;
+    }
+
+    if (!f->server->vk) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(frame_res);
+        return;
+    }
+
+    wl_shm_buffer_begin_access(shm);
+    void *pixels = wl_shm_buffer_get_data(shm);
+    bool ok = pixels != NULL &&
+              swm_vk_readback_region(f->server->vk, f->x, f->y, f->w, f->h,
+                                     pixels, (uint32_t)stride);
+    wl_shm_buffer_end_access(shm);
+
+    if (!ok) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(frame_res);
+        return;
+    }
+
+    zwlr_screencopy_frame_v1_send_flags(frame_res, 0);
+    if (with_damage && wl_resource_get_version(frame_res) >= 2) {
+        zwlr_screencopy_frame_v1_send_damage(frame_res, 0, 0, f->w, f->h);
+    }
+
+    struct timespec ts = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t sec = ts.tv_sec >= 0 ? (uint64_t)ts.tv_sec : 0ULL;
+    uint32_t sec_hi = (uint32_t)(sec >> 32);
+    uint32_t sec_lo = (uint32_t)(sec & 0xFFFFFFFFu);
+    uint32_t nsec = ts.tv_nsec >= 0 ? (uint32_t)ts.tv_nsec : 0u;
+    zwlr_screencopy_frame_v1_send_ready(frame_res, sec_hi, sec_lo, nsec);
+}
+
+static void screencopy_frame_copy(struct wl_client *client, struct wl_resource *res,
+                                  struct wl_resource *buffer) {
+    (void)client;
+    screencopy_frame_do_copy(res, buffer, false);
+}
+
+static void screencopy_frame_copy_with_damage(struct wl_client *client, struct wl_resource *res,
+                                              struct wl_resource *buffer) {
+    (void)client;
+    screencopy_frame_do_copy(res, buffer, true);
+}
+
+static void screencopy_frame_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwlr_screencopy_frame_v1_interface screencopy_frame_impl = {
+    .copy = screencopy_frame_copy,
+    .destroy = screencopy_frame_destroy,
+    .copy_with_damage = screencopy_frame_copy_with_damage,
+};
+
+static void screencopy_create_frame(struct wl_client *client, struct wl_resource *mgr_res,
+                                    uint32_t id, int32_t overlay_cursor,
+                                    bool has_region, int32_t rx, int32_t ry,
+                                    int32_t rw, int32_t rh) {
+    struct swm_server *s = wl_resource_get_user_data(mgr_res);
+    int ver = wl_resource_get_version(mgr_res);
+    struct wl_resource *fr = wl_resource_create(client, &zwlr_screencopy_frame_v1_interface, ver, id);
+    if (!fr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct swm_screencopy_frame *f = calloc(1, sizeof(*f));
+    if (!f) {
+        wl_resource_destroy(fr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    f->server = s;
+    f->resource = fr;
+    f->overlay_cursor = (overlay_cursor != 0);
+    wl_resource_set_implementation(fr, &screencopy_frame_impl, f, screencopy_frame_resource_destroy);
+
+    uint32_t out_w = 0, out_h = 0;
+    if (!s || s->session_lock_active || !screencopy_output_dims(s, &out_w, &out_h)) {
+        f->failed = true;
+        zwlr_screencopy_frame_v1_send_failed(fr);
+        return;
+    }
+
+    uint32_t fx = 0, fy = 0, fw = out_w, fh = out_h;
+    if (has_region) {
+        double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+        if (!swm_screencopy_clamp_region(rx, ry, rw, rh, sc, out_w, out_h, &fx, &fy, &fw, &fh)) {
+            f->failed = true;
+            zwlr_screencopy_frame_v1_send_failed(fr);
+            return;
+        }
+    }
+    f->x = fx;
+    f->y = fy;
+    f->w = fw;
+    f->h = fh;
+
+    zwlr_screencopy_frame_v1_send_buffer(fr, WL_SHM_FORMAT_XRGB8888, fw, fh, fw * 4u);
+    if (ver >= 3) {
+        zwlr_screencopy_frame_v1_send_buffer_done(fr);
+    }
+}
+
+static void screencopy_mgr_capture_output(struct wl_client *client, struct wl_resource *res,
+                                          uint32_t frame, int32_t overlay_cursor,
+                                          struct wl_resource *output) {
+    (void)output;
+    screencopy_create_frame(client, res, frame, overlay_cursor, false, 0, 0, 0, 0);
+}
+
+static void screencopy_mgr_capture_output_region(struct wl_client *client, struct wl_resource *res,
+                                                 uint32_t frame, int32_t overlay_cursor,
+                                                 struct wl_resource *output,
+                                                 int32_t x, int32_t y,
+                                                 int32_t width, int32_t height) {
+    (void)output;
+    screencopy_create_frame(client, res, frame, overlay_cursor, true, x, y, width, height);
+}
+
+static void screencopy_mgr_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwlr_screencopy_manager_v1_interface screencopy_mgr_impl = {
+    .capture_output = screencopy_mgr_capture_output,
+    .capture_output_region = screencopy_mgr_capture_output_region,
+    .destroy = screencopy_mgr_destroy,
+};
+
+static void bind_screencopy_mgr(struct wl_client *client, void *data,
+                                uint32_t version, uint32_t id) {
+    uint32_t v = version < 3 ? version : 3;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_screencopy_manager_v1_interface,
+                                                 (int)v, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &screencopy_mgr_impl, data, NULL);
+}
+
 bool swm_protocols_ext_init(struct swm_server *s) {
     wl_list_init(&s->idle_notifications);
     wl_list_init(&s->idle_inhibitors);
@@ -1002,8 +1273,10 @@ bool swm_protocols_ext_init(struct swm_server *s) {
                                               s, bind_cursor_shape);
     s->xdg_activation_global = wl_global_create(s->display, &xdg_activation_v1_interface, 1,
                                                 s, bind_xdg_activation);
+    s->screencopy_global = wl_global_create(s->display, &zwlr_screencopy_manager_v1_interface, 3,
+                                            s, bind_screencopy_mgr);
     return s->fractional_scale_global && s->viewporter_global &&
            s->idle_notifier_global && s->idle_inhibit_global &&
            s->session_lock_global && s->cursor_shape_global &&
-           s->xdg_activation_global;
+           s->xdg_activation_global && s->screencopy_global;
 }

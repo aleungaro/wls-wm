@@ -19,6 +19,18 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
     return true;
 }
 
+bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h) {
+    (void)vk; (void)out_w; (void)out_h;
+    return false;
+}
+
+bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
+                            uint32_t w, uint32_t h,
+                            void *dst_pixels, uint32_t dst_stride) {
+    (void)vk; (void)x; (void)y; (void)w; (void)h; (void)dst_pixels; (void)dst_stride;
+    return false;
+}
+
 void swm_schedule_redraw(struct swm_server *s) {
     (void)s;
 }
@@ -28,6 +40,12 @@ void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) { (void)s; (voi
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) { (void)s; (void)view; }
 bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *c) { (void)s; (void)c; return false; }
+struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y,
+                                        double *out_sx, double *out_sy) {
+    (void)s; (void)x; (void)y; (void)out_sx; (void)out_sy;
+    return NULL;
+}
+void swm_seat_clear_pointer_focus(struct swm_server *s) { (void)s; }
 void swm_popups_dismiss_all(struct swm_server *s) { (void)s; }
 void swm_configure_all_views(struct swm_server *s) { (void)s; }
 
@@ -1042,6 +1060,99 @@ static void test_v090_input_config_and_ipc(void) {
     printf("[PASS] v0.9.0 XKB/repeat config, direct ws/col binds, IPC kb_layout & get-windows\n");
 }
 
+static void test_v0100_screencopy_and_dnd(void) {
+    /* 1. Screencopy region clamping & fractional scaling */
+    uint32_t rx = 0, ry = 0, rw = 0, rh = 0;
+    assert(swm_screencopy_clamp_region(100, 50, 400, 300, 1.0, 1920, 1080, &rx, &ry, &rw, &rh));
+    assert(rx == 100 && ry == 50 && rw == 400 && rh == 300);
+
+    /* Fractional scale 1.5x */
+    assert(swm_screencopy_clamp_region(100, 200, 400, 200, 1.5, 2880, 1620, &rx, &ry, &rw, &rh));
+    assert(rx == 150 && ry == 300 && rw == 600 && rh == 300);
+
+    /* Partial out-of-bounds clamping (negative origin + overflow right/bottom) */
+    assert(swm_screencopy_clamp_region(-20, -10, 100, 60, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(rx == 0 && ry == 0 && rw == 80 && rh == 50);
+
+    assert(swm_screencopy_clamp_region(1200, 700, 200, 100, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(rx == 1200 && ry == 700 && rw == 80 && rh == 20);
+
+    /* Completely out-of-bounds or degenerate regions fail cleanly */
+    assert(!swm_screencopy_clamp_region(1280, 0, 100, 100, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(!swm_screencopy_clamp_region(-100, 0, 50, 50, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(!swm_screencopy_clamp_region(0, 0, 0, 100, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(!swm_screencopy_clamp_region(0, 0, 100, -10, 1.0, 1280, 720, &rx, &ry, &rw, &rh));
+    assert(!swm_screencopy_clamp_region(0, 0, 100, 100, 0.0, 1280, 720, &rx, &ry, &rw, &rh));
+
+    /* 2. Screencopy wl_shm buffer validation */
+    assert(swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 640, 480, 640 * 4, 640, 480));
+    assert(swm_screencopy_validate_buffer(WL_SHM_FORMAT_ARGB8888, 640, 480, 640 * 4 + 64, 640, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_RGB565, 640, 480, 640 * 4, 640, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 639, 480, 640 * 4, 640, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 640, 479, 640 * 4, 640, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 640, 480, 640 * 4 - 4, 640, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 0, 480, 0, 0, 480));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_XRGB8888, 9000, 100, 9000 * 4, 9000, 100));
+
+    /* 3. DnD action negotiation */
+    const uint32_t ACT_NONE = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+    const uint32_t ACT_COPY = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    const uint32_t ACT_MOVE = WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+    const uint32_t ACT_ASK  = WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
+
+    assert(swm_dnd_choose_action(ACT_COPY | ACT_MOVE, ACT_COPY | ACT_MOVE, ACT_MOVE) == ACT_MOVE);
+    assert(swm_dnd_choose_action(ACT_COPY | ACT_MOVE, ACT_COPY | ACT_MOVE, ACT_COPY) == ACT_COPY);
+    assert(swm_dnd_choose_action(ACT_COPY | ACT_MOVE, ACT_MOVE, ACT_COPY) == ACT_MOVE);
+    assert(swm_dnd_choose_action(ACT_COPY | ACT_ASK, ACT_ASK, ACT_NONE) == ACT_ASK);
+    assert(swm_dnd_choose_action(ACT_COPY, ACT_MOVE, ACT_MOVE) == ACT_NONE);
+    assert(swm_dnd_choose_action(ACT_COPY | ACT_MOVE, ACT_COPY | ACT_MOVE, ACT_COPY | ACT_MOVE) == ACT_COPY);
+
+    /* 4. DnD state lifecycle & destroy guards (zero UAF) */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    wl_list_init(&s.data_devices);
+    wl_list_init(&s.primary_devices);
+
+    struct swm_surface origin = { 0 };
+    struct swm_surface icon = { 0 };
+    struct swm_surface target = { 0 };
+
+    assert(!swm_dnd_is_active(&s));
+    s.dnd_origin = &origin;
+    s.dnd_icon = &icon;
+    s.dnd_focus_surface = &target;
+    s.dnd_accepted = true;
+    s.dnd_action = ACT_COPY;
+    assert(swm_dnd_is_active(&s));
+
+    /* Destroying icon clears icon without cancelling drag */
+    swm_dnd_on_surface_destroy(&s, &icon);
+    assert(s.dnd_icon == NULL);
+    assert(swm_dnd_is_active(&s));
+
+    /* Destroying target clears focus/acceptance/action without cancelling drag */
+    swm_dnd_on_surface_destroy(&s, &target);
+    assert(s.dnd_focus_surface == NULL);
+    assert(!s.dnd_accepted && s.dnd_action == ACT_NONE);
+    assert(swm_dnd_is_active(&s));
+
+    /* Destroying origin cancels drag cleanly */
+    swm_dnd_on_surface_destroy(&s, &origin);
+    assert(!swm_dnd_is_active(&s));
+    assert(s.dnd_origin == NULL && s.dnd_source == NULL);
+
+    /* Session lock mid-drag cancels cleanly on drop */
+    s.dnd_origin = &origin;
+    s.dnd_focus_surface = &target;
+    s.dnd_accepted = true;
+    s.session_lock_active = true;
+    swm_dnd_drop(&s);
+    assert(!swm_dnd_is_active(&s));
+    assert(s.dnd_focus_surface == NULL && !s.dnd_accepted);
+
+    printf("[PASS] v0.10.0 screencopy clamping/validation & DnD negotiation/cleanup\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1061,6 +1172,7 @@ int main(void) {
     test_cursor_shapes_and_shm();
     test_v082_hardening_invariants();
     test_v090_input_config_and_ipc();
+    test_v0100_screencopy_and_dnd();
     printf("All scrollwm tests passed!\n");
     return 0;
 }

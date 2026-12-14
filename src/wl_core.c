@@ -298,6 +298,9 @@ static void surface_resource_destroy(struct wl_resource *res) {
             swm_cursor_set_shape(surf->server, 1 /* default */);
         }
     }
+    if (surf->server) {
+        swm_dnd_on_surface_destroy(surf->server, surf);
+    }
     if (surf->layer_surface) {
         struct swm_layer_surface *ls = surf->layer_surface;
         struct swm_server *s = surf->server;
@@ -425,6 +428,7 @@ static void surface_set_buffer_scale(struct wl_client *client, struct wl_resourc
 static bool surface_is_visible(const struct swm_server *s, const struct swm_surface *surf) {
     if (!s || !surf) return false;
     if (surf == s->cursor_surface && s->cursor_mode == SWM_CURSOR_SURFACE) return true;
+    if (surf == s->dnd_icon) return true;
     const struct swm_surface *root = surf;
     for (int depth = 0; root->parent && depth < 16; depth++) {
         root = root->parent;
@@ -1260,10 +1264,68 @@ bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *c
     return res && wl_resource_get_client(res) == client;
 }
 
+struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y,
+                                        double *out_sx, double *out_sy) {
+    if (!s || s->session_lock_active) return NULL;
+    double sx = 0.0, sy = 0.0;
+    struct swm_popup *pop = swm_popup_at(s, x, y, &sx, &sy);
+    if (pop && pop->surface) {
+        if (out_sx) *out_sx = sx;
+        if (out_sy) *out_sy = sy;
+        return pop->surface;
+    }
+    struct swm_layer_surface *ls = swm_layer_surface_at(s, x, y, &sx, &sy);
+    if (!ls || ls->layer < 2) {
+        double vsx = 0.0, vsy = 0.0;
+        struct swm_view *view = swm_layout_view_at(&s->layout, x, y, &vsx, &vsy);
+        if (view && view->surface) {
+            if (out_sx) *out_sx = vsx;
+            if (out_sy) *out_sy = vsy;
+            return view->surface;
+        }
+    }
+    if (ls && ls->surface) {
+        if (out_sx) *out_sx = sx;
+        if (out_sy) *out_sy = sy;
+        return ls->surface;
+    }
+    return NULL;
+}
+
+void swm_seat_clear_pointer_focus(struct swm_server *s) {
+    if (!s) return;
+    struct wl_resource *old_res = active_ptr_surface_res(s);
+    s->popup_ptr_focus = NULL;
+    s->layer_ptr_focus = NULL;
+    s->pointer_focus = NULL;
+    if (old_res && s->display) {
+        struct wl_client *old_c = wl_resource_get_client(old_res);
+        uint32_t serial = wl_display_next_serial(s->display);
+        struct swm_seat_client *sc;
+        wl_list_for_each(sc, &s->seat_clients, link) {
+            if (wl_resource_get_client(sc->seat) == old_c) {
+                struct wl_resource *ptr;
+                wl_resource_for_each(ptr, &sc->pointers) {
+                    wl_pointer_send_leave(ptr, serial, old_res);
+                    if (wl_resource_get_version(ptr) >= 5) wl_pointer_send_frame(ptr);
+                }
+            }
+        }
+    }
+}
+
 void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, double y) {
     swm_idle_notify_activity(s);
     s->pointer_x = x;
     s->pointer_y = y;
+
+    if (swm_dnd_is_active(s)) {
+        swm_dnd_motion(s, time_ms, x, y);
+        if (s->dnd_icon) {
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
 
     /* Interactive Mod+Right-Drag resize (coalesced to VBlank via configure_pending) */
     if (s->drag_view && s->drag_mode == SWM_DRAG_RESIZE) {
@@ -1378,6 +1440,12 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
                              uint32_t button, uint32_t state) {
     swm_idle_notify_activity(s);
+    if (swm_dnd_is_active(s)) {
+        if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            swm_dnd_drop(s);
+        }
+        return;
+    }
     if (state == WL_POINTER_BUTTON_STATE_RELEASED && s->drag_view) {
         bool was_resize = (s->drag_mode == SWM_DRAG_RESIZE);
         s->drag_view = NULL;

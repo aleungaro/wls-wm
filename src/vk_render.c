@@ -115,6 +115,15 @@ struct swm_vk {
     bool need_recreate;
     uint32_t target_w;
     uint32_t target_h;
+
+    /* Screencopy readback state */
+    bool swap_can_transfer_src;
+    bool has_rendered_frame;
+    uint32_t last_rendered_img_idx;
+    VkBuffer readback_buf;
+    VkDeviceMemory readback_mem;
+    void *readback_ptr;
+    VkDeviceSize readback_cap;
 };
 
 /* ---------- Vulkan Helpers ---------- */
@@ -361,6 +370,7 @@ static void destroy_swapchain(struct swm_vk *vk) {
     free(vk->swap_images);  vk->swap_images = NULL;
     free(vk->drm_fb_mems);  vk->drm_fb_mems = NULL;
     vk->swap_img_count = 0;
+    vk->has_rendered_frame = false;
     if (vk->swapchain) {
         vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
         vk->swapchain = VK_NULL_HANDLE;
@@ -464,6 +474,12 @@ static bool create_swapchain(struct swm_vk *vk, uint32_t width, uint32_t height)
         }
     }
 
+    VkImageUsageFlags swap_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    vk->swap_can_transfer_src = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (vk->swap_can_transfer_src) {
+        swap_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+
     VkSwapchainCreateInfoKHR sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = vk->surface,
@@ -472,7 +488,7 @@ static bool create_swapchain(struct swm_vk *vk, uint32_t width, uint32_t height)
         .imageColorSpace = chosen.colorSpace,
         .imageExtent = ext,
         .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = swap_usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -1552,7 +1568,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
             .arrayLayers = 1,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = use_mod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
-            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
@@ -1652,6 +1668,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         swm_vk_upload_shm(vk, &tmp, &white, 1, 1, 4, 0, 0, 0, 1, 1, true);
     }
     create_fallback_cursor_tex(vk);
+    vk->swap_can_transfer_src = true;
     return vk;
 }
 
@@ -1673,6 +1690,9 @@ void swm_vk_destroy(struct swm_vk *vk) {
         if (vk->cursor_tex) destroy_texture_now(vk, vk->cursor_tex);
         if (vk->overlay_tex) destroy_texture_now(vk, vk->overlay_tex);
         if (vk->dummy_tex) destroy_texture_now(vk, vk->dummy_tex);
+        if (vk->readback_ptr) vkUnmapMemory(vk->device, vk->readback_mem);
+        if (vk->readback_buf) vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        if (vk->readback_mem) vkFreeMemory(vk->device, vk->readback_mem, NULL);
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
             if (vk->staging_ptr[i]) vkUnmapMemory(vk->device, vk->staging_mem[i]);
             if (vk->staging_buf[i]) vkDestroyBuffer(vk->device, vk->staging_buf[i], NULL);
@@ -1851,6 +1871,9 @@ static bool surface_needs_dmabuf_barrier(const struct swm_server *s,
     }
     if (s->session_lock_active) {
         return root->lock_surface != NULL && swm_lock_surface_mapped(s);
+    }
+    if (root == s->dnd_icon) {
+        return root->has_buffer;
     }
     if (root->view) {
         return root->view->mapped && swm_layout_is_view_visible(&s->layout, root->view);
@@ -2233,6 +2256,21 @@ draw_overlay:
         draw_quad(cmd, vk, vk->dummy_tex->desc_set, &border);
     }
 
+    /* 3b. Active drag-and-drop icon surface (follows pointer while mapped) */
+    if (!s->session_lock_active && s->dnd_icon && s->dnd_icon->has_buffer &&
+        s->dnd_icon->width > 0 && s->dnd_icon->height > 0) {
+        struct swm_surface *icon = s->dnd_icon;
+        double isc = icon->buffer_scale > 0 ? (double)icon->buffer_scale : 1.0;
+        double lw = icon->has_vp_dst ? (double)icon->vp_dst_w : ((double)icon->width / isc);
+        double lh = icon->has_vp_dst ? (double)icon->vp_dst_h : ((double)icon->height / isc);
+        float ix = (float)(s->pointer_x * scale);
+        float iy = (float)(s->pointer_y * scale);
+        float iw = (float)(lw * scale);
+        float ih = (float)(lh * scale);
+        draw_surface_tree(cmd, vk, icon, false, 0, 0, 0, 0,
+                          ix, iy, iw, ih, vw, vh, scale, 1.0f, 0.0f, 0);
+    }
+
 draw_cursor:
     /* 4. Software cursor fallback on bare-metal DRM when HW cursor plane is unavailable */
     if (vk->is_drm && vk->cursor_tex && s->cursor_mode != SWM_CURSOR_HIDDEN && s->backend &&
@@ -2304,6 +2342,8 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         .pSignalSemaphores = &vk->render_done[fi],
     };
     vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]);
+    vk->last_rendered_img_idx = img_idx;
+    vk->has_rendered_frame = true;
 
     VkPresentInfoKHR pi = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -2387,5 +2427,144 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
 
     vk->frame_idx = (fi + 1) % MAX_FRAMES_IN_FLIGHT;
     vk->frame_fence_waited = false;
+    vk->last_rendered_img_idx = fb_idx;
+    vk->has_rendered_frame = true;
+    return true;
+}
+
+bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h) {
+    if (!vk || !out_w || !out_h) return false;
+    if (vk->swap_extent.width == 0 || vk->swap_extent.height == 0) return false;
+    *out_w = vk->swap_extent.width;
+    *out_h = vk->swap_extent.height;
+    return true;
+}
+
+static bool ensure_readback_buf(struct swm_vk *vk, VkDeviceSize size) {
+    if (vk->readback_cap >= size && vk->readback_buf != VK_NULL_HANDLE && vk->readback_ptr) {
+        return true;
+    }
+    if (vk->readback_ptr) {
+        vkUnmapMemory(vk->device, vk->readback_mem);
+        vk->readback_ptr = NULL;
+    }
+    if (vk->readback_buf) vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+    if (vk->readback_mem) vkFreeMemory(vk->device, vk->readback_mem, NULL);
+    vk->readback_buf = VK_NULL_HANDLE;
+    vk->readback_mem = VK_NULL_HANDLE;
+    vk->readback_cap = 0;
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->readback_buf) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(vk->device, vk->readback_buf, &mr);
+    uint32_t mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mtype == UINT32_MAX) {
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = mtype,
+    };
+    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->readback_mem) != VK_SUCCESS) {
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindBufferMemory(vk->device, vk->readback_buf, vk->readback_mem, 0);
+    if (vkMapMemory(vk->device, vk->readback_mem, 0, VK_WHOLE_SIZE, 0,
+                    &vk->readback_ptr) != VK_SUCCESS) {
+        vk->readback_ptr = NULL;
+        vkFreeMemory(vk->device, vk->readback_mem, NULL);
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        vk->readback_mem = VK_NULL_HANDLE;
+        vk->readback_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    vk->readback_cap = size;
+    return true;
+}
+
+bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
+                            uint32_t w, uint32_t h,
+                            void *dst_pixels, uint32_t dst_stride) {
+    if (!vk || !vk->device || !vk->swap_images || !vk->has_rendered_frame ||
+        !vk->swap_can_transfer_src || !dst_pixels || w == 0 || h == 0) {
+        return false;
+    }
+    if (vk->last_rendered_img_idx >= vk->swap_img_count) return false;
+    if (x >= vk->swap_extent.width || y >= vk->swap_extent.height ||
+        w > vk->swap_extent.width - x || h > vk->swap_extent.height - y) {
+        return false;
+    }
+    if ((uint64_t)dst_stride < (uint64_t)w * 4ULL) return false;
+
+    VkDeviceSize byte_size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
+    if (!ensure_readback_buf(vk, byte_size)) return false;
+
+    vkQueueWaitIdle(vk->gfx_queue);
+
+    VkImage src_img = vk->swap_images[vk->last_rendered_img_idx];
+    VkImageLayout orig_layout = vk->is_drm
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    VkCommandBuffer cmd = begin_oneshot_cmd(vk);
+    transition_image(cmd, src_img,
+                     orig_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    VkBufferImageCopy region = {
+        .bufferOffset = 0,
+        .bufferRowLength = w,
+        .bufferImageHeight = h,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { (int32_t)x, (int32_t)y, 0 },
+        .imageExtent = { w, h, 1 },
+    };
+    vkCmdCopyImageToBuffer(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           vk->readback_buf, 1, &region);
+
+    transition_image(cmd, src_img,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, orig_layout,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    end_oneshot_cmd(vk, cmd);
+
+    const uint8_t *src = (const uint8_t *)vk->readback_ptr;
+    uint8_t *dst = (uint8_t *)dst_pixels;
+    size_t row_bytes = (size_t)w * 4u;
+    bool swap_rb = (vk->swap_format == VK_FORMAT_R8G8B8A8_UNORM ||
+                    vk->swap_format == VK_FORMAT_R8G8B8A8_SRGB);
+
+    for (uint32_t row = 0; row < h; row++) {
+        const uint8_t *srow = src + (size_t)row * row_bytes;
+        uint8_t *drow = dst + (size_t)row * (size_t)dst_stride;
+        if (!swap_rb) {
+            memcpy(drow, srow, row_bytes);
+        } else {
+            for (uint32_t col = 0; col < w; col++) {
+                drow[col * 4 + 0] = srow[col * 4 + 2];
+                drow[col * 4 + 1] = srow[col * 4 + 1];
+                drow[col * 4 + 2] = srow[col * 4 + 0];
+                drow[col * 4 + 3] = srow[col * 4 + 3];
+            }
+        }
+    }
     return true;
 }

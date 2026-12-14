@@ -16,6 +16,7 @@ struct swm_popup;
 struct swm_layer_surface;
 struct swm_lock_surface;
 struct swm_data_source;
+struct swm_data_offer;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -627,6 +628,7 @@ struct swm_server {
     struct wl_global *cursor_shape_global;
     struct wl_global *xdg_activation_global;
     struct wl_global *primary_selection_global;
+    struct wl_global *screencopy_global;
 
     /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback */
     uint64_t drm_dev_id;
@@ -649,6 +651,15 @@ struct swm_server {
     struct wl_list activation_tokens;
     struct swm_data_source *selection_source;
     struct swm_primary_source *primary_source;
+
+    /* Active wl_data_device drag-and-drop state */
+    struct swm_data_source *dnd_source;
+    struct swm_surface *dnd_origin;
+    struct swm_surface *dnd_icon;
+    struct swm_surface *dnd_focus_surface;
+    struct swm_data_offer *dnd_offer;
+    uint32_t dnd_action;
+    bool dnd_accepted;
 
     /* Keyboard state (XKB) */
     struct xkb_context *xkb_ctx;
@@ -739,6 +750,9 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms, uint32_t bu
 void swm_seat_pointer_axis(struct swm_server *s, uint32_t time_ms, uint32_t axis, double value);
 bool swm_seat_client_has_keyboard_focus(struct swm_server *s, struct wl_client *client);
 bool swm_seat_client_has_pointer_focus(struct swm_server *s, struct wl_client *client);
+struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y,
+                                        double *out_sx, double *out_sy);
+void swm_seat_clear_pointer_focus(struct swm_server *s);
 void swm_surfaces_flush_deferred_shm(struct swm_server *s);
 void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
@@ -756,10 +770,17 @@ void swm_cursor_rasterize_shape(uint32_t shape, int scale,
                                 uint32_t out_pixels[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE],
                                 int32_t *out_hot_x, int32_t *out_hot_y);
 
-/* data_device.c (wl_data_device_manager v3 clipboard + zwp_primary_selection_v1) */
+/* data_device.c (wl_data_device_manager v3 clipboard + DnD + zwp_primary_selection_v1) */
 bool swm_data_device_init(struct swm_server *s);
 void swm_data_send_selection(struct swm_server *s, struct wl_client *client);
 void swm_primary_send_selection(struct swm_server *s, struct wl_client *client);
+bool swm_dnd_is_active(const struct swm_server *s);
+uint32_t swm_dnd_choose_action(uint32_t src_actions, uint32_t dst_actions,
+                               uint32_t dst_preferred);
+void swm_dnd_motion(struct swm_server *s, uint32_t time_ms, double x, double y);
+void swm_dnd_drop(struct swm_server *s);
+void swm_dnd_cancel(struct swm_server *s);
+void swm_dnd_on_surface_destroy(struct swm_server *s, struct swm_surface *surf);
 
 /* xdg_shell.c */
 bool swm_xdg_shell_init(struct swm_server *s);
@@ -788,6 +809,12 @@ void swm_lock_surface_commit(struct swm_lock_surface *ls);
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);
 struct swm_surface *swm_lock_active_surface(const struct swm_server *s);
 bool swm_lock_surface_mapped(const struct swm_server *s);
+bool swm_screencopy_clamp_region(int32_t req_x, int32_t req_y, int32_t req_w, int32_t req_h,
+                                 double scale, uint32_t out_w, uint32_t out_h,
+                                 uint32_t *dst_x, uint32_t *dst_y,
+                                 uint32_t *dst_w, uint32_t *dst_h);
+bool swm_screencopy_validate_buffer(uint32_t fmt, int32_t w, int32_t h, int32_t stride,
+                                    uint32_t expected_w, uint32_t expected_h);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);
@@ -821,6 +848,10 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height);
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s);
 bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx);
+bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h);
+bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
+                            uint32_t w, uint32_t h,
+                            void *dst_pixels, uint32_t dst_stride);
 
 /* overlay.c */
 void swm_overlay_rebuild(struct swm_server *s);
