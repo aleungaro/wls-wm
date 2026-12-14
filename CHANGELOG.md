@@ -2,6 +2,9 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.12.1 (2026-12-14)
+- **Default Media & Brightness Keybinds:** Enabled `XF86MonBrightnessUp`/`Down` (`brightnessctl -c backlight` + `pkill -USR1 wls-topbar`) and `XF86AudioRaiseVolume`/`LowerVolume`/`Mute` (`wpctl` + `pkill -USR1 wls-topbar`) by default across all configs.
+
 ## v0.12.0 (2026-12-14)
 - **Rebranded to `wls-wm`:** Clean rename across compositor binary (`wls-wm`), IPC CLI (`wls-wm-msg`), socket/config env vars (`$WLS_WM_SOCKET`, `$WLS_WM_CONFIG`, `$WLS_WM_DEBUG_INPUT`, `$WLS_WM_VK_VALIDATION`), companion bar (`wls-topbar`), and default terminal (`wls-term`).
 - **Release & Packaging Readiness:** Added MIT `LICENSE`, `CHANGELOG.md`, `wls-wm(1)` and `wls-wm-msg(1)` man pages, `wls-wm.desktop` Wayland session file, `Makefile` `install`/`uninstall` targets, Arch Linux `extra/PKGBUILD` + `extra/.SRCINFO`, and GitHub Actions CI.

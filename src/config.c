@@ -119,12 +119,12 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "# bind = Mod+Shift+2,        move-to-workspace 1\n"
     "# bind = Mod+Alt+1,          focus-column 0\n"
     "\n"
-    "# Media & brightness keys (SIGUSR1 refreshes wls-topbar volume instantly):\n"
-    "# bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar\n"
-    "# bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar\n"
-    "# bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar\n"
-    "# bind = XF86MonBrightnessUp,   spawn brightnessctl set 5%+\n"
-    "# bind = XF86MonBrightnessDown, spawn brightnessctl set 5%-\n"
+    "# Media & brightness keys (SIGUSR1 refreshes wls-topbar instantly):\n"
+    "bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar\n"
+    "bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar\n"
+    "bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar\n"
+    "bind = XF86MonBrightnessUp,   spawn brightnessctl -c backlight set 5%+ && pkill -USR1 wls-topbar\n"
+    "bind = XF86MonBrightnessDown, spawn brightnessctl -c backlight set 5%- && pkill -USR1 wls-topbar\n"
 };
 
 static char *trim(char *s) {
@@ -291,6 +291,16 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question,     SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,            SWM_ACT_RELOAD_CONFIG,   NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_e,            SWM_ACT_QUIT,            NULL);
+    add_bind(cfg, 0,                 XKB_KEY_XF86AudioRaiseVolume,  SWM_ACT_SPAWN,
+             "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_XF86AudioLowerVolume,  SWM_ACT_SPAWN,
+             "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_XF86AudioMute,         SWM_ACT_SPAWN,
+             "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_XF86MonBrightnessUp,   SWM_ACT_SPAWN,
+             "brightnessctl -c backlight set 5%+ && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_XF86MonBrightnessDown, SWM_ACT_SPAWN,
+             "brightnessctl -c backlight set 5%- && pkill -USR1 wls-topbar");
 }
 
 static bool parse_dimension_spec(const char *str, struct swm_width_preset *out) {

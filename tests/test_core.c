@@ -326,7 +326,7 @@ static void test_config_parser(void) {
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
     assert(cfg.path && strcmp(cfg.path, xdg_file) == 0);
-    assert(cfg.bind_count == 31);
+    assert(cfg.bind_count == 36);
     assert(cfg.edge_bind_count == 1);
     assert(cfg.rule_count == 2);
     /* SS5: default bootstrap config must not autostart a hardcoded user path */
