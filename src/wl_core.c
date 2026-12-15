@@ -1273,7 +1273,22 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
     }
     struct swm_view *prev = s->keyboard_focus;
     if (prev == view) {
+        if (view && view->urgent) {
+            view->urgent = false;
+            swm_ipc_mark_dirty(s);
+            swm_schedule_redraw(s);
+        }
         return;
+    }
+
+    if (prev && prev->mapped && (prev->column || prev->floating)) {
+        s->prev_keyboard_focus = prev;
+    } else if (s->prev_keyboard_focus == view) {
+        s->prev_keyboard_focus = NULL;
+    }
+
+    if (view && view->urgent) {
+        view->urgent = false;
     }
 
     if (s->session_lock_active) {
@@ -1344,6 +1359,18 @@ void swm_seat_reset_modifiers(struct swm_server *s) {
     s->mods_depressed = 0;
     s->mods_latched = 0;
     swm_seat_send_modifiers(s);
+}
+
+bool swm_seat_switch_kb_layout(struct swm_server *s) {
+    if (!s || !s->xkb_keymap || !s->xkb_state) return false;
+    xkb_layout_index_t nlayouts = xkb_keymap_num_layouts(s->xkb_keymap);
+    if (nlayouts <= 1) return false;
+    s->mods_group = (s->mods_group + 1u) % nlayouts;
+    xkb_state_update_mask(s->xkb_state, s->mods_depressed, s->mods_latched,
+                          s->mods_locked, 0, 0, s->mods_group);
+    swm_seat_send_modifiers(s);
+    swm_ipc_mark_dirty(s);
+    return true;
 }
 
 static struct wl_resource *active_ptr_surface_res(struct swm_server *s) {
@@ -1533,10 +1560,7 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
                 }
             }
         }
-        return;
-    }
-
-    if (new_res) {
+    } else if (new_res) {
         struct wl_client *new_c = wl_resource_get_client(new_res);
         wl_fixed_t fx = wl_fixed_from_double(sx);
         wl_fixed_t fy = wl_fixed_from_double(sy);
@@ -1550,6 +1574,14 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
                 }
             }
         }
+    }
+
+    if (s->config.focus_follows_mouse &&
+        !s->session_lock_active &&
+        !s->layout.overview_active &&
+        view_hit && view_hit != s->keyboard_focus && !pop_hit && !ls_hit) {
+        swm_layout_focus_view(&s->layout, view_hit);
+        swm_seat_set_keyboard_focus(s, view_hit);
     }
 }
 

@@ -1,6 +1,6 @@
 # wls-wm — Wayland Simple Window Manager
 
-**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.15.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.16.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
@@ -10,7 +10,7 @@ Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar]
 - **Dual Backend (Bare-Metal TTY + Nested Wayland)** — runs directly on a Linux TTY via DRM/KMS + GBM + `libseat` + `libinput` (with `Ctrl+Alt+F1..F12` VT switching, 64×64 hardware cursor, zero-copy fullscreen **Direct Scanout**, dynamic **VRR**, live **DRM output switching** & `NETLINK_KOBJECT_UEVENT` hotplug failover, and DPMS `output-off`/`output-on`), or nested inside another Wayland compositor (`niri`, `sway`, `hyprland`).
 - **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), direct workspace/column jumps, and interactive `Mod+Right-Drag` resize.
 - **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), 3/4-finger touchpad swipe gestures on TTY, and a built-in bitmap hotkey overlay (`Mod+F1`).
-- **Live HiDPI & External Display Support** — live `output-scale <f>` (`0.5..4.0`) with instant fractional-scale, `wl_output`, layout, and cursor updates; live `switch-output [name]` across connected DRM displays (`eDP-1`, `DP-1`, `HDMI-A-1`, `USB-1`) without dropping Vulkan client textures, plus automatic hotplug disconnect failover.
+- **Live HiDPI & External Display Support** — live `output-scale <f>` (`0.5..4.0`) with instant fractional-scale, `wl_output`, layout, and cursor updates; live `switch-output [name]` across connected DRM displays (`eDP-1`, `DP-1`, `HDMI-A-1`, `USB-1`) with per-output scale memory and zero Vulkan texture drops, plus automatic hotplug disconnect failover.
 - **22 Wayland Protocols** — `wl_compositor`, `wl_subcompositor`, `wl_output`, `wl_seat` (v8 kinetic scroll), `wl_data_device_manager` (v3 clipboard + drag-and-drop), `xdg_wm_base` (toplevels, popups, positioners), `xdg-decoration-v1`, `wlr-layer-shell-v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `linux-dmabuf-v1` (v4 feedback), `ext-idle-notify-v1`, `idle-inhibit-v1`, `ext-session-lock-v1` (`swaylock`), `wp_cursor_shape_v1`, `xdg-activation-v1`, `primary-selection-v1`, `wlr-screencopy-v1` (v3 damage-paced + cursor overlay for `grim`/`slurp`/`wf-recorder`), `wlr-data-control-v1` (v2 for `wl-copy`/`wl-paste`/`cliphist`), `pointer-gestures-v1` (v3 pinch/hold/swipe), `text-input-v3`, and `input-method-v2` (`fcitx5`/`ibus`).
 - **NDJSON Unix Socket IPC** — `0600` peer-UID-verified Unix domain socket (`$WLS_WM_SOCKET`) with `get-state`, `get-windows`, `subscribe`, and `action` via the `wls-wm-msg` CLI.
 
@@ -73,6 +73,8 @@ Uses `mod = alt` (Left Option) so shortcuts never conflict with the host composi
 ./build/wls-wm                    # Auto-detects DRM on TTY or nested under Wayland
 ./build/wls-wm --drm              # Force bare-metal DRM/KMS
 ./build/wls-wm --nested           # Force nested Wayland
+./build/wls-wm --help             # Show CLI usage
+./build/wls-wm --version          # Print version (wls-wm 0.16.0)
 ./build/wls-wm 1920 1080          # Override startup resolution
 ```
 
@@ -91,6 +93,10 @@ WLS_WM_VK_VALIDATION=1 ./build/wls-wm -c ./config.nested.conf
 ./build/wls-wm-msg action focus-workspace 1
 ./build/wls-wm-msg action move-to-workspace 2
 ./build/wls-wm-msg action focus-column 0
+./build/wls-wm-msg action focus-window 1
+./build/wls-wm-msg action focus-previous
+./build/wls-wm-msg action toggle-scratchpad
+./build/wls-wm-msg action switch-kb-layout
 ./build/wls-wm-msg action maximize-column
 ./build/wls-wm-msg action output-scale 1.5
 ./build/wls-wm-msg action switch-output          # Cycle connected DRM displays
@@ -137,7 +143,7 @@ Two ready-to-use configs are included in the repo:
 | 3-finger swipe L/R / U/D (TTY) | Focus left/right column / switch workspace up/down |
 | 4-finger swipe U/D (TTY) | Open / close Scale Windows Overview |
 
-Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `output-scale <f>`, `switch-output [name]`, `output-off`, `output-on`.
+Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `focus-window <id>` (IPC), `focus-previous`, `toggle-scratchpad`, `switch-kb-layout`, `output-scale <f>`, `switch-output [name]`, `output-off`, `output-on`. Optional config keys include `focus_follows_mouse = true|false`, `background_color = #RRGGBB`, and `focus_ring_color = #RRGGBB`.
 
 ## Documentation & License
 

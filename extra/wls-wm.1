@@ -1,4 +1,4 @@
-.TH WLS-WM 1 "2026-12-14" "wls-wm 0.14.0" "User Commands"
+.TH WLS-WM 1 "2026-12-15" "wls-wm 0.16.0" "User Commands"
 .SH NAME
 wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling Wayland compositor)
 .SH SYNOPSIS
@@ -6,6 +6,8 @@ wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling 
 .RB [ \-\-drm | \-\-nested ]
 .RB [ \-c | \-\-config
 .IR PATH ]
+.RB [ \-h | \-\-help ]
+.RB [ \-v | \-\-version ]
 .RI [ WIDTH " " HEIGHT ]
 .SH DESCRIPTION
 .B wls-wm
@@ -36,6 +38,12 @@ Force the nested Wayland backend.
 Load configuration from
 .I PATH
 instead of the default lookup order.
+.TP
+.BR \-h ", " \-\-help
+Print usage summary and exit.
+.TP
+.BR \-v ", " \-\-version
+Print version (\fBwls-wm 0.16.0\fR) and exit.
 .TP
 .IR WIDTH " " HEIGHT
 Override the startup output width and height in pixels (minimum 320x240).
@@ -156,6 +164,12 @@ XKB keyboard layout configuration.
 .TP
 .BR repeat_rate ", " repeat_delay
 Keyboard repeat rate in Hz (\fB1\fR..\fB200\fR) and delay in ms (\fB50\fR..\fB2000\fR).
+.TP
+.B focus_follows_mouse
+Focus hovered windows without clicking: \fBtrue\fR or \fBfalse\fR (default: \fBfalse\fR).
+.TP
+.BR background_color ", " focus_ring_color
+Canvas clear color (default: \fB#111318\fR) and active window ring color (default: \fB#66B3FF\fR) in \fB#RRGGBB\fR hex format.
 .TP
 .B exec
 Command to execute once at compositor startup (with \fBWAYLAND_DISPLAY\fR and \fBWLS_WM_SOCKET\fR exported).

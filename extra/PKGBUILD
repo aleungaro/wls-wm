@@ -1,6 +1,6 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
 pkgname=wls-wm
-pkgver=0.15.0
+pkgver=0.16.0
 pkgrel=1
 pkgdesc='Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor'
 arch=('x86_64' 'aarch64')

@@ -1996,8 +1996,18 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
 
 static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                               struct swm_server *s, VkFramebuffer fb) {
-    /* Sleek dark slate background (#111318) */
-    VkClearValue clear = { .color = { { 0.067f, 0.075f, 0.094f, 1.0f } } };
+    /* Configurable canvas background color (default #111318) */
+    uint32_t bg = s->config.background_color;
+    VkClearValue clear = { .color = { {
+        (float)((bg >> 16) & 0xFFu) / 255.0f,
+        (float)((bg >>  8) & 0xFFu) / 255.0f,
+        (float)( bg        & 0xFFu) / 255.0f,
+        1.0f
+    } } };
+    uint32_t frc = s->config.focus_ring_color;
+    float fr_r = (float)((frc >> 16) & 0xFFu) / 255.0f;
+    float fr_g = (float)((frc >>  8) & 0xFFu) / 255.0f;
+    float fr_b = (float)( frc        & 0xFFu) / 255.0f;
     VkRenderPassBeginInfo rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = vk->render_pass,
@@ -2105,7 +2115,7 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                     .rect = { lane_x - lbw, lane_y - lbw, lane_w + 2.0f * lbw, lane_h + 2.0f * lbw },
                     .viewport = { vw, vh },
                     .radius_bw = { 12.0f * scale * zoom + lbw, lbw },
-                    .color = { 0.498f, 0.784f, 1.0f, 0.45f * ov_fade },
+                    .color = { fr_r, fr_g, fr_b, 0.45f * ov_fade },
                     .mode = 1,
                 };
                 draw_quad(cmd, vk, vk->dummy_tex->desc_set, &lring);
@@ -2136,16 +2146,23 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                                   sx, sy, sw, sh, vw, vh, scale, zoom, r, 0);
                 if (clip_sub) vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-                /* Analytical SDF focus ring around active window */
-                if (v == focused_view && vk->dummy_tex) {
+                /* Analytical SDF focus ring (active window or unfocused urgent attention ring) */
+                if ((v == focused_view || v->urgent) && vk->dummy_tex) {
                     float bw = (float)(l->focus_ring_w * scale);
                     struct swm_push_constants ring = {
                         .rect = { sx - bw, sy - bw, sw + 2.0f * bw, sh + 2.0f * bw },
                         .viewport = { vw, vh },
                         .radius_bw = { r + bw, bw },
-                        .color = { 0.498f, 0.784f, 1.0f, 0.95f },
                         .mode = 1,
                     };
+                    if (v == focused_view) {
+                        ring.color[0] = fr_r; ring.color[1] = fr_g;
+                        ring.color[2] = fr_b; ring.color[3] = 0.95f;
+                    } else {
+                        /* Distinct amber/coral attention ring for unfocused urgent window */
+                        ring.color[0] = 1.0f;  ring.color[1] = 0.48f;
+                        ring.color[2] = 0.28f; ring.color[3] = 0.95f;
+                    }
                     draw_quad(cmd, vk, vk->dummy_tex->desc_set, &ring);
                 }
             }
@@ -2172,7 +2189,7 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                               sx, sy, sw, sh, vw, vh, scale, 1.0f, r, 0);
             if (clip_sub) vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-            if (vk->dummy_tex && (fv == focused_view || fv->sticky)) {
+            if (vk->dummy_tex && (fv == focused_view || fv->sticky || fv->urgent)) {
                 float bw = (float)(l->focus_ring_w * scale);
                 struct swm_push_constants ring = {
                     .rect = { sx - bw, sy - bw, sw + 2.0f * bw, sh + 2.0f * bw },
@@ -2180,13 +2197,17 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                     .radius_bw = { r + bw, bw },
                     .mode = 1,
                 };
-                if (fv->sticky) {
+                if (fv->urgent && fv != focused_view) {
+                    /* Distinct amber/coral attention ring for unfocused urgent window */
+                    ring.color[0] = 1.0f;   ring.color[1] = 0.48f;
+                    ring.color[2] = 0.28f;  ring.color[3] = 0.95f;
+                } else if (fv->sticky) {
                     /* Warm amber ring signals pinned sticky PiP window */
                     ring.color[0] = 1.0f;   ring.color[1] = 0.76f;
                     ring.color[2] = 0.35f;  ring.color[3] = (fv == focused_view) ? 0.95f : 0.65f;
                 } else {
-                    ring.color[0] = 0.498f; ring.color[1] = 0.784f;
-                    ring.color[2] = 1.0f;   ring.color[3] = 0.95f;
+                    ring.color[0] = fr_r;   ring.color[1] = fr_g;
+                    ring.color[2] = fr_b;   ring.color[3] = 0.95f;
                 }
                 draw_quad(cmd, vk, vk->dummy_tex->desc_set, &ring);
             }

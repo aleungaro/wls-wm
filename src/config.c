@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 static const char *const DEFAULT_CONFIG_PARTS[] = {
-    "# wls-wm configuration (v0.12.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
+    "# wls-wm configuration (v0.16.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $WLS_WM_CONFIG\n"
@@ -34,8 +34,11 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   xkb_layout     = us                   (XKB keyboard layout, e.g. us, br, us,br)\n"
     "#   xkb_variant    =                      (optional XKB variant, e.g. intl)\n"
     "#   xkb_options    =                      (optional XKB options, e.g. grp:alt_shift_toggle)\n"
-    "#   repeat_rate    = 35                   (key repeat rate in Hz: 1..200)\n"
-    "#   repeat_delay   = 250                  (key repeat delay in ms: 50..2000)\n"
+    "#   repeat_rate         = 35              (key repeat rate in Hz: 1..200)\n"
+    "#   repeat_delay        = 250             (key repeat delay in ms: 50..2000)\n"
+    "#   focus_follows_mouse = false           (focus hovered window without clicking)\n"
+    "#   background_color    = #111318         (canvas clear color in #RRGGBB)\n"
+    "#   focus_ring_color    = #66B3FF         (active window ring color in #RRGGBB)\n"
     "#\n"
     "# Startup commands (executed once on launch with WAYLAND_DISPLAY & WLS_WM_SOCKET):\n"
     "#   exec = wls-topbar\n"
@@ -52,7 +55,8 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   move-left | move-right | move-workspace-up | move-workspace-down | move-to-workspace <N>\n"
     "#   consume-window | expel-window | cycle-width | maximize-column | toggle-fullscreen\n"
     "#   resize-grow | resize-shrink | center-column | toggle-floating | toggle-sticky\n"
-    "#   toggle-overview | close | show-hotkeys | reload-config\n"
+    "#   toggle-overview | toggle-scratchpad | focus-previous | switch-kb-layout\n"
+    "#   close | show-hotkeys | reload-config\n"
     "#   output-off | output-on | output-scale <f> | switch-output [name] | quit\n"
     "\n"
     "backend        = auto\n"
@@ -247,6 +251,9 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     cfg->natural_scroll = false;
     cfg->tap_to_click = true;
     cfg->accel_speed = 0.0;
+    cfg->focus_follows_mouse = false;
+    cfg->background_color = 0x111318u;
+    cfg->focus_ring_color = 0x66B3FFu;
     cfg->repeat_rate = 35;
     cfg->repeat_delay = 250;
     cfg->output_w = 1280;
@@ -355,6 +362,22 @@ static bool parse_bool(const char *val, bool *out) {
         return true;
     }
     return false;
+}
+
+static bool parse_hex_color(const char *val, uint32_t *out) {
+    if (!val || val[0] != '#' || strlen(val) != 7) return false;
+    uint32_t rgb = 0;
+    for (int i = 1; i < 7; i++) {
+        unsigned char c = (unsigned char)val[i];
+        uint32_t nib;
+        if (c >= '0' && c <= '9')      nib = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') nib = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') nib = (uint32_t)(c - 'A' + 10);
+        else return false;
+        rgb = (rgb << 4) | nib;
+    }
+    *out = rgb;
+    return true;
 }
 
 static bool parse_rule(struct swm_config *cfg, char *val) {
@@ -588,7 +611,10 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
     else if (streq_ci(s, "center-column"))         { *out_act = SWM_ACT_CENTER_COLUMN; return true; }
     else if (streq_ci(s, "toggle-floating"))       { *out_act = SWM_ACT_TOGGLE_FLOATING; return true; }
     else if (streq_ci(s, "toggle-sticky"))         { *out_act = SWM_ACT_TOGGLE_STICKY; return true; }
+    else if (streq_ci(s, "toggle-scratchpad"))     { *out_act = SWM_ACT_TOGGLE_SCRATCHPAD; return true; }
     else if (streq_ci(s, "toggle-overview"))       { *out_act = SWM_ACT_TOGGLE_OVERVIEW; return true; }
+    else if (streq_ci(s, "focus-previous"))        { *out_act = SWM_ACT_FOCUS_PREVIOUS; return true; }
+    else if (streq_ci(s, "switch-kb-layout"))      { *out_act = SWM_ACT_SWITCH_KB_LAYOUT; return true; }
     else if (streq_ci(s, "close"))                 { *out_act = SWM_ACT_CLOSE; return true; }
     else if (streq_ci(s, "show-hotkeys"))          { *out_act = SWM_ACT_SHOW_HOTKEYS; return true; }
     else if (streq_ci(s, "reload-config"))         { *out_act = SWM_ACT_RELOAD_CONFIG; return true; }
@@ -632,6 +658,9 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.natural_scroll = false;
     next.tap_to_click = true;
     next.accel_speed = 0.0;
+    next.focus_follows_mouse = false;
+    next.background_color = 0x111318u;
+    next.focus_ring_color = 0x66B3FFu;
     next.repeat_rate = 35;
     next.repeat_delay = 250;
     next.output_w = 1280;
@@ -649,11 +678,8 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
 
     while (fgets(line, sizeof(line), f)) {
         lineno++;
-        char *hash = strchr(line, '#');
-        if (hash) *hash = '\0';
-
         char *s = trim(line);
-        if (*s == '\0') continue;
+        if (*s == '\0' || *s == '#') continue;
 
         char *eq = strchr(s, '=');
         if (!eq) {
@@ -664,6 +690,17 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         *eq = '\0';
         char *key = trim(s);
         char *val = trim(eq + 1);
+        /* Strip trailing inline comments while preserving leading #RRGGBB color literals */
+        for (char *p = val; *p; p++) {
+            if (*p == '#') {
+                if ((p == val && (p[1] == '\0' || isspace((unsigned char)p[1]))) ||
+                    (p > val && isspace((unsigned char)p[-1]))) {
+                    *p = '\0';
+                    val = trim(val);
+                    break;
+                }
+            }
+        }
 
         if (streq_ci(key, "backend")) {
             if (streq_ci(val, "auto"))        next.backend_pref = SWM_BACKEND_AUTO;
@@ -717,6 +754,26 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
             next.accel_speed = spd;
+        } else if (streq_ci(key, "focus_follows_mouse")) {
+            if (!parse_bool(val, &next.focus_follows_mouse)) {
+                fprintf(stderr, "[config] %s:%d: invalid focus_follows_mouse '%s'\n", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "background_color")) {
+            if (!parse_hex_color(val, &next.background_color)) {
+                fprintf(stderr, "[config] %s:%d: invalid background_color '%s' (use #RRGGBB)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "focus_ring_color")) {
+            if (!parse_hex_color(val, &next.focus_ring_color)) {
+                fprintf(stderr, "[config] %s:%d: invalid focus_ring_color '%s' (use #RRGGBB)\n",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
         } else if (streq_ci(key, "xkb_layout")) {
             free(next.xkb_layout);
             next.xkb_layout = (*val == '\0') ? NULL : strdup(val);

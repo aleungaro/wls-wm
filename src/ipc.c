@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libdrm/drm_mode.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,12 @@ static void jb_append(struct json_buf *jb, const char *s) {
 static void jb_append_int(struct json_buf *jb, int v) {
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "%d", v);
+    jb_append(jb, tmp);
+}
+
+static void jb_append_u32(struct json_buf *jb, uint32_t v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%u", v);
     jb_append(jb, tmp);
 }
 
@@ -202,6 +209,61 @@ size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector
     return (size_t)n < cap ? (size_t)n : (cap - 1);
 }
 
+void swm_output_scale_remember(struct swm_server *s, const char *name, double scale) {
+    if (!s || !name || name[0] == '\0' || !isfinite(scale)) return;
+    if (scale < 0.5) scale = 0.5;
+    if (scale > 4.0) scale = 4.0;
+
+    for (int i = 0; i < s->output_scale_count; i++) {
+        if (strcmp(s->output_scales[i].name, name) == 0) {
+            s->output_scales[i].scale = scale;
+            return;
+        }
+    }
+    if (s->output_scale_count < SWM_MAX_OUTPUT_SCALES) {
+        struct swm_output_scale_entry *e = &s->output_scales[s->output_scale_count++];
+        snprintf(e->name, sizeof(e->name), "%s", name);
+        e->scale = scale;
+    } else {
+        /* Evict oldest entry */
+        memmove(&s->output_scales[0], &s->output_scales[1],
+                (SWM_MAX_OUTPUT_SCALES - 1) * sizeof(s->output_scales[0]));
+        struct swm_output_scale_entry *e = &s->output_scales[SWM_MAX_OUTPUT_SCALES - 1];
+        snprintf(e->name, sizeof(e->name), "%s", name);
+        e->scale = scale;
+    }
+}
+
+bool swm_output_scale_lookup(const struct swm_server *s, const char *name, double *out_scale) {
+    if (!s || !name || name[0] == '\0') return false;
+    for (int i = 0; i < s->output_scale_count; i++) {
+        if (strcmp(s->output_scales[i].name, name) == 0) {
+            if (out_scale) *out_scale = s->output_scales[i].scale;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool any_mapped_view_urgent(const struct swm_layout *l) {
+    if (!l) return false;
+    const struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        const struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            const struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (v->mapped && v->urgent) return true;
+            }
+        }
+    }
+    const struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (fv->mapped && fv->urgent) return true;
+    }
+    return false;
+}
+
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     if (!s || !buf || cap < 4) return 0;
     buf[0] = '\0';
@@ -245,6 +307,8 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     format_short_kb_layout(s, kb_layout, sizeof(kb_layout));
     jb_append(&jb, ",\"kb_layout\":");
     jb_append_str(&jb, kb_layout);
+    jb_append(&jb, ",\"urgent\":");
+    jb_append_bool(&jb, any_mapped_view_urgent(l));
 
     if (foc) {
         bool is_max = foc->floating
@@ -294,12 +358,15 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     return jb.len;
 }
 
-static void format_window_entry(char *out, size_t cap, int ws_idx, int col_idx,
-                                bool focused, bool floating, bool maximized,
+static void format_window_entry(char *out, size_t cap, uint32_t id,
+                                int ws_idx, int col_idx,
+                                bool focused, bool floating, bool maximized, bool urgent,
                                 const char *app_id, const char *title) {
     out[0] = '\0';
     struct json_buf jb = { .data = out, .cap = cap, .len = 0 };
-    jb_append(&jb, "{\"ws\":");
+    jb_append(&jb, "{\"id\":");
+    jb_append_u32(&jb, id);
+    jb_append(&jb, ",\"ws\":");
     jb_append_int(&jb, ws_idx);
     jb_append(&jb, ",\"col\":");
     jb_append_int(&jb, col_idx);
@@ -309,6 +376,8 @@ static void format_window_entry(char *out, size_t cap, int ws_idx, int col_idx,
     jb_append_bool(&jb, floating);
     jb_append(&jb, ",\"maximized\":");
     jb_append_bool(&jb, maximized);
+    jb_append(&jb, ",\"urgent\":");
+    jb_append_bool(&jb, urgent);
     jb_append(&jb, ",\"app_id\":");
     jb_append_str(&jb, app_id ? app_id : "");
     jb_append(&jb, ",\"title\":");
@@ -336,8 +405,8 @@ size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap)
             const struct swm_view *v;
             wl_list_for_each(v, &col->views, link) {
                 if (!v->mapped) continue;
-                format_window_entry(entry, sizeof(entry), ws->index, col_idx,
-                                    v == foc, false, col->maximized,
+                format_window_entry(entry, sizeof(entry), v->id, ws->index, col_idx,
+                                    v == foc, false, col->maximized, v->urgent,
                                     v->app_id, v->title);
                 size_t elen = strlen(entry);
                 size_t need = elen + (first ? 0u : 1u);
@@ -354,8 +423,8 @@ size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap)
     wl_list_for_each(fv, &l->floating_views, link) {
         if (!fv->mapped) continue;
         int ws_idx = fv->sticky ? -1 : (fv->float_ws ? fv->float_ws->index : 0);
-        format_window_entry(entry, sizeof(entry), ws_idx, -1,
-                            fv == foc, true, fv->float_maximized,
+        format_window_entry(entry, sizeof(entry), fv->id, ws_idx, -1,
+                            fv == foc, true, fv->float_maximized, fv->urgent,
                             fv->app_id, fv->title);
         size_t elen = strlen(entry);
         size_t need = elen + (first ? 0u : 1u);

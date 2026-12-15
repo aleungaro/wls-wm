@@ -1508,6 +1508,12 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
         drm->scanout_fds[i] = new_fds[i];
     }
 
+    /* Remember current output's scale before switching away */
+    if (drm->output_name[0] != '\0') {
+        swm_output_scale_remember(s, drm->output_name,
+                                  s->layout.scale > 0.0 ? s->layout.scale : 1.0);
+    }
+
     drm->connector_id = new_conn_id;
     drm->crtc_id = new_crtc_id;
     drm->mode = new_mode;
@@ -1530,6 +1536,11 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     }
 
     double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double remembered_sc = 0.0;
+    if (swm_output_scale_lookup(s, drm->output_name, &remembered_sc)) {
+        sc = remembered_sc;
+        s->config.output_scale = sc;
+    }
     double new_vw = (double)drm->mode.hdisplay / sc;
     double new_vh = (double)drm->mode.vdisplay / sc;
     if (s->pointer_x > new_vw - 1.0) s->pointer_x = new_vw - 1.0;
@@ -1546,6 +1557,8 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
             drm_update_cursor(&drm->base);
         }
     }
+    swm_fractional_scale_notify_all(s);
+    swm_output_broadcast_scale(s);
     swm_cursor_on_scale_change(s);
     swm_output_broadcast_mode(s);
     swm_layer_arrange(s);
@@ -1809,6 +1822,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         drm->drm_fd = fd;
         drm->drm_dev_id = dev_id;
         if (pick_drm_output(drm, width, height, hz)) {
+            swm_output_scale_remember(s, drm->output_name,
+                                      s->config.output_scale > 0.0 ? s->config.output_scale : 1.0);
             fprintf(stderr, "[drm] opened %s -> %s (%ux%u@%uHz, vrr=%s)\n",
                     path, drm->output_name,
                     drm->mode.hdisplay, drm->mode.vdisplay, drm->mode.vrefresh,

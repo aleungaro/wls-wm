@@ -2,6 +2,14 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.16.0 (2026-12-15)
+- **Daily-Driver Ergonomics Polish:**
+  - **Interactive Keyboard Layout Switching (`switch-kb-layout`):** Added `SWM_ACT_SWITCH_KB_LAYOUT` (`switch-kb-layout`) for keybindings and IPC (`wls-wm-msg action switch-kb-layout`), cycling XKB layout groups (`mods_group`), updating `xkb_state`, broadcasting modifiers to clients, and refreshing IPC `kb_layout`.
+  - **Urgent / Attention State:** Unfocused `xdg_activation_v1.activate` requests now mark the target window `urgent = true` (cleared when the window receives keyboard focus), render a distinct amber/coral urgent focus-ring tint in Vulkan, and emit `"urgent":true|false` in IPC `get-state` and per-window `get-windows`.
+  - **Stable Window IDs, `focus-window`, MRU `focus-previous`, & Scratchpad:** Assigned monotonically increasing `uint32_t id` to every window, emitted `"id"` in `get-windows`, added IPC `action focus-window <id>` (switching workspaces & revealing the window), added MRU `focus-previous` (UAF-safe `prev_keyboard_focus`), and added `toggle-scratchpad` for a dedicated floating sticky scratchpad window.
+  - **Per-Output Scale Memory:** Remembered up to 8 `(connector_name, scale)` pairs across `output-scale` and `switch-output`, automatically restoring each display's HiDPI scale when switching back to it.
+  - **Opt-in `focus_follows_mouse`, Theme Colors & CLI Flags:** Added `focus_follows_mouse = true|false` (default `false`), configurable `background_color = #RRGGBB` (default `#111318`) and `focus_ring_color = #RRGGBB` (default `#66B3FF`), plus `-h`/`--help` and `-v`/`--version` (`wls-wm 0.16.0` and `wls-wm-msg 0.16.0`).
+
 ## v0.15.0 (2026-12-15)
 - **Automated ASan + UBSan Soak & Stress Suite (`make soak`):**
   - Added `tests/test_soak.c` and the `make soak` target compiling with `-fsanitize=address,undefined -fno-omit-frame-pointer` and running with LeakSanitizer + UBSan `halt_on_error=1`.

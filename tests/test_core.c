@@ -1506,6 +1506,199 @@ static void test_v0141_security_and_perf_hardening(void) {
     printf("[PASS] v0.14.1 screencopy pending cap & text-input surrounding offset clamping\n");
 }
 
+static void test_v0160_ergonomics_polish(void) {
+    /* 1. Config defaults & parsing for focus_follows_mouse, colors, and new actions */
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(cfg.focus_follows_mouse == false);
+    assert(cfg.background_color == 0x111318u);
+    assert(cfg.focus_ring_color == 0x66B3FFu);
+    swm_config_free(&cfg);
+
+    const char *good_path = "/tmp/wls_wm_v0160_cfg.conf";
+    FILE *f = fopen(good_path, "w");
+    assert(f != NULL);
+    fprintf(f,
+            "focus_follows_mouse = true\n"
+            "background_color = #1E2028 # inline comment\n"
+            "focus_ring_color = #FF8800\n"
+            "xkb_layout = us,br\n"
+            "bind = Mod+space, switch-kb-layout\n"
+            "bind = Mod+grave, focus-previous\n"
+            "bind = Mod+minus, toggle-scratchpad\n");
+    fclose(f);
+
+    memset(&cfg, 0, sizeof(cfg));
+    assert(swm_config_load_file(&cfg, good_path));
+    assert(cfg.focus_follows_mouse == true);
+    assert(cfg.background_color == 0x1E2028u);
+    assert(cfg.focus_ring_color == 0xFF8800u);
+    assert(cfg.bind_count == 3);
+    assert(cfg.binds[0].action == SWM_ACT_SWITCH_KB_LAYOUT);
+    assert(cfg.binds[1].action == SWM_ACT_FOCUS_PREVIOUS);
+    assert(cfg.binds[2].action == SWM_ACT_TOGGLE_SCRATCHPAD);
+
+    /* Overlay formatting for new actions */
+    char kbuf[32], abuf[64];
+    swm_overlay_format_bind(&cfg.binds[0], kbuf, sizeof(kbuf), abuf, sizeof(abuf));
+    assert(strstr(abuf, "keyboard layout") != NULL);
+    swm_overlay_format_bind(&cfg.binds[1], kbuf, sizeof(kbuf), abuf, sizeof(abuf));
+    assert(strstr(abuf, "previous") != NULL);
+    swm_overlay_format_bind(&cfg.binds[2], kbuf, sizeof(kbuf), abuf, sizeof(abuf));
+    assert(strstr(abuf, "scratchpad") != NULL);
+
+    /* Invalid hex colors must be rejected */
+    const char *bad_path = "/tmp/wls_wm_v0160_bad.conf";
+    const char *bad_lines[] = {
+        "background_color = #12345\n",
+        "background_color = 112233\n",
+        "focus_ring_color = #GGGGGG\n",
+        "focus_follows_mouse = maybe\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
+        f = fopen(bad_path, "w");
+        assert(f != NULL);
+        fputs(bad_lines[i], f);
+        fclose(f);
+        struct swm_config bad;
+        memset(&bad, 0, sizeof(bad));
+        assert(!swm_config_load_file(&bad, bad_path));
+    }
+    unlink(good_path);
+    unlink(bad_path);
+
+    /* 2. Multi-layout XKB switch-kb-layout & IPC kb_layout cycling */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.config = cfg;
+    swm_layout_init(&s.layout, 1280.0, 720.0, 1.0);
+
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx != NULL);
+    struct xkb_rule_names rnames = { .layout = "us,br" };
+    s.xkb_keymap = xkb_keymap_new_from_names(s.xkb_ctx, &rnames, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(s.xkb_keymap != NULL);
+    s.xkb_state = xkb_state_new(s.xkb_keymap);
+    assert(s.xkb_state != NULL);
+    xkb_layout_index_t nlayouts = xkb_keymap_num_layouts(s.xkb_keymap);
+    assert(nlayouts == 2);
+
+    char json[4096];
+    swm_ipc_format_state(&s, json, sizeof(json));
+    assert(strstr(json, "\"kb_layout\":\"us\"") != NULL);
+    assert(strstr(json, "\"urgent\":false") != NULL);
+
+    s.mods_group = (s.mods_group + 1u) % nlayouts;
+    xkb_state_update_mask(s.xkb_state, 0, 0, 0, 0, 0, s.mods_group);
+    swm_ipc_format_state(&s, json, sizeof(json));
+    assert(strstr(json, "\"kb_layout\":\"br\"") != NULL);
+
+    s.mods_group = (s.mods_group + 1u) % nlayouts;
+    xkb_state_update_mask(s.xkb_state, 0, 0, 0, 0, 0, s.mods_group);
+    swm_ipc_format_state(&s, json, sizeof(json));
+    assert(strstr(json, "\"kb_layout\":\"us\"") != NULL);
+
+    xkb_state_unref(s.xkb_state);
+    xkb_keymap_unref(s.xkb_keymap);
+    xkb_context_unref(s.xkb_ctx);
+
+    /* 3. Urgent IPC flag, stable window id in get-windows, and focus-window lookup */
+    struct swm_view v1 = { .id = 1, .mapped = true, .app_id = "term", .title = "Term 1" };
+    struct swm_view v2 = { .id = 2, .mapped = true, .app_id = "browser", .title = "Docs" };
+    struct swm_view v3 = { .id = 3, .mapped = true, .app_id = "chat", .title = "Chat" };
+    swm_layout_add_view(&s.layout, &v1);
+    swm_layout_add_view(&s.layout, &v2);
+    swm_layout_switch_workspace(&s.layout, 1);
+    swm_layout_add_view(&s.layout, &v3);
+    assert(s.layout.active_ws->index == 1);
+
+    /* Set urgent on unfocused view v1 on workspace 0 */
+    v1.urgent = true;
+    swm_ipc_format_state(&s, json, sizeof(json));
+    assert(strstr(json, "\"urgent\":true") != NULL);
+
+    char wjson[4096];
+    swm_ipc_format_windows(&s, wjson, sizeof(wjson));
+    assert(strstr(wjson, "\"id\":1") != NULL);
+    assert(strstr(wjson, "\"id\":2") != NULL);
+    assert(strstr(wjson, "\"id\":3") != NULL);
+    assert(strstr(wjson, "\"urgent\":true") != NULL);
+    assert(strstr(wjson, "\"urgent\":false") != NULL);
+
+    /* focus-window lookup by stable id across workspaces */
+    assert(swm_layout_find_view_by_id(&s.layout, 0) == NULL);
+    assert(swm_layout_find_view_by_id(&s.layout, 999) == NULL);
+    struct swm_view *found = swm_layout_find_view_by_id(&s.layout, 1);
+    assert(found == &v1);
+    swm_layout_focus_view(&s.layout, found);
+    assert(s.layout.active_ws->index == 0);
+    assert(swm_layout_focused_view(&s.layout) == &v1);
+
+    v1.urgent = false;
+    swm_ipc_format_state(&s, json, sizeof(json));
+    assert(strstr(json, "\"urgent\":false") != NULL);
+
+    /* 4. MRU focus-previous pointer tracking & scratchpad toggle */
+    s.keyboard_focus = &v1;
+    s.prev_keyboard_focus = &v3;
+    assert(s.prev_keyboard_focus == &v3);
+    swm_layout_focus_view(&s.layout, s.prev_keyboard_focus);
+    assert(s.layout.active_ws->index == 1);
+    assert(swm_layout_focused_view(&s.layout) == &v3);
+
+    /* Scratchpad: promote v3 -> hidden floating sticky -> show -> hide -> remove clears */
+    swm_layout_toggle_scratchpad(&s.layout);
+    assert(s.layout.scratchpad_view == &v3);
+    assert(v3.floating && v3.sticky && v3.scratchpad_hidden);
+    assert(!swm_layout_is_view_visible(&s.layout, &v3));
+
+    swm_layout_toggle_scratchpad(&s.layout);
+    assert(!v3.scratchpad_hidden);
+    assert(swm_layout_is_view_visible(&s.layout, &v3));
+    assert(swm_layout_focused_view(&s.layout) == &v3);
+
+    swm_layout_toggle_scratchpad(&s.layout);
+    assert(v3.scratchpad_hidden);
+    assert(!swm_layout_is_view_visible(&s.layout, &v3));
+
+    swm_layout_remove_view(&s.layout, &v3);
+    assert(s.layout.scratchpad_view == NULL);
+    assert(!v3.scratchpad_hidden);
+    swm_layout_remove_view(&s.layout, &v2);
+    swm_layout_remove_view(&s.layout, &v1);
+
+    /* 5. Per-output scale memory (up to 8 entries + LRU/oldest eviction + clamping) */
+    double sc = 0.0;
+    assert(!swm_output_scale_lookup(&s, "DP-1", &sc));
+    swm_output_scale_remember(&s, "eDP-1", 2.0);
+    swm_output_scale_remember(&s, "DP-1", 1.25);
+    assert(swm_output_scale_lookup(&s, "eDP-1", &sc) && fabs(sc - 2.0) < 1e-6);
+    assert(swm_output_scale_lookup(&s, "DP-1", &sc) && fabs(sc - 1.25) < 1e-6);
+
+    /* Update existing connector scale */
+    swm_output_scale_remember(&s, "DP-1", 1.5);
+    assert(s.output_scale_count == 2);
+    assert(swm_output_scale_lookup(&s, "DP-1", &sc) && fabs(sc - 1.5) < 1e-6);
+
+    /* Clamping out-of-range scales */
+    swm_output_scale_remember(&s, "HDMI-A-1", 9.0);
+    assert(swm_output_scale_lookup(&s, "HDMI-A-1", &sc) && fabs(sc - 4.0) < 1e-6);
+
+    /* Fill beyond SWM_MAX_OUTPUT_SCALES (8) and verify oldest ("eDP-1") is evicted */
+    for (int i = 0; i < 6; i++) {
+        char cname[32];
+        snprintf(cname, sizeof(cname), "DP-%d", i + 2);
+        swm_output_scale_remember(&s, cname, 1.0 + 0.1 * i);
+    }
+    assert(s.output_scale_count == SWM_MAX_OUTPUT_SCALES);
+    assert(!swm_output_scale_lookup(&s, "eDP-1", &sc));
+    assert(swm_output_scale_lookup(&s, "DP-7", &sc) && fabs(sc - 1.5) < 1e-6);
+
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    printf("[PASS] v0.16.0 ergonomics (config, kb-layout, urgent, window id, scratchpad, scale memory)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1530,6 +1723,7 @@ int main(void) {
     test_v0130_idle_wake_and_parent_view();
     test_v0140_p0_protocols();
     test_v0141_security_and_perf_hardening();
+    test_v0160_ergonomics_polish();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

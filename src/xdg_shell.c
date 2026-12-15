@@ -703,6 +703,7 @@ static void detach_view_from_server(struct swm_view *view) {
     }
     if (s->pointer_focus == view) s->pointer_focus = NULL;
     if (s->keyboard_focus == view) s->keyboard_focus = NULL;
+    if (s->prev_keyboard_focus == view) s->prev_keyboard_focus = NULL;
     if (s->drag_view == view) {
         s->drag_view = NULL;
         s->drag_mode = SWM_DRAG_NONE;
@@ -971,6 +972,10 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
         return;
     }
 
+    if (xs->server->next_view_id == 0) {
+        xs->server->next_view_id = 1;
+    }
+    view->id = xs->server->next_view_id++;
     view->server = xs->server;
     view->surface = xs->surface;
     view->xdg_surface = res;

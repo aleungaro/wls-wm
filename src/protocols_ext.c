@@ -939,6 +939,8 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
     uint64_t now = monotonic_ns();
     prune_expired_tokens(s, now);
 
+    struct swm_view *view = surf->view;
+
     struct swm_activation_token *matched = NULL;
     struct swm_activation_token *tok;
     wl_list_for_each(tok, &s->activation_tokens, link) {
@@ -947,7 +949,14 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
             break;
         }
     }
-    if (!matched) return;
+    if (!matched) {
+        if (view && view->mapped && view != s->keyboard_focus) {
+            view->urgent = true;
+            swm_ipc_mark_dirty(s);
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
 
     bool token_valid = matched->valid;
 
@@ -956,10 +965,16 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
     matched->in_list = false;
     if (!matched->resource) free(matched);
 
-    if (!token_valid) return;
-
-    struct swm_view *view = surf->view;
     if (!view || !view->mapped) return;
+
+    if (!token_valid) {
+        if (view != s->keyboard_focus) {
+            view->urgent = true;
+            swm_ipc_mark_dirty(s);
+            swm_schedule_redraw(s);
+        }
+        return;
+    }
 
     if (s->layout.overview_active) {
         swm_layout_set_overview(&s->layout, false);

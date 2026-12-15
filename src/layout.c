@@ -551,6 +551,10 @@ void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
     swm_layout_clear_parent_view(l, view);
     view->fullscreen = false;
     view->float_maximized = false;
+    view->scratchpad_hidden = false;
+    if (l->scratchpad_view == view) {
+        l->scratchpad_view = NULL;
+    }
 
     if (view->floating) {
         wl_list_remove(&view->link);
@@ -657,6 +661,85 @@ void swm_layout_toggle_sticky(struct swm_layout *l) {
         swm_layout_remove_view(l, v);
         swm_layout_add_floating(l, v, w, h, true);
     }
+}
+
+void swm_layout_toggle_scratchpad(struct swm_layout *l) {
+    if (!l) return;
+    if (l->scratchpad_view) {
+        struct swm_view *sp = l->scratchpad_view;
+        if (sp->scratchpad_hidden) {
+            sp->scratchpad_hidden = false;
+            swm_layout_focus_view(l, sp);
+        } else if (swm_layout_focused_view(l) == sp) {
+            sp->scratchpad_hidden = true;
+            if (l->focused_floating == sp) {
+                l->focused_floating = NULL;
+                struct swm_view *fv;
+                wl_list_for_each(fv, &l->floating_views, link) {
+                    if (swm_layout_is_view_visible(l, fv)) {
+                        l->focused_floating = fv;
+                        break;
+                    }
+                }
+            }
+        } else {
+            swm_layout_focus_view(l, sp);
+        }
+        return;
+    }
+
+    struct swm_view *v = swm_layout_focused_view(l);
+    if (!v) return;
+    if (v->fullscreen) {
+        swm_layout_set_fullscreen(l, v, false);
+    }
+    if (!v->floating) {
+        double w = l->viewport_w * 0.6;
+        if (w < 480.0) w = 480.0;
+        if (w > l->viewport_w - 40.0) w = l->viewport_w - 40.0;
+        double h = l->viewport_h * 0.65;
+        if (h < 320.0) h = 320.0;
+        if (h > l->viewport_h - 40.0) h = l->viewport_h - 40.0;
+        swm_layout_remove_view(l, v);
+        swm_layout_add_floating(l, v, w, h, true);
+        v->x = swm_snap_px((l->viewport_w - v->w) * 0.5, l->scale);
+        v->y = swm_snap_px((l->viewport_h - v->h) * 0.5, l->scale);
+    } else {
+        v->sticky = true;
+        v->float_ws = NULL;
+        maintain_dynamic_workspaces(l);
+    }
+    l->scratchpad_view = v;
+    v->scratchpad_hidden = true;
+    if (l->focused_floating == v) {
+        l->focused_floating = NULL;
+        struct swm_view *fv;
+        wl_list_for_each(fv, &l->floating_views, link) {
+            if (swm_layout_is_view_visible(l, fv)) {
+                l->focused_floating = fv;
+                break;
+            }
+        }
+    }
+}
+
+struct swm_view *swm_layout_find_view_by_id(const struct swm_layout *l, uint32_t id) {
+    if (!l || id == 0) return NULL;
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &l->workspaces, link) {
+        struct swm_column *col;
+        wl_list_for_each(col, &ws->columns, link) {
+            struct swm_view *v;
+            wl_list_for_each(v, &col->views, link) {
+                if (v->mapped && v->id == id) return v;
+            }
+        }
+    }
+    struct swm_view *fv;
+    wl_list_for_each(fv, &l->floating_views, link) {
+        if (fv->mapped && fv->id == id) return fv;
+    }
+    return NULL;
 }
 
 static struct swm_workspace *get_or_create_ws_index(struct swm_layout *l, int target_idx) {
@@ -1141,7 +1224,7 @@ void swm_layout_scroll_delta(struct swm_layout *l, double dx) {
 }
 
 bool swm_layout_is_view_visible(const struct swm_layout *l, const struct swm_view *v) {
-    if (!l || !v) return false;
+    if (!l || !v || v->scratchpad_hidden) return false;
     /* When a mapped fullscreen view covers the screen, occluded views behind it are not visible */
     if (!l->overview_active && l->overview_zoom.pos > 0.98) {
         struct swm_view *fs = swm_layout_fullscreen_view(l);

@@ -224,6 +224,32 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
+    case SWM_ACT_TOGGLE_SCRATCHPAD:
+        swm_layout_toggle_scratchpad(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_FOCUS_PREVIOUS: {
+        struct swm_view *target = s->prev_keyboard_focus;
+        if (target && target != s->keyboard_focus && target->mapped &&
+            (target->column || target->floating)) {
+            if (s->layout.overview_active) {
+                swm_layout_set_overview(&s->layout, false);
+            }
+            if (target->scratchpad_hidden) {
+                target->scratchpad_hidden = false;
+            }
+            swm_layout_focus_view(&s->layout, target);
+            swm_configure_all_views(s);
+            swm_seat_set_keyboard_focus(s, target);
+            swm_schedule_redraw(s);
+        }
+        break;
+    }
+    case SWM_ACT_SWITCH_KB_LAYOUT:
+        swm_seat_switch_kb_layout(s);
+        break;
     case SWM_ACT_TOGGLE_OVERVIEW:
         swm_popups_dismiss_all(s);
         s->drag_view = NULL;
@@ -289,6 +315,9 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
                 }
                 if (phys_w > 0 && phys_h > 0) {
                     s->config.output_scale = sc;
+                    if (s->backend && s->backend->ops && s->backend->ops->get_output_name) {
+                        swm_output_scale_remember(s, s->backend->ops->get_output_name(s->backend), sc);
+                    }
                     swm_layout_resize_viewport(&s->layout,
                                                (double)phys_w / sc,
                                                (double)phys_h / sc, sc);

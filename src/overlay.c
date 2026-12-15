@@ -213,10 +213,13 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_RESIZE_GROW:       snprintf(act_buf, act_sz, "grow window size"); break;
     case SWM_ACT_RESIZE_SHRINK:     snprintf(act_buf, act_sz, "shrink window size"); break;
     case SWM_ACT_CENTER_COLUMN:     snprintf(act_buf, act_sz, "center focused column"); break;
-    case SWM_ACT_TOGGLE_FLOATING: snprintf(act_buf, act_sz, "toggle floating window"); break;
-    case SWM_ACT_TOGGLE_STICKY:   snprintf(act_buf, act_sz, "toggle sticky PiP window"); break;
-    case SWM_ACT_TOGGLE_OVERVIEW: snprintf(act_buf, act_sz, "toggle Scale Windows overview"); break;
-    case SWM_ACT_CLOSE:           snprintf(act_buf, act_sz, "close focused window"); break;
+    case SWM_ACT_TOGGLE_FLOATING:   snprintf(act_buf, act_sz, "toggle floating window"); break;
+    case SWM_ACT_TOGGLE_STICKY:     snprintf(act_buf, act_sz, "toggle sticky PiP window"); break;
+    case SWM_ACT_TOGGLE_SCRATCHPAD: snprintf(act_buf, act_sz, "toggle scratchpad window"); break;
+    case SWM_ACT_TOGGLE_OVERVIEW:   snprintf(act_buf, act_sz, "toggle Scale Windows overview"); break;
+    case SWM_ACT_FOCUS_PREVIOUS:    snprintf(act_buf, act_sz, "focus previous window (MRU)"); break;
+    case SWM_ACT_SWITCH_KB_LAYOUT:  snprintf(act_buf, act_sz, "switch keyboard layout"); break;
+    case SWM_ACT_CLOSE:             snprintf(act_buf, act_sz, "close focused window"); break;
     case SWM_ACT_SHOW_HOTKEYS:    snprintf(act_buf, act_sz, "show this help overlay"); break;
     case SWM_ACT_RELOAD_CONFIG:   snprintf(act_buf, act_sz, "reload config.conf"); break;
     case SWM_ACT_OUTPUT_OFF:      snprintf(act_buf, act_sz, "turn display off (DPMS)"); break;

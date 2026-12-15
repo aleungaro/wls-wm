@@ -7,6 +7,8 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
+#define SWM_VERSION "0.16.0"
+
 /* Forward declarations */
 struct swm_server;
 struct swm_config;
@@ -180,6 +182,7 @@ struct swm_width_preset {
 struct swm_workspace;
 
 struct swm_view {
+    uint32_t id;
     struct swm_server *server;
     struct swm_surface *surface;
     struct wl_resource *xdg_surface;
@@ -201,6 +204,8 @@ struct swm_view {
     bool sticky;
     bool fullscreen;
     bool float_maximized;
+    bool urgent;
+    bool scratchpad_hidden;
     double saved_float_x, saved_float_y, saved_float_w, saved_float_h;
     uint32_t last_configure_serial;
     int32_t last_cfg_w;
@@ -314,6 +319,7 @@ struct swm_layout {
     /* Floating & sticky PiP windows (z-ordered front-to-back, head = topmost) */
     struct wl_list floating_views;
     struct swm_view *focused_floating;
+    struct swm_view *scratchpad_view;
     struct swm_view *cached_fullscreen_view;
 
     /* Exclusive struts reserved by wlr-layer-shell shelves */
@@ -359,6 +365,8 @@ void swm_layout_clear_parent_view(struct swm_layout *l, const struct swm_view *t
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view);
 void swm_layout_toggle_floating(struct swm_layout *l);
 void swm_layout_toggle_sticky(struct swm_layout *l);
+void swm_layout_toggle_scratchpad(struct swm_layout *l);
+struct swm_view *swm_layout_find_view_by_id(const struct swm_layout *l, uint32_t id);
 void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *cfg,
                                  struct swm_view *view);
 void swm_layout_focus_dir(struct swm_layout *l, int dir);
@@ -484,7 +492,10 @@ enum swm_action_type {
     SWM_ACT_CENTER_COLUMN,
     SWM_ACT_TOGGLE_FLOATING,
     SWM_ACT_TOGGLE_STICKY,
+    SWM_ACT_TOGGLE_SCRATCHPAD,
     SWM_ACT_TOGGLE_OVERVIEW,
+    SWM_ACT_FOCUS_PREVIOUS,
+    SWM_ACT_SWITCH_KB_LAYOUT,
     SWM_ACT_CLOSE,
     SWM_ACT_SHOW_HOTKEYS,
     SWM_ACT_RELOAD_CONFIG,
@@ -555,6 +566,11 @@ struct swm_config {
     bool natural_scroll;
     bool tap_to_click;
     double accel_speed; /* -1.0 .. 1.0 */
+    bool focus_follows_mouse;
+
+    /* Theme colors (0xRRGGBB) */
+    uint32_t background_color;
+    uint32_t focus_ring_color;
 
     /* XKB keyboard layout & repeat rate */
     char *xkb_layout;
@@ -618,6 +634,13 @@ enum swm_drag_mode {
     SWM_DRAG_NONE = 0,
     SWM_DRAG_MOVE = 1,
     SWM_DRAG_RESIZE = 2,
+};
+
+#define SWM_MAX_OUTPUT_SCALES 8
+
+struct swm_output_scale_entry {
+    char name[32];
+    double scale;
 };
 
 struct swm_server {
@@ -710,6 +733,8 @@ struct swm_server {
     uint32_t last_ptr_button_serial;
     struct swm_view *pointer_focus;
     struct swm_view *keyboard_focus;
+    struct swm_view *prev_keyboard_focus;
+    uint32_t next_view_id;
     struct swm_popup *popup_ptr_focus;
     struct swm_layer_surface *layer_kb_focus;
     struct swm_layer_surface *layer_ptr_focus;
@@ -757,6 +782,10 @@ struct swm_server {
     bool show_hotkeys;
     bool overlay_dirty;
 
+    /* Per-output remembered scales across switch-output */
+    struct swm_output_scale_entry output_scales[SWM_MAX_OUTPUT_SCALES];
+    int output_scale_count;
+
     /* Enlightenment-style hot-edge dwell state */
     struct wl_event_source *edge_timer;
     enum swm_edge_zone active_edge;
@@ -773,6 +802,7 @@ void swm_configure_all_views(struct swm_server *s);
 bool swm_wl_core_init(struct swm_server *s);
 void swm_wl_core_finish(struct swm_server *s);
 bool swm_seat_reload_xkb(struct swm_server *s);
+bool swm_seat_switch_kb_layout(struct swm_server *s);
 void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view);
 void swm_seat_set_layer_keyboard_focus(struct swm_server *s, struct swm_layer_surface *ls);
 void swm_seat_leave_lock_surface(struct swm_server *s);
@@ -941,6 +971,8 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
 size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap);
 size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector_type_id,
                                      char *buf, size_t cap);
+void swm_output_scale_remember(struct swm_server *s, const char *name, double scale);
+bool swm_output_scale_lookup(const struct swm_server *s, const char *name, double *out_scale);
 
 /* main.c */
 static inline void swm_pacing_schedule_redraw(struct swm_server *s) {

@@ -19,6 +19,26 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         swm_schedule_redraw(s);
         return true;
     }
+    if (strcmp(act, "focus-window") == 0) {
+        if (s->session_lock_active || !arg) return false;
+        char *end = NULL;
+        unsigned long id = strtoul(arg, &end, 10);
+        if (end == arg || *end != '\0' || id == 0 || id > UINT32_MAX) return false;
+        struct swm_view *target = swm_layout_find_view_by_id(&s->layout, (uint32_t)id);
+        if (!target) return false;
+        if (s->layout.overview_active) {
+            swm_layout_set_overview(&s->layout, false);
+        }
+        if (target->scratchpad_hidden) {
+            target->scratchpad_hidden = false;
+        }
+        swm_layout_focus_view(&s->layout, target);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, target);
+        swm_ipc_mark_dirty(s);
+        swm_schedule_redraw(s);
+        return true;
+    }
     if (strcmp(act, "focus-column") == 0) {
         if (s->session_lock_active || !arg) return false;
         char *end = NULL;
@@ -77,7 +97,10 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
     else if (strcmp(act, "center-column") == 0)         type = SWM_ACT_CENTER_COLUMN;
     else if (strcmp(act, "toggle-floating") == 0)       type = SWM_ACT_TOGGLE_FLOATING;
     else if (strcmp(act, "toggle-sticky") == 0)         type = SWM_ACT_TOGGLE_STICKY;
+    else if (strcmp(act, "toggle-scratchpad") == 0)     type = SWM_ACT_TOGGLE_SCRATCHPAD;
     else if (strcmp(act, "toggle-overview") == 0)       type = SWM_ACT_TOGGLE_OVERVIEW;
+    else if (strcmp(act, "focus-previous") == 0)        type = SWM_ACT_FOCUS_PREVIOUS;
+    else if (strcmp(act, "switch-kb-layout") == 0)      type = SWM_ACT_SWITCH_KB_LAYOUT;
     else if (strcmp(act, "close") == 0)                 type = SWM_ACT_CLOSE;
     else if (strcmp(act, "show-hotkeys") == 0)          type = SWM_ACT_SHOW_HOTKEYS;
     else if (strcmp(act, "reload-config") == 0)         type = SWM_ACT_RELOAD_CONFIG;
@@ -273,6 +296,16 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     _exit(127);
 }
 
+static void print_usage(void) {
+    printf("Usage: wls-wm [options] [WIDTH HEIGHT]\n"
+           "Options:\n"
+           "  -c, --config <path>   Load configuration from <path>\n"
+           "      --drm             Force bare-metal DRM/KMS backend\n"
+           "      --nested          Force nested Wayland window backend\n"
+           "  -h, --help            Show this help message and exit\n"
+           "  -v, --version         Print version and exit\n");
+}
+
 int main(int argc, char **argv) {
     int cli_w = 0;
     int cli_h = 0;
@@ -280,7 +313,13 @@ int main(int argc, char **argv) {
     int cli_backend = -1; /* -1 = config/auto, 0 = nested, 1 = drm */
 
     for (int i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("wls-wm " SWM_VERSION "\n");
+            return 0;
+        } else if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             config_path = argv[++i];
         } else if (strcmp(argv[i], "--drm") == 0) {
             cli_backend = 1;

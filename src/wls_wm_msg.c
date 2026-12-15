@@ -10,15 +10,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#define WLS_WM_MSG_VERSION "0.16.0"
+
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: wls-wm-msg [-s <socket>] <command> [args...]\n"
+            "Usage: wls-wm-msg [-s <socket>] [-h|--help] [-v|--version] <command> [args...]\n"
             "Commands:\n"
             "  get-state                  Print live compositor JSON state\n"
             "  get-windows                Print JSON array of mapped windows\n"
             "  subscribe                  Stream NDJSON state updates as they happen\n"
             "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1,\n"
-            "                             output-scale 1.5, switch-output [DP-1])\n");
+            "                             focus-window <id>, focus-previous, toggle-scratchpad,\n"
+            "                             switch-kb-layout, output-scale 1.5, switch-output [DP-1])\n");
 }
 
 static bool find_socket_path(char *out, size_t cap) {
@@ -79,6 +82,9 @@ int main(int argc, char **argv) {
             argi += 2;
         } else if (strcmp(argv[argi], "-h") == 0 || strcmp(argv[argi], "--help") == 0) {
             print_usage();
+            return 0;
+        } else if (strcmp(argv[argi], "-v") == 0 || strcmp(argv[argi], "--version") == 0) {
+            printf("wls-wm-msg " WLS_WM_MSG_VERSION "\n");
             return 0;
         } else {
             break;
