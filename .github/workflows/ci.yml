@@ -69,6 +69,9 @@ jobs:
       - name: Build and run unit/IPC tests
         run: make clean all test
 
+      - name: Run ASan + UBSan soak tests
+        run: make soak
+
       - name: Verify staged install and uninstall
         run: |
           make DESTDIR=/tmp/wls-wm-stage PREFIX=/usr install
