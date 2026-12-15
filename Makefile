@@ -84,7 +84,7 @@ CORE_OBJS  := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 VK_OBJS    := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(VK_SRCS))
 PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
-.PHONY: all clean test check-core install uninstall
+.PHONY: all clean test soak check-core install uninstall
 
 all: $(BUILD)/wls-wm $(BUILD)/wls-wm-msg
 
@@ -141,6 +141,9 @@ $(BUILD)/ext-idle-notify-v1-protocol.c: $(PROTO)/ext-idle-notify-v1.xml | $(BUIL
 $(BUILD)/ext-session-lock-v1-server-protocol.h: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
 	$(SCANNER) server-header $< $@
 
+$(BUILD)/ext-session-lock-v1-client-protocol.h: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
+	$(SCANNER) client-header $< $@
+
 $(BUILD)/ext-session-lock-v1-protocol.c: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
@@ -170,6 +173,9 @@ $(BUILD)/primary-selection-unstable-v1-protocol.c: $(PROTO)/primary-selection-un
 
 $(BUILD)/wlr-screencopy-unstable-v1-server-protocol.h: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
 	$(SCANNER) server-header $< $@
+
+$(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
+	$(SCANNER) client-header $< $@
 
 $(BUILD)/wlr-screencopy-unstable-v1-protocol.c: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
@@ -236,6 +242,15 @@ $(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/sp
 
 test: $(BUILD)/test_core
 	./$(BUILD)/test_core
+
+SOAK_SANITIZE := -fsanitize=address,undefined -fno-omit-frame-pointer
+
+# High-iteration ASan + UBSan + LSan soak & stress test suite
+$(BUILD)/test_soak: tests/test_soak.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(BUILD)/ext-session-lock-v1-client-protocol.h $(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h | $(BUILD)
+	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
+
+soak: $(BUILD)/test_soak
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_soak
 
 install: all
 	install -Dm755 $(BUILD)/wls-wm $(DESTDIR)$(PREFIX)/bin/wls-wm

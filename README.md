@@ -1,6 +1,6 @@
 # wls-wm — Wayland Simple Window Manager
 
-**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.14.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.15.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
@@ -27,9 +27,10 @@ sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc
 ## Build, Test & Install
 
 ```bash
-make clean all test   # Clean build (wls-wm + wls-wm-msg) and run all unit & live IPC tests
-make                  # Build ./build/wls-wm and ./build/wls-wm-msg
-make test             # Build and run ./build/test_core
+make clean all test soak  # Clean build (wls-wm + wls-wm-msg), unit tests, and ASan+UBSan soak suite
+make                      # Build ./build/wls-wm and ./build/wls-wm-msg
+make test                 # Build and run ./build/test_core
+make soak                 # Build and run ./build/test_soak under AddressSanitizer + UBSan + LSan
 ```
 
 ### Install / Uninstall

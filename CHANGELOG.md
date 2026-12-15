@@ -2,6 +2,14 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.15.0 (2026-12-15)
+- **Automated ASan + UBSan Soak & Stress Suite (`make soak`):**
+  - Added `tests/test_soak.c` and the `make soak` target compiling with `-fsanitize=address,undefined -fno-omit-frame-pointer` and running with LeakSanitizer + UBSan `halt_on_error=1`.
+  - Exercises 500× window open/map/focus/resize/maximize/fullscreen/float/sticky/close + workspace switching & dynamic pruning cycles, 200× `output-scale` (`0.5..4.0`) + cursor re-rasterization & SHM cursor upload cycles (including extreme sizes/hotspots), 200× real-wire `ext-session-lock-v1` lock/unlock/crash-lock cycles (verifying fail-closed lock state, DnD cancellation, `wlr-screencopy-v1` failure, and IME deactivation), 200× Unix socket IPC bursts (`get-state`, `get-windows`, `subscribe`, `action`) + malformed/oversized payloads, 200× valid/invalid config reload cycles, and edge-case stress on `swm_screencopy_can_queue`, `swm_screencopy_blend_cursor`, `swm_text_input_clamp_offset`, and `swm_pacing_schedule_redraw` deferred/wake cycles.
+- **Soak-Uncovered Fixes:**
+  - Fixed redundant trailing empty workspace retention in `maintain_dynamic_workspaces()` (`src/layout.c`) when the active workspace becomes empty while an empty trailing workspace already follows it.
+  - Fixed 32-bit signed integer overflow UB in `swm_screencopy_blend_cursor()` (`src/protocols_ext.c`) by promoting relative cursor-to-capture coordinate and stride math to 64-bit (`int64_t` / `uint64_t`).
+
 ## v0.14.1 (2026-12-15)
 - **Security Hardening:**
   - Capped `zwlr_screencopy_manager_v1` `copy_with_damage` queue to `SWM_MAX_SCREENCOPY_PENDING` (16), failing excess frames cleanly to prevent compositor freeze/DoS.

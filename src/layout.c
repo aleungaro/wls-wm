@@ -84,6 +84,19 @@ static void maintain_dynamic_workspaces(struct swm_layout *l) {
     if (wl_list_empty(&l->workspaces)) {
         l->active_ws = create_workspace(l);
     } else {
+        /* Prune redundant trailing empty workspace when the preceding workspace is also empty */
+        while (l->workspace_count > 1) {
+            struct swm_workspace *last = wl_container_of(l->workspaces.prev, last, link);
+            struct swm_workspace *prev = wl_container_of(last->link.prev, prev, link);
+            if (!workspace_has_views(l, last) && !workspace_has_views(l, prev) &&
+                last != l->active_ws) {
+                wl_list_remove(&last->link);
+                free(last);
+                l->workspace_count--;
+            } else {
+                break;
+            }
+        }
         struct swm_workspace *last = wl_container_of(l->workspaces.prev, last, link);
         if (workspace_has_views(l, last)) {
             create_workspace(l);

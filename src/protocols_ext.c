@@ -1017,24 +1017,24 @@ void swm_screencopy_blend_cursor(uint32_t *dst_pixels, uint32_t dst_stride_bytes
                                  const uint32_t *cursor_pixels,
                                  int32_t cur_x, int32_t cur_y) {
     if (!dst_pixels || !cursor_pixels || cap_w == 0 || cap_h == 0) return;
-    if (dst_stride_bytes < cap_w * 4u) return;
+    if ((uint64_t)dst_stride_bytes < (uint64_t)cap_w * 4ULL) return;
 
-    int32_t rel_x = cur_x - (int32_t)cap_x;
-    int32_t rel_y = cur_y - (int32_t)cap_y;
+    int64_t rel_x = (int64_t)cur_x - (int64_t)cap_x;
+    int64_t rel_y = (int64_t)cur_y - (int64_t)cap_y;
 
-    int32_t cy_start = rel_y < 0 ? -rel_y : 0;
-    int32_t cx_start = rel_x < 0 ? -rel_x : 0;
-    int32_t cy_end = SWM_CURSOR_SIZE;
-    int32_t cx_end = SWM_CURSOR_SIZE;
-    if (rel_y + cy_end > (int32_t)cap_h) cy_end = (int32_t)cap_h - rel_y;
-    if (rel_x + cx_end > (int32_t)cap_w) cx_end = (int32_t)cap_w - rel_x;
+    int64_t cy_start = rel_y < 0 ? -rel_y : 0;
+    int64_t cx_start = rel_x < 0 ? -rel_x : 0;
+    int64_t cy_end = SWM_CURSOR_SIZE;
+    int64_t cx_end = SWM_CURSOR_SIZE;
+    if (rel_y + cy_end > (int64_t)cap_h) cy_end = (int64_t)cap_h - rel_y;
+    if (rel_x + cx_end > (int64_t)cap_w) cx_end = (int64_t)cap_w - rel_x;
     if (cy_start >= cy_end || cx_start >= cx_end) return;
 
     uint8_t *dst_base = (uint8_t *)dst_pixels;
-    for (int32_t cy = cy_start; cy < cy_end; cy++) {
+    for (int64_t cy = cy_start; cy < cy_end; cy++) {
         uint32_t *dst_row = (uint32_t *)(dst_base + (size_t)(rel_y + cy) * dst_stride_bytes);
         const uint32_t *src_row = cursor_pixels + (size_t)cy * SWM_CURSOR_SIZE;
-        for (int32_t cx = cx_start; cx < cx_end; cx++) {
+        for (int64_t cx = cx_start; cx < cx_end; cx++) {
             uint32_t sp = src_row[cx];
             uint32_t sa = (sp >> 24) & 0xFFu;
             if (sa == 0u) continue;
