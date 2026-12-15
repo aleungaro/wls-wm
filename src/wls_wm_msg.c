@@ -10,7 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.16.0"
+#define WLS_WM_MSG_VERSION "0.17.0"
 
 static void print_usage(void) {
     fprintf(stderr,

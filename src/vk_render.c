@@ -51,6 +51,7 @@ struct swm_vk_texture {
     VkFormat format;
     bool is_dmabuf;
     bool initialized;
+    bool needs_initial_layout;
     struct swm_vk_texture *retire_next;
 };
 
@@ -65,6 +66,7 @@ struct swm_vk {
     bool has_dmabuf_ext;
     bool has_drm_mod_ext;
     bool has_foreign_queue_ext;
+    bool drm_sync_submit;
     PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props;
 
     VkSurfaceKHR surface;
@@ -82,6 +84,8 @@ struct swm_vk {
     VkDescriptorPool desc_pool;
     VkPipelineLayout pipe_layout;
     VkPipeline pipeline;
+    VkPipeline pipeline_opaque;
+    VkPipeline bound_pipeline;
     VkSampler sampler;
 
     VkCommandPool cmd_pool;
@@ -120,6 +124,7 @@ struct swm_vk {
     bool swap_can_transfer_src;
     bool has_rendered_frame;
     uint32_t last_rendered_img_idx;
+    uint32_t last_rendered_frame_idx;
     VkBuffer readback_buf;
     VkDeviceMemory readback_mem;
     void *readback_ptr;
@@ -634,7 +639,7 @@ static bool create_pipeline(struct swm_vk *vk) {
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
     };
     /* Premultiplied alpha blending */
-    VkPipelineColorBlendAttachmentState cba = {
+    VkPipelineColorBlendAttachmentState cba_blend = {
         .blendEnable = VK_TRUE,
         .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -645,10 +650,21 @@ static bool create_pipeline(struct swm_vk *vk) {
         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
     };
-    VkPipelineColorBlendStateCreateInfo cb = {
+    VkPipelineColorBlendStateCreateInfo cb_blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1,
-        .pAttachments = &cba,
+        .pAttachments = &cba_blend,
+    };
+    /* Non-blending opaque fast path (skips ROP read-modify-write for opaque unrounded draws) */
+    VkPipelineColorBlendAttachmentState cba_opaque = {
+        .blendEnable = VK_FALSE,
+        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    };
+    VkPipelineColorBlendStateCreateInfo cb_opaque = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1,
+        .pAttachments = &cba_opaque,
     };
     VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn = {
@@ -657,7 +673,7 @@ static bool create_pipeline(struct swm_vk *vk) {
         .pDynamicStates = dyn_states,
     };
 
-    VkGraphicsPipelineCreateInfo gpci = {
+    VkGraphicsPipelineCreateInfo gpci_base = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2,
         .pStages = stages,
@@ -666,16 +682,26 @@ static bool create_pipeline(struct swm_vk *vk) {
         .pViewportState = &vp,
         .pRasterizationState = &rs,
         .pMultisampleState = &ms,
-        .pColorBlendState = &cb,
+        .pColorBlendState = &cb_blend,
         .pDynamicState = &dyn,
         .layout = vk->pipe_layout,
         .renderPass = vk->render_pass,
         .subpass = 0,
     };
-    VkResult res = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->pipeline);
+    VkGraphicsPipelineCreateInfo gpcis[2] = { gpci_base, gpci_base };
+    gpcis[1].pColorBlendState = &cb_opaque;
+    VkPipeline pipes[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkResult res = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 2, gpcis, NULL, pipes);
     vkDestroyShaderModule(vk->device, vs, NULL);
     vkDestroyShaderModule(vk->device, fs, NULL);
-    return res == VK_SUCCESS;
+    if (res != VK_SUCCESS) {
+        if (pipes[0]) vkDestroyPipeline(vk->device, pipes[0], NULL);
+        if (pipes[1]) vkDestroyPipeline(vk->device, pipes[1], NULL);
+        return false;
+    }
+    vk->pipeline = pipes[0];
+    vk->pipeline_opaque = pipes[1];
+    return true;
 }
 
 static bool has_device_ext(VkPhysicalDevice pd, const char *name) {
@@ -1094,15 +1120,9 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
         destroy_texture_now(vk, tex);
         return false;
     }
-    /* Vulkan owns dup_fd upon successful import */
+    /* Vulkan owns dup_fd upon successful import; defer initial layout transition to next frame */
     vkBindImageMemory(vk->device, tex->image, tex->memory, 0);
-
-    VkCommandBuffer cmd = begin_oneshot_cmd(vk);
-    transition_image(cmd, tex->image,
-                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     0, VK_ACCESS_SHADER_READ_BIT,
-                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    end_oneshot_cmd(vk, cmd);
+    tex->needs_initial_layout = true;
 
     VkImageViewCreateInfo ivci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1277,7 +1297,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "wls-wm",
-        .applicationVersion = VK_MAKE_VERSION(0, 12, 0),
+        .applicationVersion = VK_MAKE_VERSION(0, 17, 0),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {
@@ -1452,6 +1472,14 @@ static bool import_drm_scanout_fbs(struct swm_vk *vk, const struct swm_drm_fb_de
             .drmFormatModifierPlaneCount = 1,
             .pPlaneLayouts = &plane_layout,
         };
+        if (!swm_drm_scanout_modifier_supported(fbs[i].modifier, vk->has_drm_mod_ext)) {
+            fprintf(stderr, "[vk-drm] non-linear scanout modifier 0x%llx requires "
+                            "VK_EXT_image_drm_format_modifier\n",
+                    (unsigned long long)fbs[i].modifier);
+            close(dup_fd);
+            destroy_swapchain(vk);
+            return false;
+        }
         bool use_mod = vk->has_drm_mod_ext && (fbs[i].modifier != DRM_FORMAT_MOD_INVALID);
         VkImageCreateInfo img_ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1571,7 +1599,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "wls-wm",
-        .applicationVersion = VK_MAKE_VERSION(0, 12, 0),
+        .applicationVersion = VK_MAKE_VERSION(0, 17, 0),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {
@@ -1613,6 +1641,8 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         dev_exts[dev_ext_cnt++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
         vk->has_foreign_queue_ext = true;
     }
+    vk->drm_sync_submit = swm_vk_should_sync_drm_submit(
+        vk->has_foreign_queue_ext, getenv("WLS_WM_SYNC_SUBMIT"));
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -1750,6 +1780,7 @@ void swm_vk_destroy(struct swm_vk *vk) {
             if (vk->in_flight[i]) vkDestroyFence(vk->device, vk->in_flight[i], NULL);
         }
         destroy_swapchain(vk);
+        if (vk->pipeline_opaque) vkDestroyPipeline(vk->device, vk->pipeline_opaque, NULL);
         if (vk->pipeline) vkDestroyPipeline(vk->device, vk->pipeline, NULL);
         if (vk->pipe_layout) vkDestroyPipelineLayout(vk->device, vk->pipe_layout, NULL);
         if (vk->desc_pool) vkDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
@@ -1768,6 +1799,12 @@ void swm_vk_destroy(struct swm_vk *vk) {
 
 static void draw_quad(VkCommandBuffer cmd, struct swm_vk *vk,
                       VkDescriptorSet ds, const struct swm_push_constants *pc) {
+    bool use_opaque = swm_vk_use_opaque_pipeline(pc->mode, pc->opaque != 0u, pc->radius_bw[0]);
+    VkPipeline want = (use_opaque && vk->pipeline_opaque) ? vk->pipeline_opaque : vk->pipeline;
+    if (vk->bound_pipeline != want) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
+        vk->bound_pipeline = want;
+    }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk->pipe_layout, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(cmd, vk->pipe_layout,
@@ -1950,11 +1987,17 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
             if (!surf->vk_tex || !surf->vk_tex->is_dmabuf) continue;
             if (!surface_needs_dmabuf_barrier(s, surf)) continue;
 
+            VkImageLayout old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (acquire && surf->vk_tex->needs_initial_layout) {
+                old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                surf->vk_tex->needs_initial_layout = false;
+            }
+
             img_bars[cnt++] = (VkImageMemoryBarrier){
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .srcAccessMask = acquire ? 0u : VK_ACCESS_SHADER_READ_BIT,
                 .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0u,
-                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .oldLayout = old_layout,
                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : vk->gfx_family,
                 .dstQueueFamilyIndex = acquire ? vk->gfx_family : VK_QUEUE_FAMILY_FOREIGN_EXT,
@@ -1971,16 +2014,37 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
         }
     }
     if (!vk->has_foreign_queue_ext && acquire) {
+        VkImageMemoryBarrier init_bars[64];
+        uint32_t init_cnt = 0;
         bool any_dmabuf = false;
         struct swm_surface *surf;
         wl_list_for_each(surf, &s->surfaces, link) {
-            if (surf->vk_tex && surf->vk_tex->is_dmabuf &&
-                surface_needs_dmabuf_barrier(s, surf)) {
-                any_dmabuf = true;
-                break;
+            if (!surf->vk_tex || !surf->vk_tex->is_dmabuf) continue;
+            if (!surface_needs_dmabuf_barrier(s, surf)) continue;
+            any_dmabuf = true;
+            if (surf->vk_tex->needs_initial_layout) {
+                init_bars[init_cnt++] = (VkImageMemoryBarrier){
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .srcAccessMask = 0,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = surf->vk_tex->image,
+                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+                };
+                surf->vk_tex->needs_initial_layout = false;
+                if (init_cnt == 64) {
+                    vkCmdPipelineBarrier(cmd,
+                                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                         0, 0, NULL, 0, NULL, init_cnt, init_bars);
+                    init_cnt = 0;
+                }
             }
         }
-        if (any_dmabuf) {
+        if (any_dmabuf || init_cnt > 0) {
             VkMemoryBarrier dmabuf_barrier = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -1989,7 +2053,10 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
             vkCmdPipelineBarrier(cmd,
                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 1, &dmabuf_barrier, 0, NULL, 0, NULL);
+                                 0,
+                                 any_dmabuf ? 1u : 0u, any_dmabuf ? &dmabuf_barrier : NULL,
+                                 0, NULL,
+                                 init_cnt, init_cnt > 0 ? init_bars : NULL);
         }
     }
 }
@@ -2017,7 +2084,7 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
         .pClearValues = &clear,
     };
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipeline);
+    vk->bound_pipeline = VK_NULL_HANDLE;
 
     VkViewport vp = {
         .width = (float)vk->swap_extent.width,
@@ -2423,6 +2490,7 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     };
     vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]);
     vk->last_rendered_img_idx = img_idx;
+    vk->last_rendered_frame_idx = fi;
     vk->has_rendered_frame = true;
 
     VkPresentInfoKHR pi = {
@@ -2500,14 +2568,17 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
     if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
         return false;
     }
-    /* Wait for scanout BO completion before handing to drmModePageFlip */
-    vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
-    drain_retired_textures(vk, fi);
-    vk->staging_used[fi] = 0;
+    if (vk->drm_sync_submit) {
+        /* Explicit synchronous wait when foreign-queue sync is unavailable or WLS_WM_SYNC_SUBMIT=1 */
+        vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+        drain_retired_textures(vk, fi);
+        vk->staging_used[fi] = 0;
+    }
 
     vk->frame_idx = (fi + 1) % MAX_FRAMES_IN_FLIGHT;
     vk->frame_fence_waited = false;
     vk->last_rendered_img_idx = fb_idx;
+    vk->last_rendered_frame_idx = fi;
     vk->has_rendered_frame = true;
     return true;
 }
@@ -2609,17 +2680,31 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
     VkDeviceSize byte_size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
     if (!ensure_readback_buf(vk, byte_size)) return false;
 
+    /* Ensure the last rendered frame has completed before copying from its scanout image */
+    vkWaitForFences(vk->device, 1, &vk->in_flight[vk->last_rendered_frame_idx],
+                    VK_TRUE, UINT64_MAX);
+
     VkImage src_img = vk->swap_images[vk->last_rendered_img_idx];
     VkImageLayout orig_layout = vk->is_drm
         ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    bool foreign_xfer = vk->is_drm && vk->has_foreign_queue_ext;
 
     VkCommandBuffer cmd = begin_oneshot_cmd(vk);
-    transition_image(cmd, src_img,
-                     orig_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_ACCESS_TRANSFER_READ_BIT,
-                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageMemoryBarrier pre_bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = orig_layout,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = foreign_xfer ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = foreign_xfer ? vk->gfx_family : VK_QUEUE_FAMILY_IGNORED,
+        .image = src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &pre_bar);
 
     VkBufferImageCopy region = {
         .bufferOffset = 0,
@@ -2632,11 +2717,21 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
     vkCmdCopyImageToBuffer(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            vk->readback_buf, 1, &region);
 
-    transition_image(cmd, src_img,
-                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, orig_layout,
-                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT,
-                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkImageMemoryBarrier post_bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .newLayout = orig_layout,
+        .srcQueueFamilyIndex = foreign_xfer ? vk->gfx_family : VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = foreign_xfer ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
+        .image = src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, NULL, 0, NULL, 1, &post_bar);
     end_oneshot_cmd(vk, cmd);
 
     if (!vk->readback_coherent) {

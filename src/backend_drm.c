@@ -81,6 +81,7 @@ struct drm_backend {
     int scanout_fds[DRM_FB_COUNT];
     uint32_t back_idx;
     bool page_flip_pending;
+    bool force_linear_scanout;
 
     /* Active and pending direct-scanout client buffers (SS3 + GP9) */
     struct drm_scanout_slot scanout_active;
@@ -1193,27 +1194,93 @@ static bool alloc_scanout_fb_set(struct drm_backend *drm, uint32_t w, uint32_t h
                                  struct gbm_bo *bos[DRM_FB_COUNT],
                                  uint32_t fbs[DRM_FB_COUNT],
                                  int fds[DRM_FB_COUNT],
-                                 struct swm_drm_fb_desc descs[DRM_FB_COUNT]) {
+                                 struct swm_drm_fb_desc descs[DRM_FB_COUNT],
+                                 bool force_linear) {
     for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
         bos[i] = NULL;
         fbs[i] = 0;
         fds[i] = -1;
     }
 
+    bool want_linear = force_linear || (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
+
     for (uint32_t i = 0; i < DRM_FB_COUNT; i++) {
-        struct gbm_bo *bo = gbm_bo_create(
-            drm->gbm, w, h, GBM_FORMAT_XRGB8888,
-            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
-        if (!bo) {
-            bo = gbm_bo_create(drm->gbm, w, h, GBM_FORMAT_XRGB8888,
-                               GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+        struct gbm_bo *bo = NULL;
+        uint32_t fb_id = 0;
+        uint32_t stride = 0;
+        uint32_t offset = 0;
+        uint64_t mod = DRM_FORMAT_MOD_INVALID;
+
+        /* Prefer single-plane tiled scanout BOs for lower GPU memory bandwidth/power */
+        if (!want_linear) {
+            struct gbm_bo *tiled = gbm_bo_create(
+                drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+            if (tiled) {
+                if (gbm_bo_get_plane_count(tiled) == 1) {
+                    uint32_t handle = gbm_bo_get_handle(tiled).u32;
+                    stride = gbm_bo_get_stride(tiled);
+                    offset = gbm_bo_get_offset(tiled, 0);
+                    mod    = gbm_bo_get_modifier(tiled);
+
+                    uint32_t handles[4] = { handle, 0, 0, 0 };
+                    uint32_t pitches[4] = { stride, 0, 0, 0 };
+                    uint32_t offsets[4] = { offset, 0, 0, 0 };
+                    uint64_t mods[4]    = { mod, 0, 0, 0 };
+                    if (mod != DRM_FORMAT_MOD_INVALID &&
+                        drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                                   handles, pitches, offsets, mods,
+                                                   &fb_id, DRM_MODE_FB_MODIFIERS) == 0) {
+                        bo = tiled;
+                    }
+                }
+                if (!bo) {
+                    gbm_bo_destroy(tiled);
+                    want_linear = true;
+                }
+            } else {
+                want_linear = true;
+            }
         }
+
         if (!bo) {
-            fprintf(stderr, "[drm] gbm_bo_create failed for scanout[%u] (%ux%u)\n", i, w, h);
-            free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
-            return false;
+            bo = gbm_bo_create(
+                drm->gbm, w, h, GBM_FORMAT_XRGB8888,
+                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+            if (!bo) {
+                fprintf(stderr, "[drm] gbm_bo_create failed for scanout[%u] (%ux%u)\n", i, w, h);
+                free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
+                return false;
+            }
+            uint32_t handle = gbm_bo_get_handle(bo).u32;
+            stride = gbm_bo_get_stride(bo);
+            offset = gbm_bo_get_offset(bo, 0);
+            mod    = gbm_bo_get_modifier(bo);
+
+            uint32_t handles[4] = { handle, 0, 0, 0 };
+            uint32_t pitches[4] = { stride, 0, 0, 0 };
+            uint32_t offsets[4] = { offset, 0, 0, 0 };
+            uint64_t mods[4]    = { mod, 0, 0, 0 };
+            int ret = -1;
+            if (mod != DRM_FORMAT_MOD_INVALID) {
+                ret = drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                                 handles, pitches, offsets, mods,
+                                                 &fb_id, DRM_MODE_FB_MODIFIERS);
+            }
+            if (ret != 0) {
+                ret = drmModeAddFB2(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
+                                    handles, pitches, offsets, &fb_id, 0);
+            }
+            if (ret != 0) {
+                fprintf(stderr, "[drm] drmModeAddFB2 failed for scanout[%u]\n", i);
+                gbm_bo_destroy(bo);
+                free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
+                return false;
+            }
         }
+
         bos[i] = bo;
+        fbs[i] = fb_id;
 
         int fd = gbm_bo_get_fd(bo);
         if (fd < 0) {
@@ -1222,31 +1289,6 @@ static bool alloc_scanout_fb_set(struct drm_backend *drm, uint32_t w, uint32_t h
             return false;
         }
         fds[i] = fd;
-
-        uint32_t handle = gbm_bo_get_handle(bo).u32;
-        uint32_t stride = gbm_bo_get_stride(bo);
-        uint32_t offset = gbm_bo_get_offset(bo, 0);
-        uint64_t mod    = gbm_bo_get_modifier(bo);
-
-        uint32_t handles[4] = { handle, 0, 0, 0 };
-        uint32_t pitches[4] = { stride, 0, 0, 0 };
-        uint32_t offsets[4] = { offset, 0, 0, 0 };
-        uint64_t mods[4]    = { mod, 0, 0, 0 };
-        int ret = -1;
-        if (mod != DRM_FORMAT_MOD_INVALID) {
-            ret = drmModeAddFB2WithModifiers(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
-                                             handles, pitches, offsets, mods,
-                                             &fbs[i], DRM_MODE_FB_MODIFIERS);
-        }
-        if (ret != 0) {
-            ret = drmModeAddFB2(drm->drm_fd, w, h, DRM_FORMAT_XRGB8888,
-                                handles, pitches, offsets, &fbs[i], 0);
-        }
-        if (ret != 0) {
-            fprintf(stderr, "[drm] drmModeAddFB2 failed for scanout[%u]\n", i);
-            free_scanout_fb_set(drm->drm_fd, bos, fbs, fds);
-            return false;
-        }
 
         descs[i] = (struct swm_drm_fb_desc){
             .dmabuf_fd = fd,
@@ -1326,7 +1368,8 @@ static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int r
     return true;
 }
 
-static bool alloc_scanout_buffers(struct drm_backend *drm, struct swm_drm_fb_desc *out_descs) {
+static bool alloc_scanout_buffers(struct drm_backend *drm, struct swm_drm_fb_desc *out_descs,
+                                  bool force_linear) {
     drm->gbm = gbm_create_device(drm->drm_fd);
     if (!drm->gbm) {
         fprintf(stderr, "[drm] gbm_create_device failed\n");
@@ -1334,7 +1377,7 @@ static bool alloc_scanout_buffers(struct drm_backend *drm, struct swm_drm_fb_des
     }
     return alloc_scanout_fb_set(drm, drm->mode.hdisplay, drm->mode.vdisplay,
                                 drm->scanout_bos, drm->scanout_fbs,
-                                drm->scanout_fds, out_descs);
+                                drm->scanout_fds, out_descs, force_linear);
 }
 
 /* ---------- Backend Ops ---------- */
@@ -1454,13 +1497,25 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     uint32_t new_fbs[DRM_FB_COUNT];
     int new_fds[DRM_FB_COUNT];
     struct swm_drm_fb_desc new_descs[DRM_FB_COUNT];
+    bool tried_linear = drm->force_linear_scanout || (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
     if (!alloc_scanout_fb_set(drm, new_mode.hdisplay, new_mode.vdisplay,
-                              new_bos, new_fbs, new_fds, new_descs)) {
+                              new_bos, new_fbs, new_fds, new_descs, tried_linear)) {
         return false;
     }
 
     /* Rebind Vulkan scanout FBs BEFORE touching the active CRTC/cursor */
-    if (!swm_vk_rebind_drm_fbs(s->vk, new_descs, DRM_FB_COUNT)) {
+    bool rebound = swm_vk_rebind_drm_fbs(s->vk, new_descs, DRM_FB_COUNT);
+    if (!rebound && !tried_linear) {
+        fprintf(stderr, "[drm] switch-output: tiled scanout Vulkan import failed for %s; retrying linear\n",
+                new_name);
+        free_scanout_fb_set(drm->drm_fd, new_bos, new_fbs, new_fds);
+        drm->force_linear_scanout = true;
+        if (alloc_scanout_fb_set(drm, new_mode.hdisplay, new_mode.vdisplay,
+                                 new_bos, new_fbs, new_fds, new_descs, true)) {
+            rebound = swm_vk_rebind_drm_fbs(s->vk, new_descs, DRM_FB_COUNT);
+        }
+    }
+    if (!rebound) {
         fprintf(stderr, "[drm] switch-output: swm_vk_rebind_drm_fbs failed for %s\n", new_name);
         rebind_old_scanout_fbs(drm);
         free_scanout_fb_set(drm->drm_fd, new_bos, new_fbs, new_fds);
@@ -1848,13 +1903,25 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     }
 
     struct swm_drm_fb_desc fb_descs[DRM_FB_COUNT];
-    if (!alloc_scanout_buffers(drm, fb_descs)) {
+    bool tried_linear = (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
+    drm->force_linear_scanout = tried_linear;
+    if (!alloc_scanout_buffers(drm, fb_descs, tried_linear)) {
         drm_destroy(&drm->base);
         return NULL;
     }
 
     /* Initialize headless Vulkan targeting the GBM scanout BOs */
     s->vk = swm_vk_create_drm(drm->drm_fd, fb_descs, DRM_FB_COUNT);
+    if (!s->vk && !tried_linear) {
+        fprintf(stderr, "[drm] tiled scanout Vulkan import failed; retrying with linear BOs\n");
+        free_scanout_fb_set(drm->drm_fd, drm->scanout_bos, drm->scanout_fbs, drm->scanout_fds);
+        drm->force_linear_scanout = true;
+        if (alloc_scanout_fb_set(drm, drm->mode.hdisplay, drm->mode.vdisplay,
+                                 drm->scanout_bos, drm->scanout_fbs,
+                                 drm->scanout_fds, fb_descs, true)) {
+            s->vk = swm_vk_create_drm(drm->drm_fd, fb_descs, DRM_FB_COUNT);
+        }
+    }
     if (!s->vk) {
         fprintf(stderr, "[drm] failed to initialize headless Vulkan DRM renderer\n");
         drm_destroy(&drm->base);

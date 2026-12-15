@@ -2,6 +2,13 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.0 (2026-12-15)
+- **Deep GPU & Power Optimization:**
+  - **Single-Plane Tiled GBM Scanout BOs with Linear Fallback:** `alloc_scanout_fb_set()` now prefers single-plane tiled GBM scanout buffers (`GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING`) verified with `gbm_bo_get_plane_count(bo) == 1` and `drmModeAddFB2WithModifiers()`, reducing GPU memory bandwidth and power consumption on bare-metal DRM/KMS. Automatically falls back to `GBM_BO_USE_LINEAR` if tiled allocation, modifier FB creation, or Vulkan import (`VK_EXT_image_drm_format_modifier`) fails, or when `WLS_WM_LINEAR_SCANOUT` is set.
+  - **Non-Blending Opaque Vulkan Pipeline:** Added `pipeline_opaque` (`blendEnable = VK_FALSE`) sharing `pipe_layout` and shaders, dynamically bound for opaque unrounded surface draws (`is_opaque && radius <= 0 && mode == 0`) with bound-pipeline tracking to skip redundant `vkCmdBindPipeline()` calls and eliminate ROP read-modify-write bandwidth.
+  - **Non-Blocking DRM Frame Pipelining:** Removed the per-frame synchronous `vkWaitForFences()` stall after `vkQueueSubmit()` in `swm_vk_render_drm_frame()` when `VK_EXT_queue_family_foreign` is available (relying on `prepare_frame_slot()` 2-frame slot fencing and implicit DMA-BUF reservation sync on `drmModePageFlip()`, with `WLS_WM_SYNC_SUBMIT=1` opt-in for quirky drivers), while preserving explicit frame-fence synchronization and foreign-queue ownership handoff in `swm_vk_readback_region()`.
+  - **Deferred DMA-BUF Initial Layout Transition:** Replaced the synchronous `end_oneshot_cmd()` (`vkQueueWaitIdle()`) inside `swm_vk_import_dmabuf()` with a per-texture `needs_initial_layout` flag that performs the `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` transition inside `barrier_dmabuf_surfaces()` on the next frame's command buffer.
+
 ## v0.16.0 (2026-12-15)
 - **Daily-Driver Ergonomics Polish:**
   - **Interactive Keyboard Layout Switching (`switch-kb-layout`):** Added `SWM_ACT_SWITCH_KB_LAYOUT` (`switch-kb-layout`) for keybindings and IPC (`wls-wm-msg action switch-kb-layout`), cycling XKB layout groups (`mods_group`), updating `xkb_state`, broadcasting modifiers to clients, and refreshing IPC `kb_layout`.

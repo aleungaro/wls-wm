@@ -7,7 +7,7 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define SWM_VERSION "0.16.0"
+#define SWM_VERSION "0.17.0"
 
 /* Forward declarations */
 struct swm_server;
@@ -929,6 +929,23 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
 struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz);
 void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t state,
                                xkb_keysym_t sym, uint32_t mods);
+
+/* v0.17.0 GPU & DRM optimization helpers */
+static inline bool swm_vk_use_opaque_pipeline(uint32_t mode, bool is_opaque, float radius) {
+    return mode == 0u && is_opaque && radius <= 0.0f;
+}
+
+static inline bool swm_drm_scanout_modifier_supported(uint64_t modifier, bool has_drm_mod_ext) {
+    /* DRM_FORMAT_MOD_LINEAR == 0, DRM_FORMAT_MOD_INVALID == 0x00ffffffffffffffULL */
+    bool is_nonlinear = (modifier != 0ULL && modifier != 0x00ffffffffffffffULL);
+    return !is_nonlinear || has_drm_mod_ext;
+}
+
+static inline bool swm_vk_should_sync_drm_submit(bool has_foreign_queue_ext, const char *sync_env) {
+    if (!has_foreign_queue_ext) return true;
+    return sync_env != NULL && sync_env[0] != '\0' &&
+           !(sync_env[0] == '0' && sync_env[1] == '\0');
+}
 
 /* vk_render.c */
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,

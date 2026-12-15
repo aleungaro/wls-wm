@@ -1699,6 +1699,39 @@ static void test_v0160_ergonomics_polish(void) {
     printf("[PASS] v0.16.0 ergonomics (config, kb-layout, urgent, window id, scratchpad, scale memory)\n");
 }
 
+static void test_v0170_gpu_and_drm_optimizations(void) {
+    /* 1. Version constant */
+    assert(strcmp(SWM_VERSION, "0.17.0") == 0);
+
+    /* 2. Opaque non-blending pipeline selection predicate */
+    assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
+    assert(swm_vk_use_opaque_pipeline(0u, true, -1.0f));
+    assert(!swm_vk_use_opaque_pipeline(0u, true, 8.0f));   /* rounded corners need alpha AA */
+    assert(!swm_vk_use_opaque_pipeline(0u, false, 0.0f));  /* translucent surface needs blending */
+    assert(!swm_vk_use_opaque_pipeline(1u, true, 0.0f));   /* SDF rects/rings use alpha blending */
+
+    /* 3. Non-linear DRM scanout modifier requires VK_EXT_image_drm_format_modifier */
+    const uint64_t mod_linear = 0ULL;
+    const uint64_t mod_invalid = 0x00ffffffffffffffULL;
+    const uint64_t mod_tiled_i915_x = 0x0100000000000001ULL;
+    assert(swm_drm_scanout_modifier_supported(mod_linear, false));
+    assert(swm_drm_scanout_modifier_supported(mod_linear, true));
+    assert(swm_drm_scanout_modifier_supported(mod_invalid, false));
+    assert(swm_drm_scanout_modifier_supported(mod_invalid, true));
+    assert(!swm_drm_scanout_modifier_supported(mod_tiled_i915_x, false));
+    assert(swm_drm_scanout_modifier_supported(mod_tiled_i915_x, true));
+
+    /* 4. Non-blocking DRM submit predicate (async when foreign queue ext present, WLS_WM_SYNC_SUBMIT=1 opt-in) */
+    assert(swm_vk_should_sync_drm_submit(false, NULL));
+    assert(swm_vk_should_sync_drm_submit(false, "0"));
+    assert(!swm_vk_should_sync_drm_submit(true, NULL));
+    assert(!swm_vk_should_sync_drm_submit(true, ""));
+    assert(!swm_vk_should_sync_drm_submit(true, "0"));
+    assert(swm_vk_should_sync_drm_submit(true, "1"));
+
+    printf("[PASS] v0.17.0 GPU & DRM optimizations (opaque pipeline, tiled modifier gate, async submit)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1724,6 +1757,7 @@ int main(void) {
     test_v0140_p0_protocols();
     test_v0141_security_and_perf_hardening();
     test_v0160_ergonomics_polish();
+    test_v0170_gpu_and_drm_optimizations();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

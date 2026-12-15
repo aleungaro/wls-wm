@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 static const char *const DEFAULT_CONFIG_PARTS[] = {
-    "# wls-wm configuration (v0.16.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
+    "# wls-wm configuration (v0.17.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $WLS_WM_CONFIG\n"
