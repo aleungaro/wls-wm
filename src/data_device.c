@@ -67,6 +67,7 @@ struct swm_data_offer {
     struct wl_resource *resource;
     struct wl_list link; /* source->offers OR dc_source->wl_offers */
     bool is_dnd;
+    bool dropped;
     bool finished;
     bool action_sent;
     uint32_t dnd_actions;
@@ -143,6 +144,13 @@ static struct swm_data_device *find_data_device_for_client(struct swm_server *s,
     return NULL;
 }
 
+static void dnd_detach_offer(struct swm_data_offer *offer) {
+    if (!offer || !offer->is_dnd || offer->dropped) return;
+    offer->source = NULL;
+    wl_list_remove(&offer->link);
+    wl_list_init(&offer->link);
+}
+
 static void dnd_clear_state(struct swm_server *s) {
     if (!s) return;
     s->dnd_source = NULL;
@@ -159,9 +167,8 @@ static void dnd_clear_state(struct swm_server *s) {
 static void offer_resource_destroy(struct wl_resource *res) {
     struct swm_data_offer *offer = wl_resource_get_user_data(res);
     if (!offer) return;
-    if (offer->source && offer->source->server &&
-        offer->source->server->dnd_offer == offer) {
-        offer->source->server->dnd_offer = NULL;
+    if (offer->server && offer->server->dnd_offer == offer) {
+        offer->server->dnd_offer = NULL;
     }
     wl_list_remove(&offer->link);
     free(offer);
@@ -186,7 +193,7 @@ static void offer_receive(struct wl_client *c, struct wl_resource *r,
     if (offer && offer->server && swm_data_mime_valid(mime)) {
         struct swm_server *s = offer->server;
         bool allowed = offer->is_dnd
-            ? (!s->session_lock_active)
+            ? (!s->session_lock_active && (offer == s->dnd_offer || offer->dropped))
             : client_has_seat_focus(s, c);
         if (allowed) {
             if (offer->source && offer->source->resource) {
@@ -208,9 +215,9 @@ static void offer_destroy(struct wl_client *c, struct wl_resource *r) {
 static void offer_finish(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct swm_data_offer *offer = wl_resource_get_user_data(r);
-    if (!offer || !offer->is_dnd) {
+    if (!offer || !offer->is_dnd || !offer->dropped) {
         wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_FINISH,
-                               "finish called on non-DnD offer");
+                               "finish called on non-DnD or un-dropped offer");
         return;
     }
     if (offer->finished) return;
@@ -438,6 +445,13 @@ void swm_dnd_cancel(struct swm_server *s) {
     if (!swm_dnd_is_active(s)) return;
     struct swm_surface *focus = s->dnd_focus_surface;
     struct swm_data_source *src = s->dnd_source;
+    dnd_detach_offer(s->dnd_offer);
+    if (src) {
+        struct swm_data_offer *offer, *tmp;
+        wl_list_for_each_safe(offer, tmp, &src->offers, link) {
+            dnd_detach_offer(offer);
+        }
+    }
     dnd_clear_state(s);
 
     if (focus && focus->resource) {
@@ -456,6 +470,7 @@ void swm_dnd_on_surface_destroy(struct swm_server *s, struct swm_surface *surf) 
         swm_schedule_redraw(s);
     }
     if (s->dnd_focus_surface == surf) {
+        dnd_detach_offer(s->dnd_offer);
         s->dnd_focus_surface = NULL;
         s->dnd_offer = NULL;
         s->dnd_accepted = false;
@@ -487,6 +502,7 @@ void swm_dnd_motion(struct swm_server *s, uint32_t time_ms, double x, double y) 
         if (s->dnd_focus_surface && s->dnd_focus_surface->resource) {
             send_dnd_leave_to_client(s, wl_resource_get_client(s->dnd_focus_surface->resource));
         }
+        dnd_detach_offer(s->dnd_offer);
         s->dnd_focus_surface = target;
         s->dnd_offer = NULL;
         s->dnd_accepted = false;
@@ -568,6 +584,9 @@ void swm_dnd_drop(struct swm_server *s) {
     if (focus && focus->resource && (accepted || !src)) {
         struct wl_client *tc = wl_resource_get_client(focus->resource);
         struct swm_data_device *dd = find_data_device_for_client(s, tc);
+        if (s->dnd_offer) {
+            s->dnd_offer->dropped = true;
+        }
         dnd_clear_state(s);
         if (dd && dd->resource) {
             wl_data_device_send_drop(dd->resource);
@@ -584,7 +603,6 @@ void swm_dnd_drop(struct swm_server *s) {
 static void device_start_drag(struct wl_client *c, struct wl_resource *r,
                               struct wl_resource *source, struct wl_resource *origin,
                               struct wl_resource *icon, uint32_t serial) {
-    (void)serial;
     struct swm_data_device *dd = wl_resource_get_user_data(r);
     if (!dd || !dd->server) {
         if (source) wl_data_source_send_cancelled(source);
@@ -593,6 +611,7 @@ static void device_start_drag(struct wl_client *c, struct wl_resource *r,
     struct swm_server *s = dd->server;
 
     if (s->session_lock_active || !origin || wl_resource_get_client(origin) != c ||
+        s->pressed_buttons == 0 || serial != s->last_ptr_button_serial ||
         (!swm_seat_client_has_pointer_focus(s, c) && !client_has_seat_focus(s, c))) {
         if (source) {
             wl_data_source_send_cancelled(source);

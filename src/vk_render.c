@@ -124,6 +124,7 @@ struct swm_vk {
     VkDeviceMemory readback_mem;
     void *readback_ptr;
     VkDeviceSize readback_cap;
+    bool readback_coherent;
 };
 
 /* ---------- Vulkan Helpers ---------- */
@@ -1969,16 +1970,27 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
             vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, cnt, img_bars);
         }
     }
-    if (acquire) {
-        VkMemoryBarrier dmabuf_barrier = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        };
-        vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0, 1, &dmabuf_barrier, 0, NULL, 0, NULL);
+    if (!vk->has_foreign_queue_ext && acquire) {
+        bool any_dmabuf = false;
+        struct swm_surface *surf;
+        wl_list_for_each(surf, &s->surfaces, link) {
+            if (surf->vk_tex && surf->vk_tex->is_dmabuf &&
+                surface_needs_dmabuf_barrier(s, surf)) {
+                any_dmabuf = true;
+                break;
+            }
+        }
+        if (any_dmabuf) {
+            VkMemoryBarrier dmabuf_barrier = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            };
+            vkCmdPipelineBarrier(cmd,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 1, &dmabuf_barrier, 0, NULL, 0, NULL);
+        }
     }
 }
 
@@ -2512,9 +2524,23 @@ static bool ensure_readback_buf(struct swm_vk *vk, VkDeviceSize size) {
     }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(vk->device, vk->readback_buf, &mr);
+    bool coherent = true;
     uint32_t mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits,
                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mtype == UINT32_MAX) {
+        mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                              VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mtype != UINT32_MAX) {
+            coherent = false;
+        } else {
+            mtype = find_mem_type(vk->phys_dev, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+    }
     if (mtype == UINT32_MAX) {
         vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
         vk->readback_buf = VK_NULL_HANDLE;
@@ -2541,6 +2567,7 @@ static bool ensure_readback_buf(struct swm_vk *vk, VkDeviceSize size) {
         return false;
     }
     vk->readback_cap = size;
+    vk->readback_coherent = coherent;
     return true;
 }
 
@@ -2560,8 +2587,6 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
 
     VkDeviceSize byte_size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
     if (!ensure_readback_buf(vk, byte_size)) return false;
-
-    vkQueueWaitIdle(vk->gfx_queue);
 
     VkImage src_img = vk->swap_images[vk->last_rendered_img_idx];
     VkImageLayout orig_layout = vk->is_drm
@@ -2593,6 +2618,16 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     end_oneshot_cmd(vk, cmd);
 
+    if (!vk->readback_coherent) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = vk->readback_mem,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        vkInvalidateMappedMemoryRanges(vk->device, 1, &range);
+    }
+
     const uint8_t *src = (const uint8_t *)vk->readback_ptr;
     uint8_t *dst = (uint8_t *)dst_pixels;
     size_t row_bytes = (size_t)w * 4u;
@@ -2606,10 +2641,12 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
             memcpy(drow, srow, row_bytes);
         } else {
             for (uint32_t col = 0; col < w; col++) {
-                drow[col * 4 + 0] = srow[col * 4 + 2];
-                drow[col * 4 + 1] = srow[col * 4 + 1];
-                drow[col * 4 + 2] = srow[col * 4 + 0];
-                drow[col * 4 + 3] = srow[col * 4 + 3];
+                uint32_t px;
+                memcpy(&px, srow + col * 4u, sizeof(px));
+                px = (px & 0xFF00FF00u) |
+                     ((px & 0x00FF0000u) >> 16) |
+                     ((px & 0x000000FFu) << 16);
+                memcpy(drow + col * 4u, &px, sizeof(px));
             }
         }
     }

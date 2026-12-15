@@ -1085,10 +1085,16 @@ static void on_seat_disable(struct libseat *seat, void *data) {
     if (swm_dnd_is_active(s)) {
         swm_dnd_cancel(s);
     }
+    s->pressed_buttons = 0;
     drm->swipe_active = false;
+    drm->swipe_forwarded = false;
     drm->swipe_fingers = 0;
     drm->swipe_dx = 0.0;
     drm->swipe_dy = 0.0;
+    uint32_t now_ms = swm_now_ms();
+    swm_pointer_gesture_swipe_end(s, now_ms, true);
+    swm_pointer_gesture_pinch_end(s, now_ms, true);
+    swm_pointer_gesture_hold_end(s, now_ms, true);
     if (drm->li) {
         libinput_suspend(drm->li);
     }
@@ -1560,8 +1566,12 @@ static int on_uevent(int fd, uint32_t mask, void *data) {
     char buf[4096];
 
     for (;;) {
-        ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+        struct sockaddr_nl src;
+        socklen_t src_len = sizeof(src);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+                             (struct sockaddr *)&src, &src_len);
         if (n <= 0) break;
+        if (src_len < sizeof(src) || src.nl_pid != 0) continue;
         buf[n] = '\0';
 
         bool is_drm = false;
@@ -1656,7 +1666,7 @@ static bool drm_present_frame(struct swm_backend *b) {
     update_vrr_state(drm, fs != NULL && fs->mapped);
 
     /* Fast path: bypass Vulkan composition completely for matching fullscreen DMA-BUF */
-    if (try_direct_scanout(drm)) {
+    if (wl_list_empty(&s->screencopy_pending) && try_direct_scanout(drm)) {
         return true;
     }
 

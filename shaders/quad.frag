@@ -25,14 +25,19 @@ float sd_rounded_box(vec2 p, vec2 half_size, float r) {
 }
 
 void main() {
-    vec2 half_size = pc.rect.zw * 0.5;
-    vec2 p = v_local_px - half_size;
-    float r = min(pc.radius_bw.x, min(half_size.x, half_size.y));
-    float d = sd_rounded_box(p, half_size, r);
-
-    // 1px analytical anti-aliasing around signed distance boundary
+    float outer_mask = 1.0;
+    float d = 0.0;
     float aa = 0.75;
-    float outer_mask = 1.0 - smoothstep(-aa, aa, d);
+
+    if (pc.radius_bw.x > 0.0 || pc.mode != 0u) {
+        vec2 half_size = pc.rect.zw * 0.5;
+        vec2 p = v_local_px - half_size;
+        float r = min(pc.radius_bw.x, min(half_size.x, half_size.y));
+        d = sd_rounded_box(p, half_size, r);
+
+        // 1px analytical anti-aliasing around signed distance boundary
+        outer_mask = 1.0 - smoothstep(-aa, aa, d);
+    }
 
     if (pc.mode == 0u) {
         vec4 tex = texture(u_tex, v_uv);

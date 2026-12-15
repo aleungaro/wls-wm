@@ -109,6 +109,11 @@ struct swm_surface {
     bool pending_dmg_full;
     struct wl_list pending_frame_cbs;
 
+    /* Accumulated damage for deferred SHM uploads */
+    int32_t deferred_dmg_x1, deferred_dmg_y1, deferred_dmg_x2, deferred_dmg_y2;
+    bool deferred_dmg_has_rect;
+    bool deferred_dmg_full;
+
     /* Committed current state */
     struct wl_resource *current_buffer;
     struct wl_listener current_buf_destroy;
@@ -701,6 +706,8 @@ struct swm_server {
     /* Pointer & focus state */
     double pointer_x;
     double pointer_y;
+    uint32_t pressed_buttons;
+    uint32_t last_ptr_button_serial;
     struct swm_view *pointer_focus;
     struct swm_view *keyboard_focus;
     struct swm_popup *popup_ptr_focus;
@@ -846,6 +853,9 @@ void swm_lock_surface_commit(struct swm_lock_surface *ls);
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);
 struct swm_surface *swm_lock_active_surface(const struct swm_server *s);
 bool swm_lock_surface_mapped(const struct swm_server *s);
+#define SWM_MAX_SCREENCOPY_PENDING 16
+
+bool swm_screencopy_can_queue(const struct swm_server *s);
 bool swm_screencopy_clamp_region(int32_t req_x, int32_t req_y, int32_t req_w, int32_t req_h,
                                  double scale, uint32_t out_w, uint32_t out_h,
                                  uint32_t *dst_x, uint32_t *dst_y,
@@ -876,6 +886,7 @@ void swm_text_input_on_surface_destroy(struct swm_server *s, struct swm_surface 
 void swm_text_input_on_lock_change(struct swm_server *s, bool locked);
 bool swm_text_input_has_active_im(const struct swm_server *s);
 bool swm_text_input_is_enabled(const struct swm_server *s);
+uint32_t swm_text_input_clamp_offset(int32_t offset, size_t text_len);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);

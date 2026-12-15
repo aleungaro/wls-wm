@@ -86,6 +86,12 @@ static void im_clear_pending(struct swm_input_method *im) {
     im->has_pending_delete = false;
 }
 
+uint32_t swm_text_input_clamp_offset(int32_t offset, size_t text_len) {
+    if (offset <= 0) return 0u;
+    if ((size_t)offset > text_len) return (uint32_t)text_len;
+    return (uint32_t)offset;
+}
+
 static void im_send_state_from_ti(struct swm_input_method *im,
                                   struct swm_text_input *ti,
                                   bool force_activate) {
@@ -97,10 +103,9 @@ static void im_send_state_from_ti(struct swm_input_method *im,
         im->active = true;
     }
     if (ti->current.has_surrounding && ti->current.surrounding_text) {
-        uint32_t cur = ti->current.surrounding_cursor > 0
-            ? (uint32_t)ti->current.surrounding_cursor : 0u;
-        uint32_t anc = ti->current.surrounding_anchor > 0
-            ? (uint32_t)ti->current.surrounding_anchor : 0u;
+        size_t len = strlen(ti->current.surrounding_text);
+        uint32_t cur = swm_text_input_clamp_offset(ti->current.surrounding_cursor, len);
+        uint32_t anc = swm_text_input_clamp_offset(ti->current.surrounding_anchor, len);
         zwp_input_method_v2_send_surrounding_text(im->resource,
                                                   ti->current.surrounding_text, cur, anc);
     }
@@ -246,7 +251,17 @@ static void ti_set_surrounding_text(struct wl_client *c, struct wl_resource *r,
                                     const char *text, int32_t cursor, int32_t anchor) {
     (void)c;
     struct swm_text_input *ti = wl_resource_get_user_data(r);
-    if (!ti) return;
+    if (!ti || !ti->server) return;
+    if (!ti->server->active_im) {
+        if (ti->pending.surrounding_text) {
+            free(ti->pending.surrounding_text);
+            ti->pending.surrounding_text = NULL;
+        }
+        ti->pending.surrounding_cursor = 0;
+        ti->pending.surrounding_anchor = 0;
+        ti->pending.has_surrounding = false;
+        return;
+    }
     free(ti->pending.surrounding_text);
     ti->pending.surrounding_text = dup_bounded_str(text ? text : "");
     ti->pending.surrounding_cursor = cursor;

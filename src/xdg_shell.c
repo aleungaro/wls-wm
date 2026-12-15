@@ -746,11 +746,13 @@ static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r,
         view->parent_view = NULL;
         return;
     }
-    /* Reject parent cycles */
+    /* Reject parent cycles (fail closed at depth 64) */
     int guard = 0;
-    for (struct swm_view *cur = pv; cur && guard < 64; cur = cur->parent_view, guard++) {
+    struct swm_view *cur = pv;
+    for (; cur && guard < 64; cur = cur->parent_view, guard++) {
         if (cur == view) return;
     }
+    if (cur != NULL) return;
     view->parent_view = pv;
 }
 static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *title) {
@@ -776,12 +778,14 @@ static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r
 }
 static void toplevel_move(struct wl_client *c, struct wl_resource *r,
                           struct wl_resource *seat, uint32_t serial) {
-    (void)seat; (void)serial;
+    (void)seat;
     struct swm_view *view = wl_resource_get_user_data(r);
     if (!view || !view->server) return;
     struct swm_server *s = view->server;
     if (s->session_lock_active || s->layout.overview_active ||
         !view->mapped || view->fullscreen ||
+        s->pressed_buttons == 0 || serial != s->last_ptr_button_serial ||
+        s->pointer_focus != view ||
         !swm_seat_client_has_pointer_focus(s, c)) {
         return;
     }
@@ -807,12 +811,14 @@ static void toplevel_move(struct wl_client *c, struct wl_resource *r,
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
                             struct wl_resource *seat, uint32_t serial, uint32_t edges) {
-    (void)seat; (void)serial; (void)edges;
+    (void)seat; (void)edges;
     struct swm_view *view = wl_resource_get_user_data(r);
     if (!view || !view->server) return;
     struct swm_server *s = view->server;
     if (s->session_lock_active || s->layout.overview_active ||
         !view->mapped || view->fullscreen ||
+        s->pressed_buttons == 0 || serial != s->last_ptr_button_serial ||
+        s->pointer_focus != view ||
         !swm_seat_client_has_pointer_focus(s, c)) {
         return;
     }

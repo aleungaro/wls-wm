@@ -1476,6 +1476,36 @@ static void test_v0140_p0_protocols(void) {
     printf("[PASS] v0.14.0 screencopy cursor overlay, data-control lock/MIME, pointer gestures & IME\n");
 }
 
+static void test_v0141_security_and_perf_hardening(void) {
+    /* 1. SWM_MAX_SCREENCOPY_PENDING queue cap */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    wl_list_init(&s.screencopy_pending);
+
+    assert(!swm_screencopy_can_queue(NULL));
+    assert(swm_screencopy_can_queue(&s));
+
+    struct wl_list dummy_nodes[SWM_MAX_SCREENCOPY_PENDING];
+    for (int i = 0; i < SWM_MAX_SCREENCOPY_PENDING; i++) {
+        assert(swm_screencopy_can_queue(&s));
+        wl_list_insert(s.screencopy_pending.prev, &dummy_nodes[i]);
+    }
+    assert(!swm_screencopy_can_queue(&s));
+    wl_list_remove(&dummy_nodes[SWM_MAX_SCREENCOPY_PENDING - 1]);
+    assert(swm_screencopy_can_queue(&s));
+
+    /* 2. text-input surrounding_cursor / surrounding_anchor clamping */
+    assert(swm_text_input_clamp_offset(-10, 100) == 0u);
+    assert(swm_text_input_clamp_offset(0, 100) == 0u);
+    assert(swm_text_input_clamp_offset(42, 100) == 42u);
+    assert(swm_text_input_clamp_offset(100, 100) == 100u);
+    assert(swm_text_input_clamp_offset(101, 100) == 100u);
+    assert(swm_text_input_clamp_offset(50000, 4096) == 4096u);
+    assert(swm_text_input_clamp_offset(10, 0) == 0u);
+
+    printf("[PASS] v0.14.1 screencopy pending cap & text-input surrounding offset clamping\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1499,6 +1529,7 @@ int main(void) {
     test_v0110_external_display_and_scale();
     test_v0130_idle_wake_and_parent_view();
     test_v0140_p0_protocols();
+    test_v0141_security_and_perf_hardening();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

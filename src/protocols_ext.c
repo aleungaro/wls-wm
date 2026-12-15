@@ -1248,6 +1248,11 @@ void swm_screencopy_fail_all(struct swm_server *s) {
     }
 }
 
+bool swm_screencopy_can_queue(const struct swm_server *s) {
+    if (!s) return false;
+    return wl_list_length(&s->screencopy_pending) < SWM_MAX_SCREENCOPY_PENDING;
+}
+
 static void screencopy_frame_do_copy(struct wl_resource *frame_res,
                                      struct wl_resource *buffer_res,
                                      bool with_damage) {
@@ -1294,6 +1299,11 @@ static void screencopy_frame_do_copy(struct wl_resource *frame_res,
     }
 
     if (with_damage) {
+        if (!swm_screencopy_can_queue(f->server)) {
+            f->failed = true;
+            zwlr_screencopy_frame_v1_send_failed(frame_res);
+            return;
+        }
         /* Damage-paced capture: wait for the next presented frame in render_and_pace() */
         f->buffer_res = buffer_res;
         f->buffer_destroy.notify = on_screencopy_buffer_destroy;

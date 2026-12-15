@@ -498,6 +498,10 @@ static void surface_upload_shm_now(struct swm_server *s, struct swm_surface *sur
     }
     wl_shm_buffer_end_access(shm);
     surf->buffer_dirty = false;
+    surf->deferred_dmg_has_rect = false;
+    surf->deferred_dmg_full = false;
+    surf->deferred_dmg_x1 = surf->deferred_dmg_y1 = 0;
+    surf->deferred_dmg_x2 = surf->deferred_dmg_y2 = 0;
     /* SHM was copied into GPU staging memory; safe to release immediately (once) */
     if (surf->current_buffer && !surf->current_buf_released) {
         wl_buffer_send_release(surf->current_buffer);
@@ -511,7 +515,10 @@ void swm_surfaces_flush_deferred_shm(struct swm_server *s) {
     wl_list_for_each(surf, &s->surfaces, link) {
         if (surf->buffer_dirty && surf->current_buffer && surface_is_visible(s, surf)) {
             if (wl_shm_buffer_get(surf->current_buffer)) {
-                surface_upload_shm_now(s, surf, 0, 0, 0, 0, false, true);
+                surface_upload_shm_now(s, surf,
+                                       surf->deferred_dmg_x1, surf->deferred_dmg_y1,
+                                       surf->deferred_dmg_x2, surf->deferred_dmg_y2,
+                                       surf->deferred_dmg_has_rect, surf->deferred_dmg_full);
             }
         }
     }
@@ -597,7 +604,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                             ((s->backend && s->backend->present_deferred) ||
                              (surf->view && surf->view->mapped && !was_visible));
             if (deferred) {
-                /* Record dimensions without staging into Vulkan while display is off / surface hidden */
+                /* Record dimensions and accumulate damage without staging into Vulkan while deferred */
                 int32_t w = wl_shm_buffer_get_width(shm);
                 int32_t h = wl_shm_buffer_get_height(shm);
                 int32_t stride = wl_shm_buffer_get_stride(shm);
@@ -605,12 +612,47 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
                     w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
                     stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL) {
+                    if (surf->width != w || surf->height != h) {
+                        surf->deferred_dmg_full = true;
+                    }
                     surf->width = w;
                     surf->height = h;
                     surf->is_opaque = (fmt == WL_SHM_FORMAT_XRGB8888);
                     surf->is_y_inverted = false;
                 }
+                if (dmg_full || !dmg_has_rect) {
+                    surf->deferred_dmg_full = true;
+                } else if (!surf->deferred_dmg_full) {
+                    if (!surf->deferred_dmg_has_rect) {
+                        surf->deferred_dmg_x1 = dmg_x1;
+                        surf->deferred_dmg_y1 = dmg_y1;
+                        surf->deferred_dmg_x2 = dmg_x2;
+                        surf->deferred_dmg_y2 = dmg_y2;
+                        surf->deferred_dmg_has_rect = true;
+                    } else {
+                        if (dmg_x1 < surf->deferred_dmg_x1) surf->deferred_dmg_x1 = dmg_x1;
+                        if (dmg_y1 < surf->deferred_dmg_y1) surf->deferred_dmg_y1 = dmg_y1;
+                        if (dmg_x2 > surf->deferred_dmg_x2) surf->deferred_dmg_x2 = dmg_x2;
+                        if (dmg_y2 > surf->deferred_dmg_y2) surf->deferred_dmg_y2 = dmg_y2;
+                    }
+                }
             } else {
+                if (surf->deferred_dmg_full) {
+                    dmg_full = true;
+                } else if (surf->deferred_dmg_has_rect) {
+                    if (!dmg_has_rect) {
+                        dmg_x1 = surf->deferred_dmg_x1;
+                        dmg_y1 = surf->deferred_dmg_y1;
+                        dmg_x2 = surf->deferred_dmg_x2;
+                        dmg_y2 = surf->deferred_dmg_y2;
+                        dmg_has_rect = true;
+                    } else {
+                        if (surf->deferred_dmg_x1 < dmg_x1) dmg_x1 = surf->deferred_dmg_x1;
+                        if (surf->deferred_dmg_y1 < dmg_y1) dmg_y1 = surf->deferred_dmg_y1;
+                        if (surf->deferred_dmg_x2 > dmg_x2) dmg_x2 = surf->deferred_dmg_x2;
+                        if (surf->deferred_dmg_y2 > dmg_y2) dmg_y2 = surf->deferred_dmg_y2;
+                    }
+                }
                 surface_upload_shm_now(s, surf, dmg_x1, dmg_y1, dmg_x2, dmg_y2,
                                        dmg_has_rect, dmg_full);
             }
@@ -1514,6 +1556,11 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
 void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
                              uint32_t button, uint32_t state) {
     swm_idle_notify_activity(s);
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        s->pressed_buttons++;
+    } else if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        if (s->pressed_buttons > 0) s->pressed_buttons--;
+    }
     if (swm_dnd_is_active(s)) {
         if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
             swm_dnd_drop(s);
@@ -1590,6 +1637,9 @@ void swm_seat_pointer_button(struct swm_server *s, uint32_t time_ms,
     if (ptr_res) {
         struct wl_client *ptr_c = wl_resource_get_client(ptr_res);
         uint32_t serial = wl_display_next_serial(s->display);
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            s->last_ptr_button_serial = serial;
+        }
         struct swm_seat_client *sc;
         wl_list_for_each(sc, &s->seat_clients, link) {
             if (wl_resource_get_client(sc->seat) == ptr_c) {

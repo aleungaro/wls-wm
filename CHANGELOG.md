@@ -2,6 +2,17 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.14.1 (2026-12-15)
+- **Security Hardening:**
+  - Capped `zwlr_screencopy_manager_v1` `copy_with_damage` queue to `SWM_MAX_SCREENCOPY_PENDING` (16), failing excess frames cleanly to prevent compositor freeze/DoS.
+  - Hardened `wl_data_offer` DnD lifecycle: tracked `dropped` state, detached un-dropped DnD offers on pointer leave/cancel/destroy, restricted `offer.receive()` to active or dropped offers, and rejected `offer.finish()` on un-dropped offers with `WL_DATA_OFFER_ERROR_INVALID_FINISH`.
+  - Validated `pressed_buttons > 0` and `serial == last_ptr_button_serial` (plus exact `pointer_focus == view` for move/resize) in `wl_data_device.start_drag`, `xdg_toplevel.move`, and `xdg_toplevel.resize`; reset `pressed_buttons` on VT `disable_seat`.
+  - Clamped `zwp_text_input_v3` `surrounding_cursor`/`surrounding_anchor` to `strlen(surrounding_text)`, failed closed at depth 64 in `xdg_toplevel.set_parent`, verified kernel sender (`nl_pid == 0`) via `recvfrom()` in DRM netlink uevent handling, and cancelled forwarded pointer gestures on `disable_seat`.
+- **Performance Optimizations:**
+  - Preserved and accumulated partial damage rects across deferred SHM flushes (`swm_surfaces_flush_deferred_shm`) instead of forcing full-surface uploads.
+  - Optimized `swm_vk_readback_region()` to prefer `HOST_VISIBLE | HOST_CACHED` memory (with `vkInvalidateMappedMemoryRanges`), use 32-bit word swizzle for R/B swap, drop redundant pre-copy `vkQueueWaitIdle()`, and bypass DRM direct scanout while `screencopy_pending` is non-empty.
+  - Gated the global DMA-BUF `VkMemoryBarrier` on `!has_foreign_queue_ext && any_dmabuf`, bypassed `sd_rounded_box()` in `quad.frag` for unrounded textured quads, and avoided `malloc`/`free` churn in `ti_set_surrounding_text()` when no IME is active.
+
 ## v0.14.0 (2026-12-14)
 - **Data Control Protocol (`zwlr_data_control_manager_v1` v2):** Added background clipboard & primary-selection access (`wl-copy`, `wl-paste`, `cliphist`, `wl-clip-persist`) with full bidirectional interoperability with `wl_data_device` and `zwp_primary_selection_v1`, `SWM_MAX_MIME_LEN` enforcement, and strict session-lock gating (zero clipboard leaks while locked).
 - **Screencopy Damage-Pacing & Cursor Overlay (`zwlr_screencopy_manager_v1` v3):** Queued `copy_with_damage` frames on `screencopy_pending` and completed readback after the next presented frame in `render_and_pace()` (eliminating busy-spin in `xdg-desktop-portal-wlr`/`wf-recorder`), immediately failing pending frames on session lock; added bounds-clipped ARGB8888 `overlay_cursor` alpha-blending onto captured SHM buffers.
