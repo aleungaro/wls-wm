@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.3 (2026-12-15)
+- **Post-Suspend Display & Input Recovery:**
+  - Added a 500 ms page-flip watchdog timer (armed only while a `drmModePageFlip` is in flight; zero idle wakeups) so an in-flight flip dropped by the kernel across S3 suspend (e.g., right after `before-sleep 'swaylock -f'`) automatically restores the CRTC, HW cursor, and redraw pacing instead of freezing on a static frame.
+  - Replaced separate remove/add mutations in `on_inotify_event` and `on_uevent` with idempotent `reconcile_li_device_path()` based on live `stat()` `(st_dev, st_ino, st_rdev)`, eliminating stale queued `remove`/`add` ordering races across `inotify` and `NETLINK_KOBJECT_UEVENT` on thaw.
+  - Cleared `page_flip_pending` in `drm_set_output_power(true)`, enabled unconditional input wake when `drm->output_off` is true, and switched `swm_input_evdev_name_valid()` from `memcmp` to `strncmp`.
+
 ## v0.17.2 (2026-12-15)
 - **DRM Input Hotplug & Suspend/Resume Recovery:** Fixed touchpad and keyboard loss after sleep/hibernate or USB/Bluetooth reconnect when a `/dev/input/eventN` device re-enumerates under the same path (e.g., Apple T2 `apple-bce` VHCI trackpad/keyboard, USB docks, KVM switches).
   - Tracked `(st_dev, st_ino, st_rdev)` in `struct li_dev_entry` and called `libinput_path_remove_device()` on removal/replacement (preventing stale path-dedup hits and `li_devs[]` slot/fd leaks).

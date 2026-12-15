@@ -85,6 +85,7 @@ struct drm_backend {
     uint32_t back_idx;
     bool page_flip_pending;
     bool force_linear_scanout;
+    struct wl_event_source *flip_watchdog;
 
     /* Active and pending direct-scanout client buffers (SS3 + GP9) */
     struct drm_scanout_slot scanout_active;
@@ -438,6 +439,9 @@ static bool try_direct_scanout(struct drm_backend *drm) {
     drm->page_flip_pending = true;
     drm->base.present_deferred = true;
     s->host_frame_pending = true;
+    if (drm->flip_watchdog) {
+        wl_event_source_timer_update(drm->flip_watchdog, 500);
+    }
     return true;
 }
 
@@ -447,12 +451,49 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
                          unsigned int usec, void *data) {
     struct drm_backend *drm = data;
     (void)fd; (void)frame; (void)sec; (void)usec;
+    if (drm->flip_watchdog) {
+        wl_event_source_timer_update(drm->flip_watchdog, 0);
+    }
     promote_pending_scanout(drm);
     drm->page_flip_pending = false;
     if (drm->seat_active) {
         drm->base.present_deferred = false;
     }
     swm_on_host_frame_done(drm->base.server);
+}
+
+static void scan_input_devices(struct drm_backend *drm, bool log_new);
+static void schedule_input_rescan(struct drm_backend *drm, int retries);
+
+static int on_flip_watchdog(void *data) {
+    struct drm_backend *drm = data;
+    struct swm_server *s = drm->base.server;
+    if (!drm->page_flip_pending) return 0;
+
+    fprintf(stderr, "[drm] page flip watchdog expired (post-suspend recovery); restoring CRTC\n");
+    release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
+    release_scanout_slot(drm, &drm->scanout_active, NULL);
+    drm->page_flip_pending = false;
+    s->host_frame_pending = false;
+    if (drm->seat_active && !drm->output_off) {
+        drm->base.present_deferred = false;
+        if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0) {
+            uint32_t front = 1u - drm->back_idx;
+            if (drm->dpms_prop_id != 0) {
+                drmModeConnectorSetProperty(drm->drm_fd, drm->connector_id, drm->dpms_prop_id,
+                                            DRM_MODE_DPMS_ON);
+            }
+            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                           0, 0, &drm->connector_id, 1, &drm->mode);
+            drm_update_cursor(&drm->base);
+        }
+        if (drm->li) {
+            scan_input_devices(drm, false);
+            schedule_input_rescan(drm, 3);
+        }
+        swm_schedule_redraw(s);
+    }
+    return 0;
 }
 
 static int on_drm_event(int fd, uint32_t mask, void *data) {
@@ -593,14 +634,17 @@ static void remove_li_device_entry(struct drm_backend *drm, struct libinput_devi
     }
 }
 
-static bool add_li_device_dedup(struct drm_backend *drm, const char *path,
-                                bool log_new, bool force_replace) {
+/* Idempotent, order-independent reconciliation of one /dev/input/eventN path
+ * against live stat() (st_dev, st_ino, st_rdev). Immune to stale queued
+ * remove/add events arriving out of order across inotify and netlink on thaw. */
+static bool reconcile_li_device_path(struct drm_backend *drm, const char *path,
+                                     bool log_new, bool expect_present) {
     if (!drm->li || !path) return true;
 
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) {
         remove_li_device_by_path(drm, path);
-        return false;
+        return !expect_present;
     }
 
     for (int i = 0; i < DRM_MAX_SEAT_DEVS; i++) {
@@ -610,7 +654,7 @@ static bool add_li_device_dedup(struct drm_backend *drm, const char *path,
                 (uint64_t)drm->li_devs[i].st_ino,
                 (uint64_t)drm->li_devs[i].st_rdev,
                 (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_rdev);
-            if (same_node && !force_replace) {
+            if (same_node) {
                 configure_li_device(drm, drm->li_devs[i].dev);
                 return true;
             }
@@ -625,7 +669,7 @@ static bool add_li_device_dedup(struct drm_backend *drm, const char *path,
     }
 
     struct libinput_device *dev = libinput_path_add_device(drm->li, path);
-    if (!dev) return false;
+    if (!dev) return !expect_present;
 
     configure_li_device(drm, dev);
     bool stored = false;
@@ -687,7 +731,7 @@ static void scan_input_devices(struct drm_backend *drm, bool log_new) {
         if (!swm_input_evdev_name_valid(ent->d_name)) continue;
         char path[280];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-        add_li_device_dedup(drm, path, log_new, false);
+        reconcile_li_device_path(drm, path, log_new, false);
     }
     closedir(dir);
 }
@@ -738,21 +782,11 @@ static int on_inotify_event(int fd, uint32_t mask, void *data) {
             } else if (ev->len > 0 && swm_input_evdev_name_valid(ev->name)) {
                 char path[280];
                 snprintf(path, sizeof(path), "/dev/input/%s", ev->name);
-                if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) {
-                    remove_li_device_by_path(drm, path);
-                    touched_li = true;
+                bool expect_present = (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_ATTRIB)) != 0;
+                if (!reconcile_li_device_path(drm, path, false, expect_present)) {
+                    need_retry = true;
                 }
-                if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
-                    if (!add_li_device_dedup(drm, path, false, true)) {
-                        need_retry = true;
-                    }
-                    touched_li = true;
-                } else if (ev->mask & IN_ATTRIB) {
-                    if (!add_li_device_dedup(drm, path, false, false)) {
-                        need_retry = true;
-                    }
-                    touched_li = true;
-                }
+                touched_li = true;
             }
             off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
         }
@@ -1107,7 +1141,7 @@ static int on_libinput_event(int fd, uint32_t mask, void *data) {
     struct libinput_event *ev;
     while ((ev = libinput_get_event(drm->li)) != NULL) {
         enum libinput_event_type type = libinput_event_get_type(ev);
-        if (drm->output_off && wl_list_empty(&s->idle_notifications)) {
+        if (drm->output_off) {
             switch (type) {
             case LIBINPUT_EVENT_KEYBOARD_KEY:
             case LIBINPUT_EVENT_POINTER_MOTION:
@@ -1226,6 +1260,9 @@ static void on_seat_enable(struct libseat *seat, void *data) {
         if (drm->cursor_bo && drm->hw_cursor_ok) {
             drm_update_cursor(&drm->base);
         }
+        if (drm->flip_watchdog) {
+            wl_event_source_timer_update(drm->flip_watchdog, 0);
+        }
         drm->page_flip_pending = false;
         drm->base.server->host_frame_pending = false;
         swm_schedule_redraw(drm->base.server);
@@ -1236,6 +1273,9 @@ static void on_seat_disable(struct libseat *seat, void *data) {
     struct drm_backend *drm = data;
     struct swm_server *s = drm->base.server;
     drm->seat_active = false;
+    if (drm->flip_watchdog) {
+        wl_event_source_timer_update(drm->flip_watchdog, 0);
+    }
     drm->page_flip_pending = false;
     drm->base.present_deferred = true;
     s->host_frame_pending = false;
@@ -1741,6 +1781,9 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     memcpy(drm->output_name, new_name, sizeof(drm->output_name));
     drm->output_name[sizeof(drm->output_name) - 1] = '\0';
     drm->back_idx = 1;
+    if (drm->flip_watchdog) {
+        wl_event_source_timer_update(drm->flip_watchdog, 0);
+    }
     drm->page_flip_pending = false;
     drm->output_off = false;
     drm->base.present_deferred = false;
@@ -1819,16 +1862,12 @@ static int on_uevent(int fd, uint32_t mask, void *data) {
         }
         if (drm->li && drm->seat_active && input_act != SWM_UEVENT_INPUT_NONE &&
             dev_path[0] != '\0') {
-            if (input_act == SWM_UEVENT_INPUT_REMOVE) {
-                remove_li_device_by_path(drm, dev_path);
-                on_libinput_event(0, 0, drm);
-            } else if (input_act == SWM_UEVENT_INPUT_ADD ||
-                       input_act == SWM_UEVENT_INPUT_CHANGE) {
-                if (!add_li_device_dedup(drm, dev_path, false, false)) {
-                    input_need_retry = true;
-                }
-                on_libinput_event(0, 0, drm);
+            bool expect_present = (input_act == SWM_UEVENT_INPUT_ADD ||
+                                   input_act == SWM_UEVENT_INPUT_CHANGE);
+            if (!reconcile_li_device_path(drm, dev_path, false, expect_present)) {
+                input_need_retry = true;
             }
+            on_libinput_event(0, 0, drm);
         }
     }
 
@@ -1880,6 +1919,9 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
         if (drm->dpms_prop_id == 0) {
             drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
         }
+        if (drm->flip_watchdog) {
+            wl_event_source_timer_update(drm->flip_watchdog, 0);
+        }
         drm->page_flip_pending = false;
         drm->base.present_deferred = true;
         drm->base.server->host_frame_pending = false;
@@ -1889,6 +1931,10 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
             drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
                            0, 0, &drm->connector_id, 1, &drm->mode);
         }
+        if (drm->flip_watchdog) {
+            wl_event_source_timer_update(drm->flip_watchdog, 0);
+        }
+        drm->page_flip_pending = false;
         drm->base.present_deferred = false;
         drm->base.server->host_frame_pending = false;
         drm_update_cursor(&drm->base);
@@ -1939,6 +1985,9 @@ static bool drm_present_frame(struct swm_backend *b) {
     drm->page_flip_pending = true;
     drm->base.present_deferred = true;
     s->host_frame_pending = true;
+    if (drm->flip_watchdog) {
+        wl_event_source_timer_update(drm->flip_watchdog, 500);
+    }
     return true;
 }
 
@@ -1947,6 +1996,7 @@ static void drm_destroy(struct swm_backend *b) {
 
     if (drm->uevent_ev) wl_event_source_remove(drm->uevent_ev);
     if (drm->uevent_fd >= 0) close(drm->uevent_fd);
+    if (drm->flip_watchdog) wl_event_source_remove(drm->flip_watchdog);
     if (drm->input_rescan_timer) wl_event_source_remove(drm->input_rescan_timer);
     if (drm->inotify_ev) wl_event_source_remove(drm->inotify_ev);
     if (drm->inotify_fd >= 0) close(drm->inotify_fd);
@@ -2128,6 +2178,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
 
     drm->drm_ev = wl_event_loop_add_fd(s->loop, drm->drm_fd,
                                        WL_EVENT_READABLE, on_drm_event, drm);
+    drm->flip_watchdog = wl_event_loop_add_timer(s->loop, on_flip_watchdog, drm);
 
     /* Initialize libinput path backend + inotify hotplug */
     drm->li = libinput_path_create_context(&li_iface, drm);

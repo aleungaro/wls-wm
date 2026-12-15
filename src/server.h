@@ -8,7 +8,7 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define SWM_VERSION "0.17.2"
+#define SWM_VERSION "0.17.3"
 
 /* Forward declarations */
 struct swm_server;
@@ -959,7 +959,7 @@ enum swm_uevent_input_action {
 };
 
 static inline bool swm_input_evdev_name_valid(const char *name) {
-    if (!name || memcmp(name, "event", 5) != 0) return false;
+    if (!name || strncmp(name, "event", 5) != 0) return false;
     if (name[5] < '0' || name[5] > '9') return false;
     for (size_t i = 6; name[i] != '\0'; i++) {
         if (name[i] < '0' || name[i] > '9') return false;

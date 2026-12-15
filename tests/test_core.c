@@ -1701,7 +1701,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.17.2") == 0);
+    assert(strcmp(SWM_VERSION, "0.17.3") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -1739,6 +1739,8 @@ static void test_v0172_input_hotplug_and_resume(void) {
     assert(swm_input_evdev_name_valid("event255"));
     assert(!swm_input_evdev_name_valid(NULL));
     assert(!swm_input_evdev_name_valid(""));
+    assert(!swm_input_evdev_name_valid("."));
+    assert(!swm_input_evdev_name_valid(".."));
     assert(!swm_input_evdev_name_valid("event"));
     assert(!swm_input_evdev_name_valid("event10a"));
     assert(!swm_input_evdev_name_valid("event10/.."));
