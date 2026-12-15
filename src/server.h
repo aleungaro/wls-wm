@@ -3,11 +3,12 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define SWM_VERSION "0.17.0"
+#define SWM_VERSION "0.17.2"
 
 /* Forward declarations */
 struct swm_server;
@@ -947,6 +948,86 @@ static inline bool swm_vk_should_sync_drm_submit(bool has_foreign_queue_ext, con
     if (!has_foreign_queue_ext) return true;
     if (sync_env != NULL && sync_env[0] == '0' && sync_env[1] == '\0') return false;
     return true;
+}
+
+/* v0.17.2 DRM input hotplug & suspend/resume recovery helpers */
+enum swm_uevent_input_action {
+    SWM_UEVENT_INPUT_NONE = 0,
+    SWM_UEVENT_INPUT_ADD = 1,
+    SWM_UEVENT_INPUT_REMOVE = 2,
+    SWM_UEVENT_INPUT_CHANGE = 3,
+};
+
+static inline bool swm_input_evdev_name_valid(const char *name) {
+    if (!name || memcmp(name, "event", 5) != 0) return false;
+    if (name[5] < '0' || name[5] > '9') return false;
+    for (size_t i = 6; name[i] != '\0'; i++) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    return true;
+}
+
+static inline bool swm_input_node_same(uint64_t a_dev, uint64_t a_ino, uint64_t a_rdev,
+                                       uint64_t b_dev, uint64_t b_ino, uint64_t b_rdev) {
+    return a_dev == b_dev && a_ino == b_ino && a_rdev == b_rdev;
+}
+
+static inline void swm_input_uevent_parse(const char *buf, size_t len,
+                                          bool *out_drm_hotplug,
+                                          enum swm_uevent_input_action *out_input_action,
+                                          char *out_dev_path, size_t out_dev_path_sz) {
+    if (out_drm_hotplug) *out_drm_hotplug = false;
+    if (out_input_action) *out_input_action = SWM_UEVENT_INPUT_NONE;
+    if (out_dev_path && out_dev_path_sz > 0) out_dev_path[0] = '\0';
+    if (!buf || len == 0) return;
+
+    bool is_drm = false;
+    bool is_hotplug = false;
+    bool is_input = false;
+    enum swm_uevent_input_action act = SWM_UEVENT_INPUT_NONE;
+    const char *ev_name = NULL;
+    size_t ev_name_len = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        const char *tok = buf + pos;
+        size_t tlen = 0;
+        while (pos + tlen < len && tok[tlen] != '\0') tlen++;
+        if (tlen == 13 && memcmp(tok, "SUBSYSTEM=drm", 13) == 0) {
+            is_drm = true;
+        } else if (tlen == 9 && memcmp(tok, "HOTPLUG=1", 9) == 0) {
+            is_hotplug = true;
+        } else if (tlen == 15 && memcmp(tok, "SUBSYSTEM=input", 15) == 0) {
+            is_input = true;
+        } else if (tlen == 10 && memcmp(tok, "ACTION=add", 10) == 0) {
+            act = SWM_UEVENT_INPUT_ADD;
+        } else if (tlen == 13 && memcmp(tok, "ACTION=remove", 13) == 0) {
+            act = SWM_UEVENT_INPUT_REMOVE;
+        } else if (tlen == 13 && memcmp(tok, "ACTION=change", 13) == 0) {
+            act = SWM_UEVENT_INPUT_CHANGE;
+        } else if (tlen > 14 && memcmp(tok, "DEVNAME=input/", 14) == 0) {
+            ev_name = tok + 14;
+            ev_name_len = tlen - 14;
+        }
+        pos += tlen + 1;
+    }
+
+    if (out_drm_hotplug && is_drm && is_hotplug) {
+        *out_drm_hotplug = true;
+    }
+    if (is_input && act != SWM_UEVENT_INPUT_NONE && ev_name && ev_name_len > 0 &&
+        ev_name_len < 64) {
+        char name_buf[64];
+        memcpy(name_buf, ev_name, ev_name_len);
+        name_buf[ev_name_len] = '\0';
+        if (swm_input_evdev_name_valid(name_buf)) {
+            if (out_input_action) *out_input_action = act;
+            if (out_dev_path && out_dev_path_sz > 11 + ev_name_len) {
+                memcpy(out_dev_path, "/dev/input/", 11);
+                memcpy(out_dev_path + 11, name_buf, ev_name_len + 1);
+            }
+        }
+    }
 }
 
 /* vk_render.c */

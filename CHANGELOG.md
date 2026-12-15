@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.2 (2026-12-15)
+- **DRM Input Hotplug & Suspend/Resume Recovery:** Fixed touchpad and keyboard loss after sleep/hibernate or USB/Bluetooth reconnect when a `/dev/input/eventN` device re-enumerates under the same path (e.g., Apple T2 `apple-bce` VHCI trackpad/keyboard, USB docks, KVM switches).
+  - Tracked `(st_dev, st_ino, st_rdev)` in `struct li_dev_entry` and called `libinput_path_remove_device()` on removal/replacement (preventing stale path-dedup hits and `li_devs[]` slot/fd leaks).
+  - Expanded `/dev/input` `inotify` watch to `IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ATTRIB`, added `SUBSYSTEM=input` handling to the existing `NETLINK_KOBJECT_UEVENT` listener, pruned stale device nodes before `libinput_resume()` on VT switch, drained synthetic key-release events immediately after removal, and added a bounded 200 ms rescan retry for `devtmpfs`/`udevd` race windows (zero new dependencies).
+  - Bumped `SWM_VERSION` and `WLS_WM_MSG_VERSION` to `0.17.2`.
+
 ## v0.17.1 (2026-12-15)
 - **Final Audit Hardening & Benchmarks:** Restored safe default fence synchronization before `drmModePageFlip` (`WLS_WM_SYNC_SUBMIT=0` explicit opt-out), deduplicated repeated invalid `xdg_activation_v1` urgent redraws, gated `focus_follows_mouse` on `!layer_kb_focus`, and added `tests/bench.c` (`make bench`) + `BENCHMARKS.md`.
 

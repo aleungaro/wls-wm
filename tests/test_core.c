@@ -1701,7 +1701,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.17.0") == 0);
+    assert(strcmp(SWM_VERSION, "0.17.2") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -1732,6 +1732,84 @@ static void test_v0170_gpu_and_drm_optimizations(void) {
     printf("[PASS] v0.17.0 GPU & DRM optimizations (opaque pipeline, tiled modifier gate, async submit)\n");
 }
 
+static void test_v0172_input_hotplug_and_resume(void) {
+    /* 1. Evdev filename validation */
+    assert(swm_input_evdev_name_valid("event0"));
+    assert(swm_input_evdev_name_valid("event10"));
+    assert(swm_input_evdev_name_valid("event255"));
+    assert(!swm_input_evdev_name_valid(NULL));
+    assert(!swm_input_evdev_name_valid(""));
+    assert(!swm_input_evdev_name_valid("event"));
+    assert(!swm_input_evdev_name_valid("event10a"));
+    assert(!swm_input_evdev_name_valid("event10/.."));
+    assert(!swm_input_evdev_name_valid("mice"));
+    assert(!swm_input_evdev_name_valid("mouse0"));
+
+    /* 2. Device node identity check across suspend/resume same-path re-enumeration */
+    assert(swm_input_node_same(5, 1001, 3402, 5, 1001, 3402));
+    assert(!swm_input_node_same(5, 1001, 3402, 5, 2002, 3402)); /* inode changed */
+    assert(!swm_input_node_same(5, 1001, 3402, 5, 1001, 3403)); /* rdev changed */
+    assert(!swm_input_node_same(5, 1001, 3402, 6, 1001, 3402)); /* st_dev changed */
+
+    /* 3. Netlink uevent parsing for input add/remove/change and DRM hotplug */
+    bool drm_hp = false;
+    enum swm_uevent_input_action act = SWM_UEVENT_INPUT_NONE;
+    char dev_path[280];
+
+    const char ev_input_rm[] =
+        "remove@/devices/pci0000:00/input/event10\0"
+        "ACTION=remove\0"
+        "SUBSYSTEM=input\0"
+        "DEVNAME=input/event10\0";
+    swm_input_uevent_parse(ev_input_rm, sizeof(ev_input_rm), &drm_hp, &act,
+                           dev_path, sizeof(dev_path));
+    assert(!drm_hp);
+    assert(act == SWM_UEVENT_INPUT_REMOVE);
+    assert(strcmp(dev_path, "/dev/input/event10") == 0);
+
+    const char ev_input_add[] =
+        "add@/devices/pci0000:00/input/event7\0"
+        "ACTION=add\0"
+        "SUBSYSTEM=input\0"
+        "DEVNAME=input/event7\0";
+    swm_input_uevent_parse(ev_input_add, sizeof(ev_input_add), &drm_hp, &act,
+                           dev_path, sizeof(dev_path));
+    assert(!drm_hp);
+    assert(act == SWM_UEVENT_INPUT_ADD);
+    assert(strcmp(dev_path, "/dev/input/event7") == 0);
+
+    const char ev_input_chg[] =
+        "ACTION=change\0SUBSYSTEM=input\0DEVNAME=input/event10";
+    swm_input_uevent_parse(ev_input_chg, sizeof(ev_input_chg) - 1, &drm_hp, &act,
+                           dev_path, sizeof(dev_path));
+    assert(!drm_hp);
+    assert(act == SWM_UEVENT_INPUT_CHANGE);
+    assert(strcmp(dev_path, "/dev/input/event10") == 0);
+
+    /* Non-evdev input nodes (mouse0, js0, traversal) must be ignored */
+    const char ev_mouse[] =
+        "ACTION=add\0SUBSYSTEM=input\0DEVNAME=input/mouse0\0";
+    swm_input_uevent_parse(ev_mouse, sizeof(ev_mouse), &drm_hp, &act,
+                           dev_path, sizeof(dev_path));
+    assert(!drm_hp);
+    assert(act == SWM_UEVENT_INPUT_NONE);
+    assert(dev_path[0] == '\0');
+
+    /* DRM hotplug still parsed cleanly */
+    const char ev_drm[] =
+        "change@/devices/pci0000:00/drm/card1\0"
+        "ACTION=change\0"
+        "SUBSYSTEM=drm\0"
+        "HOTPLUG=1\0";
+    swm_input_uevent_parse(ev_drm, sizeof(ev_drm), &drm_hp, &act,
+                           dev_path, sizeof(dev_path));
+    assert(drm_hp);
+    assert(act == SWM_UEVENT_INPUT_NONE);
+    assert(dev_path[0] == '\0');
+
+    printf("[PASS] v0.17.2 DRM input hotplug & suspend/resume recovery helpers\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1758,6 +1836,7 @@ int main(void) {
     test_v0141_security_and_perf_hardening();
     test_v0160_ergonomics_polish();
     test_v0170_gpu_and_drm_optimizations();
+    test_v0172_input_hotplug_and_resume();
     printf("All wls-wm tests passed!\n");
     return 0;
 }
