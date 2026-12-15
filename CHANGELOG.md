@@ -2,6 +2,9 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.1 (2026-12-15)
+- **Final Audit Hardening & Benchmarks:** Restored safe default fence synchronization before `drmModePageFlip` (`WLS_WM_SYNC_SUBMIT=0` explicit opt-out), deduplicated repeated invalid `xdg_activation_v1` urgent redraws, gated `focus_follows_mouse` on `!layer_kb_focus`, and added `tests/bench.c` (`make bench`) + `BENCHMARKS.md`.
+
 ## v0.17.0 (2026-12-15)
 - **Deep GPU & Power Optimization:**
   - **Single-Plane Tiled GBM Scanout BOs with Linear Fallback:** `alloc_scanout_fb_set()` now prefers single-plane tiled GBM scanout buffers (`GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING`) verified with `gbm_bo_get_plane_count(bo) == 1` and `drmModeAddFB2WithModifiers()`, reducing GPU memory bandwidth and power consumption on bare-metal DRM/KMS. Automatically falls back to `GBM_BO_USE_LINEAR` if tiled allocation, modifier FB creation, or Vulkan import (`VK_EXT_image_drm_format_modifier`) fails, or when `WLS_WM_LINEAR_SCANOUT` is set.

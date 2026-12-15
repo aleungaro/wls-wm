@@ -1721,11 +1721,11 @@ static void test_v0170_gpu_and_drm_optimizations(void) {
     assert(!swm_drm_scanout_modifier_supported(mod_tiled_i915_x, false));
     assert(swm_drm_scanout_modifier_supported(mod_tiled_i915_x, true));
 
-    /* 4. Non-blocking DRM submit predicate (async when foreign queue ext present, WLS_WM_SYNC_SUBMIT=1 opt-in) */
+    /* 4. DRM submit sync predicate (safe sync default; explicit WLS_WM_SYNC_SUBMIT=0 opt-out) */
     assert(swm_vk_should_sync_drm_submit(false, NULL));
     assert(swm_vk_should_sync_drm_submit(false, "0"));
-    assert(!swm_vk_should_sync_drm_submit(true, NULL));
-    assert(!swm_vk_should_sync_drm_submit(true, ""));
+    assert(swm_vk_should_sync_drm_submit(true, NULL));
+    assert(swm_vk_should_sync_drm_submit(true, ""));
     assert(!swm_vk_should_sync_drm_submit(true, "0"));
     assert(swm_vk_should_sync_drm_submit(true, "1"));
 

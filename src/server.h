@@ -942,9 +942,11 @@ static inline bool swm_drm_scanout_modifier_supported(uint64_t modifier, bool ha
 }
 
 static inline bool swm_vk_should_sync_drm_submit(bool has_foreign_queue_ext, const char *sync_env) {
+    /* Vulkan DMA-BUF is strictly explicit-sync; wait on the frame fence before
+     * drmModePageFlip unless the user explicitly opts out via WLS_WM_SYNC_SUBMIT=0. */
     if (!has_foreign_queue_ext) return true;
-    return sync_env != NULL && sync_env[0] != '\0' &&
-           !(sync_env[0] == '0' && sync_env[1] == '\0');
+    if (sync_env != NULL && sync_env[0] == '0' && sync_env[1] == '\0') return false;
+    return true;
 }
 
 /* vk_render.c */

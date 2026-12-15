@@ -950,7 +950,7 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
         }
     }
     if (!matched) {
-        if (view && view->mapped && view != s->keyboard_focus) {
+        if (view && view->mapped && view != s->keyboard_focus && !view->urgent) {
             view->urgent = true;
             swm_ipc_mark_dirty(s);
             swm_schedule_redraw(s);
@@ -968,7 +968,7 @@ static void act_mgr_activate(struct wl_client *client, struct wl_resource *res,
     if (!view || !view->mapped) return;
 
     if (!token_valid) {
-        if (view != s->keyboard_focus) {
+        if (view != s->keyboard_focus && !view->urgent) {
             view->urgent = true;
             swm_ipc_mark_dirty(s);
             swm_schedule_redraw(s);

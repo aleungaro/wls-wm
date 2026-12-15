@@ -1579,6 +1579,7 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
     if (s->config.focus_follows_mouse &&
         !s->session_lock_active &&
         !s->layout.overview_active &&
+        !s->layer_kb_focus &&
         view_hit && view_hit != s->keyboard_focus && !pop_hit && !ls_hit) {
         swm_layout_focus_view(&s->layout, view_hit);
         swm_seat_set_keyboard_focus(s, view_hit);

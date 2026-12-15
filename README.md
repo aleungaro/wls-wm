@@ -27,10 +27,11 @@ sudo pacman -S gcc make pkgconf wayland vulkan-icd-loader vulkan-headers shaderc
 ## Build, Test & Install
 
 ```bash
-make clean all test soak  # Clean build (wls-wm + wls-wm-msg), unit tests, and ASan+UBSan soak suite
-make                      # Build ./build/wls-wm and ./build/wls-wm-msg
-make test                 # Build and run ./build/test_core
-make soak                 # Build and run ./build/test_soak under AddressSanitizer + UBSan + LSan
+make clean all test soak bench  # Clean build, unit tests, ASan+UBSan soak suite, and benchmarks
+make                            # Build ./build/wls-wm and ./build/wls-wm-msg
+make test                       # Build and run ./build/test_core
+make soak                       # Build and run ./build/test_soak under AddressSanitizer + UBSan + LSan
+make bench                      # Build and run ./build/bench (see BENCHMARKS.md)
 ```
 
 ### Install / Uninstall
@@ -152,5 +153,6 @@ Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`,
 ## Documentation & License
 
 - Man pages: `man wls-wm` ([`extra/wls-wm.1`](extra/wls-wm.1)), `man wls-wm-msg` ([`extra/wls-wm-msg.1`](extra/wls-wm-msg.1))
+- Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 - License: [MIT](LICENSE)

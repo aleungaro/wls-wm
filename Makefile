@@ -84,7 +84,7 @@ CORE_OBJS  := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 VK_OBJS    := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(VK_SRCS))
 PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
-.PHONY: all clean test soak check-core install uninstall
+.PHONY: all clean test soak bench check-core install uninstall
 
 all: $(BUILD)/wls-wm $(BUILD)/wls-wm-msg
 
@@ -251,6 +251,13 @@ $(BUILD)/test_soak: tests/test_soak.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/sp
 
 soak: $(BUILD)/test_soak
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_soak
+
+# Reproducible micro-benchmark suite (compiled with -O2, zero extra dependencies)
+$(BUILD)/bench: tests/bench.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/bench.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+
+bench: $(BUILD)/bench
+	./$(BUILD)/bench
 
 install: all
 	install -Dm755 $(BUILD)/wls-wm $(DESTDIR)$(PREFIX)/bin/wls-wm
