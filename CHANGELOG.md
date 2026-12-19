@@ -2,6 +2,9 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.18.1 (2026-12-19)
+- **Phase 3 Release Checksum Automation:** Updated `.github/workflows/release.yml` to compute the real tag-tarball SHA-256 checksum and attach an AUR-ready `PKGBUILD` to GitHub Releases.
+
 ## v0.18.0 (2026-12-19)
 - **Phase 2 Ergonomics & Benchmarks:**
   - Added `q` and `Space` exit/confirm bindings to Scale Windows Overview keyboard navigation in `swm_handle_compositor_key()`.

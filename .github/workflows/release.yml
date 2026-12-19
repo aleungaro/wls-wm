@@ -152,7 +152,9 @@ jobs:
 
           (
             cd dist
-            sha256sum "${WM_BIN_ARTIFACT}" "${MSG_BIN_ARTIFACT}" "${TAR_ARTIFACT}" > SHA256SUMS.txt
+            SRC_SHA256="$(curl -fsSL "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
+            sed "s/^sha256sums=('SKIP')/sha256sums=('${SRC_SHA256}')/" ../extra/PKGBUILD > PKGBUILD
+            sha256sum "${WM_BIN_ARTIFACT}" "${MSG_BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD > SHA256SUMS.txt
           )
 
           ls -lh dist/
@@ -189,4 +191,5 @@ jobs:
             "dist/wls-wm-${TAG}-linux-x86_64" \
             "dist/wls-wm-msg-${TAG}-linux-x86_64" \
             "dist/wls-wm-${TAG}-linux-x86_64.tar.gz" \
+            "dist/PKGBUILD" \
             "dist/SHA256SUMS.txt"
