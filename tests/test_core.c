@@ -1701,7 +1701,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.17.5") == 0);
+    assert(strcmp(SWM_VERSION, "0.18.0") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));

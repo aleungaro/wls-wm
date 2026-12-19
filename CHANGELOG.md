@@ -2,6 +2,11 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.18.0 (2026-12-19)
+- **Phase 2 Ergonomics & Benchmarks:**
+  - Added `q` and `Space` exit/confirm bindings to Scale Windows Overview keyboard navigation in `swm_handle_compositor_key()`.
+  - Added `swm_config_load_file()` benchmark to `tests/bench.c`.
+
 ## v0.17.5 (2026-12-19)
 - **Phase 1 Security, Performance & Integration Quick Wins:**
   - Hardened `Makefile` to preserve environment `CFLAGS`/`LDFLAGS` with `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, and `-Wl,-z,relro,-z,now`.

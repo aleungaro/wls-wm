@@ -496,6 +496,32 @@ static void bench_cursor_and_screencopy(void) {
     free(fb);
 }
 
+static void bench_config_load(void) {
+    enum { WARMUP = 20, SAMPLES = 200 };
+    double samples[SAMPLES];
+    struct swm_config cfg;
+
+    for (int w = 0; w < WARMUP; w++) {
+        swm_config_init_defaults(&cfg);
+        swm_config_load_file(&cfg, "config.conf");
+        swm_config_free(&cfg);
+    }
+    for (int s = 0; s < SAMPLES; s++) {
+        uint64_t t0 = now_monotonic_ns();
+        swm_config_init_defaults(&cfg);
+        bool ok = swm_config_load_file(&cfg, "config.conf");
+        uint64_t t1 = now_monotonic_ns();
+        g_sink_u64 += (uint64_t)ok + (uint64_t)cfg.bind_count;
+        swm_config_free(&cfg);
+        samples[s] = (double)(t1 - t0);
+    }
+    struct bench_stats st = compute_stats(samples, SAMPLES);
+    printf("[BENCH] config_load_file (config.conf, %d samples):\n", SAMPLES);
+    printf("        median = %.3f us/load | mean = %.3f us | min = %.3f us | p99 = %.3f us\n",
+           st.median_ns / 1000.0, st.mean_ns / 1000.0,
+           st.min_ns / 1000.0, st.p99_ns / 1000.0);
+}
+
 int main(void) {
     printf("=== wls-wm Benchmark Suite (CLOCK_MONOTONIC, -O2) ===\n");
     bench_spring_step();
@@ -505,6 +531,7 @@ int main(void) {
     bench_layout_view_at();
     bench_ipc();
     bench_cursor_and_screencopy();
+    bench_config_load();
     printf("=== Done (sink=%llu %.1f) ===\n",
            (unsigned long long)g_sink_u64, g_sink_f64);
     return 0;

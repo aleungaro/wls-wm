@@ -1,6 +1,6 @@
 pkgbase = wls-wm
 	pkgdesc = Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor
-	pkgver = 0.17.5
+	pkgver = 0.18.0
 	pkgrel = 1
 	url = https://github.com/aleungaro/wls-wm
 	arch = x86_64
@@ -30,7 +30,7 @@ pkgbase = wls-wm
 	optdepends = wireplumber: audio volume/mute keybinds via wpctl
 	optdepends = brightnessctl: backlight brightness keybinds
 	optdepends = xdg-utils: open default browser via Mod+b
-	source = wls-wm-0.17.5.tar.gz::https://github.com/aleungaro/wls-wm/archive/refs/tags/v0.17.5.tar.gz
+	source = wls-wm-0.18.0.tar.gz::https://github.com/aleungaro/wls-wm/archive/refs/tags/v0.18.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = wls-wm

@@ -391,7 +391,8 @@ void swm_handle_compositor_key(struct swm_server *s, uint32_t key, uint32_t stat
         /* Scale Windows Overview keyboard navigation (no modifier required) */
         if (s->layout.overview_active) {
             xkb_keysym_t low = xkb_keysym_to_lower(sym);
-            if (low == XKB_KEY_Escape || low == XKB_KEY_Return) {
+            if (low == XKB_KEY_Escape || low == XKB_KEY_Return ||
+                low == XKB_KEY_q || low == XKB_KEY_space) {
                 swm_layout_set_overview(&s->layout, false);
                 swm_schedule_redraw(s);
             } else if (low == XKB_KEY_h || low == XKB_KEY_Left) {
