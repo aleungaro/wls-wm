@@ -8,7 +8,7 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define SWM_VERSION "0.17.3"
+#define SWM_VERSION "0.17.4"
 
 /* Forward declarations */
 struct swm_server;

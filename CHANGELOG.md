@@ -2,6 +2,12 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.4 (2026-12-19)
+- **Integration & Product Readiness Polish:**
+  - Added `wireplumber`, `brightnessctl`, and `xdg-utils` to `extra/PKGBUILD` `optdepends` (and `.SRCINFO`) to match default keybinds in `config.conf`.
+  - Updated `config.conf` header and documented avoiding duplicate `wls-topbar` launches alongside `wls-topbar.service`.
+  - Added CI version-parity check across `src/server.h`, `src/wls_wm_msg.c`, `extra/PKGBUILD`, and `extra/.SRCINFO`.
+
 ## v0.17.3 (2026-12-15)
 - **Post-Suspend Display & Input Recovery:**
   - Added a 500 ms page-flip watchdog timer (armed only while a `drmModePageFlip` is in flight; zero idle wakeups) so an in-flight flip dropped by the kernel across S3 suspend (e.g., right after `before-sleep 'swaylock -f'`) automatically restores the CRTC, HW cursor, and redraw pacing instead of freezing on a static frame.

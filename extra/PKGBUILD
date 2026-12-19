@@ -1,6 +1,6 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
 pkgname=wls-wm
-pkgver=0.17.3
+pkgver=0.17.4
 pkgrel=1
 pkgdesc='Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor'
 arch=('x86_64' 'aarch64')
@@ -32,6 +32,9 @@ optdepends=(
   'grim: screenshot utility via wlr-screencopy-v1'
   'slurp: region selector for grim screenshots'
   'wl-clipboard: Wayland clipboard utilities'
+  'wireplumber: audio volume/mute keybinds via wpctl'
+  'brightnessctl: backlight brightness keybinds'
+  'xdg-utils: open default browser via Mod+b'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

@@ -51,6 +51,15 @@ jobs:
           bash -n extra/PKGBUILD
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
 
+          SWM_VER="$(awk -F'"' '/#define SWM_VERSION/{print $2; exit}' src/server.h)"
+          MSG_VER="$(awk -F'"' '/#define WLS_WM_MSG_VERSION/{print $2; exit}' src/wls_wm_msg.c)"
+          PKG_VER="$(awk -F'=' '/^pkgver=/{print $2; exit}' extra/PKGBUILD)"
+          SRC_VER="$(awk -F' = ' '/^[[:space:]]*pkgver = /{print $2; exit}' extra/.SRCINFO)"
+          if [[ "$SWM_VER" != "$MSG_VER" || "$SWM_VER" != "$PKG_VER" || "$SWM_VER" != "$SRC_VER" ]]; then
+            echo "Version mismatch: SWM='$SWM_VER' MSG='$MSG_VER' PKGBUILD='$PKG_VER' SRCINFO='$SRC_VER'" >&2
+            exit 1
+          fi
+
           for page in extra/wls-wm.1 extra/wls-wm-msg.1; do
             GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z "$page" 2>&1)"
             if [[ -n "$GROFF_WARNINGS" ]]; then
