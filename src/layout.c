@@ -182,6 +182,8 @@ void swm_layout_finish(struct swm_layout *l) {
 void swm_layout_apply_config(struct swm_layout *l, const struct swm_config *cfg) {
     if (!l || !cfg) return;
     l->center_mode = cfg->center_mode;
+    l->gap = cfg->gap;
+    l->corner_radius = cfg->corner_radius;
     if (cfg->output_scale >= 0.5 && cfg->output_scale <= 4.0 &&
         fabs(cfg->output_scale - l->scale) > 1e-4) {
         double phys_w = l->viewport_w * l->scale;

@@ -8,7 +8,7 @@
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define SWM_VERSION "0.17.4"
+#define SWM_VERSION "0.17.5"
 
 /* Forward declarations */
 struct swm_server;
@@ -589,6 +589,8 @@ struct swm_config {
     struct swm_width_preset width_presets[SWM_MAX_WIDTH_PRESETS];
     int width_preset_count;
     int edge_dwell_ms;
+    double gap;           /* Logical gap between columns/windows (0..64) */
+    double corner_radius; /* Window corner radius in logical px (0..32) */
 
     struct swm_keybind binds[SWM_MAX_BINDS];
     int bind_count;

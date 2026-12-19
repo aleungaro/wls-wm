@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 #include <unistd.h>
 
 static const char *const DEFAULT_CONFIG_PARTS[] = {
-    "# wls-wm configuration (v0.17.0 — Bare-Metal DRM/KMS + Vulkan edition)\n"
+    "# wls-wm configuration — Wayland Simple Window Manager (DRM/KMS + Vulkan)\n"
     "# Lookup order:\n"
     "#   1. --config <path> (or -c <path>)\n"
     "#   2. $WLS_WM_CONFIG\n"
@@ -262,6 +263,8 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     cfg->output_scale = 1.0;
     cfg->center_mode = SWM_CENTER_ON_OVERFLOW;
     cfg->edge_dwell_ms = 220;
+    cfg->gap = 12.0;
+    cfg->corner_radius = 10.0;
     set_default_widths(cfg);
 
     add_edge_bind(cfg, SWM_EDGE_TOP_LEFT, SWM_ACT_TOGGLE_OVERVIEW, NULL);
@@ -643,8 +646,18 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
 }
 
 bool swm_config_load_file(struct swm_config *cfg, const char *path) {
-    FILE *f = fopen(path, "r");
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (1024 * 1024)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "r");
     if (!f) {
+        close(fd);
         return false;
     }
 
@@ -669,6 +682,8 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.output_scale = 1.0;
     next.center_mode = SWM_CENTER_ON_OVERFLOW;
     next.edge_dwell_ms = 220;
+    next.gap = 12.0;
+    next.corner_radius = 10.0;
     set_default_widths(&next);
     next.path = strdup(path);
 
@@ -853,6 +868,24 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
                 break;
             }
             next.edge_dwell_ms = (int)ms;
+        } else if (streq_ci(key, "gap")) {
+            char *end = NULL;
+            double g = strtod(val, &end);
+            if (end == val || *trim(end) != '\0' || !isfinite(g) || g < 0.0 || g > 64.0) {
+                fprintf(stderr, "[config] %s:%d: gap must be 0..64\n", path, lineno);
+                ok = false;
+                break;
+            }
+            next.gap = g;
+        } else if (streq_ci(key, "corner_radius")) {
+            char *end = NULL;
+            double r = strtod(val, &end);
+            if (end == val || *trim(end) != '\0' || !isfinite(r) || r < 0.0 || r > 32.0) {
+                fprintf(stderr, "[config] %s:%d: corner_radius must be 0..32\n", path, lineno);
+                ok = false;
+                break;
+            }
+            next.corner_radius = r;
         } else if (streq_ci(key, "exec") || streq_ci(key, "autostart")) {
             if (*val == '\0') {
                 fprintf(stderr, "[config] %s:%d: exec requires a command\n", path, lineno);

@@ -243,8 +243,10 @@ void swm_overlay_rebuild(struct swm_server *s) {
     if (!s || !s->vk) return;
 
     const struct swm_config *cfg = &s->config;
-    int rows = cfg->bind_count;
-    if (rows > 32) rows = 32;
+    int total = cfg->bind_count;
+    if (total > SWM_MAX_BINDS) total = SWM_MAX_BINDS;
+    int cols = (total > 24) ? 2 : 1;
+    int rows = (cols == 2) ? (total + 1) / 2 : total;
 
     const int scale = 2; /* Crisp 16x16 px glyphs */
     const int char_w = 8 * scale;
@@ -253,13 +255,14 @@ void swm_overlay_rebuild(struct swm_server *s) {
     const int header_h = 52;
     const int row_h = 26;
     const int footer_h = 38;
+    const int col_gap = 36;
 
     int max_key_chars = 12;
     int max_act_chars = 24;
-    char keys[32][48];
-    char acts[32][64];
+    char keys[SWM_MAX_BINDS][48];
+    char acts[SWM_MAX_BINDS][64];
 
-    for (int i = 0; i < rows; i++) {
+    for (int i = 0; i < total; i++) {
         swm_overlay_format_bind(&cfg->binds[i], keys[i], sizeof(keys[i]),
                                 acts[i], sizeof(acts[i]));
         int kl = (int)strlen(keys[i]);
@@ -270,7 +273,8 @@ void swm_overlay_rebuild(struct swm_server *s) {
 
     int key_col_w = max_key_chars * char_w + 20;
     int act_col_w = max_act_chars * char_w;
-    int w = pad_x * 2 + key_col_w + 24 + act_col_w;
+    int pane_w = key_col_w + 24 + act_col_w;
+    int w = pad_x * 2 + pane_w * cols + (cols > 1 ? col_gap : 0);
     if (w < 600) w = 600;
     int h = pad_y * 2 + header_h + rows * row_h + footer_h;
 
@@ -291,14 +295,16 @@ void swm_overlay_rebuild(struct swm_server *s) {
     draw_text(pixels, w, h, pad_x, pad_y, scale, col_title, "WLS-WM KEYBINDINGS");
     fill_rect(pixels, w, h, pad_x, pad_y + 30, w - pad_x * 2, 2, col_div);
 
-    /* Keybinding rows */
-    int y = pad_y + header_h;
-    for (int i = 0; i < rows; i++) {
+    /* Keybinding rows (1 or 2 columns) */
+    for (int i = 0; i < total; i++) {
+        int c = (cols == 2 && i >= rows) ? 1 : 0;
+        int r = (c == 0) ? i : (i - rows);
+        int bx = pad_x + c * (pane_w + col_gap);
+        int y = pad_y + header_h + r * row_h;
         int kw = (int)strlen(keys[i]) * char_w + 14;
-        fill_rect(pixels, w, h, pad_x - 4, y - 3, kw, 22, col_pill);
-        draw_text(pixels, w, h, pad_x + 3, y, scale, col_key, keys[i]);
-        draw_text(pixels, w, h, pad_x + key_col_w + 16, y, scale, col_act, acts[i]);
-        y += row_h;
+        fill_rect(pixels, w, h, bx - 4, y - 3, kw, 22, col_pill);
+        draw_text(pixels, w, h, bx + 3, y, scale, col_key, keys[i]);
+        draw_text(pixels, w, h, bx + key_col_w + 16, y, scale, col_act, acts[i]);
     }
 
     /* Footer hint */

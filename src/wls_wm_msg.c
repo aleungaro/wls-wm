@@ -10,7 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.17.4"
+#define WLS_WM_MSG_VERSION "0.17.5"
 
 static void print_usage(void) {
     fprintf(stderr,
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         perror("socket");
         return 1;

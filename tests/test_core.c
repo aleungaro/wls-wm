@@ -1701,7 +1701,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.17.4") == 0);
+    assert(strcmp(SWM_VERSION, "0.17.5") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -1812,6 +1812,53 @@ static void test_v0172_input_hotplug_and_resume(void) {
     printf("[PASS] v0.17.2 DRM input hotplug & suspend/resume recovery helpers\n");
 }
 
+static void test_v0175_phase1_hardening_and_ergonomics(void) {
+    /* 1. Configurable gap & corner_radius + safe non-regular file rejection */
+    const char *p = "/tmp/wls_wm_v0175_cfg.conf";
+    FILE *f = fopen(p, "w");
+    assert(f != NULL);
+    fprintf(f, "gap = 6\ncorner_radius = 0\n");
+    fclose(f);
+
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(fabs(cfg.gap - 12.0) < 1e-6);
+    assert(fabs(cfg.corner_radius - 10.0) < 1e-6);
+    assert(swm_config_load_file(&cfg, p));
+    assert(fabs(cfg.gap - 6.0) < 1e-6);
+    assert(fabs(cfg.corner_radius - 0.0) < 1e-6);
+    assert(!swm_config_load_file(&cfg, "/tmp")); /* directory rejected via S_ISREG */
+
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    swm_layout_init(&s.layout, 1280.0, 720.0, 1.0);
+    swm_layout_apply_config(&s.layout, &cfg);
+    assert(fabs(s.layout.gap - 6.0) < 1e-6);
+    assert(fabs(s.layout.corner_radius - 0.0) < 1e-6);
+
+    /* 2. Per-workspace urgent flag in swm_ipc_format_state() */
+    struct swm_view v;
+    memset(&v, 0, sizeof(v));
+    v.mapped = true;
+    v.urgent = true;
+    v.app_id = "test";
+    v.title = "urgent-win";
+    swm_layout_add_view(&s.layout, &v);
+
+    char buf[2048];
+    size_t n = swm_ipc_format_state(&s, buf, sizeof(buf));
+    assert(n > 0);
+    assert(strstr(buf, "\"urgent\":true") != NULL);
+    assert(strstr(buf, "\"workspaces\":[{\"index\":0,\"active\":true,\"columns\":1,") != NULL);
+    assert(strstr(buf, ",\"urgent\":true}") != NULL);
+
+    swm_layout_remove_view(&s.layout, &v);
+    swm_layout_finish(&s.layout);
+    swm_config_free(&cfg);
+    remove(p);
+    printf("[PASS] v0.17.5 Phase 1 hardening, gap/corner_radius & workspace urgent IPC\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1839,6 +1886,7 @@ int main(void) {
     test_v0160_ergonomics_polish();
     test_v0170_gpu_and_drm_optimizations();
     test_v0172_input_hotplug_and_resume();
+    test_v0175_phase1_hardening_and_ergonomics();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

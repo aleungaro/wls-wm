@@ -11,10 +11,12 @@ PREFIX   ?= /usr/local
 DESTDIR  ?=
 
 PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm gbm libseat libinput
-CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wno-unused-parameter \
+CFLAGS   ?= -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2
+CFLAGS   += -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter \
             -D_POSIX_C_SOURCE=200809L -I$(SRC) -I$(BUILD) \
             $(shell pkg-config --cflags $(PKG_DEPS))
-LDFLAGS  := $(shell pkg-config --libs $(PKG_DEPS)) -lm
+LDFLAGS  ?= -Wl,-z,relro,-z,now
+LDFLAGS  += $(shell pkg-config --libs $(PKG_DEPS)) -lm
 
 PROTO_SRCS := \
 	$(BUILD)/xdg-shell-protocol.c \

@@ -245,17 +245,23 @@ bool swm_output_scale_lookup(const struct swm_server *s, const char *name, doubl
     return false;
 }
 
+static bool workspace_any_urgent(const struct swm_workspace *ws) {
+    if (!ws) return false;
+    const struct swm_column *col;
+    wl_list_for_each(col, &ws->columns, link) {
+        const struct swm_view *v;
+        wl_list_for_each(v, &col->views, link) {
+            if (v->mapped && v->urgent) return true;
+        }
+    }
+    return false;
+}
+
 static bool any_mapped_view_urgent(const struct swm_layout *l) {
     if (!l) return false;
     const struct swm_workspace *ws;
     wl_list_for_each(ws, &l->workspaces, link) {
-        const struct swm_column *col;
-        wl_list_for_each(col, &ws->columns, link) {
-            const struct swm_view *v;
-            wl_list_for_each(v, &col->views, link) {
-                if (v->mapped && v->urgent) return true;
-            }
-        }
+        if (workspace_any_urgent(ws)) return true;
     }
     const struct swm_view *fv;
     wl_list_for_each(fv, &l->floating_views, link) {
@@ -352,6 +358,8 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         jb_append_int(&jb, ws->column_count);
         jb_append(&jb, ",\"focused_column\":");
         jb_append_int(&jb, fcol);
+        jb_append(&jb, ",\"urgent\":");
+        jb_append_bool(&jb, workspace_any_urgent(ws));
         jb_append(&jb, "}");
     }
     jb_append(&jb, "]}\n");

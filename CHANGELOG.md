@@ -2,6 +2,13 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.17.5 (2026-12-19)
+- **Phase 1 Security, Performance & Integration Quick Wins:**
+  - Hardened `Makefile` to preserve environment `CFLAGS`/`LDFLAGS` with `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, and `-Wl,-z,relro,-z,now`.
+  - Hardened `swm_config_load_file()` (`open(O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)` + `fstat` `S_ISREG` + 1 MiB cap), sealed DMA-BUF format-table `memfd` (`F_ADD_SEALS`), and added `SOCK_CLOEXEC` in `wls-wm-msg`.
+  - Emitted per-workspace `"urgent":true|false` in `swm_ipc_format_state()` so `wls-topbar` lights up urgent workspace pills.
+  - Added configurable `gap` (`0..64`) and `corner_radius` (`0..32`, `0` enables the opaque non-blending Vulkan pipeline), and upgraded `swm_overlay_rebuild()` to a 2-column layout when `bind_count > 24`.
+
 ## v0.17.4 (2026-12-19)
 - **Integration & Product Readiness Polish:**
   - Added `wireplumber`, `brightnessctl`, and `xdg-utils` to `extra/PKGBUILD` `optdepends` (and `.SRCINFO`) to match default keybinds in `config.conf`.
