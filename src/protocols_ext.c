@@ -1028,13 +1028,22 @@ struct swm_xdg_output {
 static void xdg_output_send_info(struct swm_server *s, struct wl_resource *res, bool initial) {
     if (!s || !res) return;
     int ver = wl_resource_get_version(res);
+    int32_t lx = 0, ly = 0;
     int32_t lw = s->layout.viewport_w > 0.0 ? (int32_t)llround(s->layout.viewport_w) : 1280;
     int32_t lh = s->layout.viewport_h > 0.0 ? (int32_t)llround(s->layout.viewport_h) : 720;
-    zxdg_output_v1_send_logical_position(res, 0, 0);
+    const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+        ? s->backend->ops->get_output_name(s->backend) : NULL;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (s->output_heads[i].enabled &&
+            (!oname || strcmp(s->output_heads[i].name, oname) == 0)) {
+            lx = s->output_heads[i].x;
+            ly = s->output_heads[i].y;
+            break;
+        }
+    }
+    zxdg_output_v1_send_logical_position(res, lx, ly);
     zxdg_output_v1_send_logical_size(res, lw, lh);
     if (initial && ver >= 2) {
-        const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
-            ? s->backend->ops->get_output_name(s->backend) : NULL;
         zxdg_output_v1_send_name(res, (oname && oname[0] != '\0') ? oname : "wls-wm-0");
         zxdg_output_v1_send_description(res, "wls-wm primary output");
     }

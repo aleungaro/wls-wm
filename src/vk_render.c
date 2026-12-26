@@ -75,8 +75,10 @@ struct swm_vk {
     bool has_dmabuf_ext;
     bool has_drm_mod_ext;
     bool has_foreign_queue_ext;
+    bool has_ext_sem_fd_ext;
     bool drm_sync_submit;
     PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props;
+    PFN_vkGetSemaphoreFdKHR get_sem_fd;
 
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
@@ -101,6 +103,7 @@ struct swm_vk {
     VkCommandBuffer cmd_bufs[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore img_avail[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore render_done[MAX_FRAMES_IN_FLIGHT];
+    VkSemaphore drm_sync_sem[MAX_FRAMES_IN_FLIGHT];
     VkFence in_flight[MAX_FRAMES_IN_FLIGHT];
     uint32_t frame_idx;
 
@@ -965,6 +968,10 @@ static VkFormat drm_to_vk_format(uint32_t fourcc) {
     case DRM_FORMAT_ABGR8888:
     case DRM_FORMAT_XBGR8888:
         return VK_FORMAT_R8G8B8A8_UNORM;
+    case DRM_FORMAT_NV12:
+        return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    case DRM_FORMAT_P010:
+        return VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
     default:
         return VK_FORMAT_UNDEFINED;
     }
@@ -1003,8 +1010,9 @@ int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
 
     int count = 0;
     for (uint32_t i = 0; i < list.drmFormatModifierCount && count < max_mods; i++) {
-        /* Only advertise 1-plane sampleable modifiers confirmed DMA-BUF importable by driver */
-        if (props[i].drmFormatModifierPlaneCount != 1 ||
+        /* Advertise 1..SWM_MAX_DMABUF_PLANES sampleable modifiers confirmed DMA-BUF importable */
+        if (props[i].drmFormatModifierPlaneCount < 1 ||
+            props[i].drmFormatModifierPlaneCount > SWM_MAX_DMABUF_PLANES ||
             !(props[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
             continue;
         }
@@ -1050,11 +1058,17 @@ int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
 
 bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
                           struct swm_dmabuf *dma) {
-    if (!vk || !surf || !vk->has_dmabuf_ext || !dma || dma->n_planes < 1 || dma->fds[0] < 0) {
+    if (!vk || !surf || !vk->has_dmabuf_ext || !dma ||
+        dma->n_planes < 1 || dma->n_planes > SWM_MAX_DMABUF_PLANES || dma->fds[0] < 0) {
         return false;
     }
     VkFormat fmt = drm_to_vk_format(dma->format);
     if (fmt == VK_FORMAT_UNDEFINED) return false;
+    /* Sampling YUV planar formats directly without a VkSamplerYcbcrConversion requires
+     * dedicated YCbCr pipeline support; accept RGB/compressed multi-plane CCS/DCC here. */
+    if (dma->format == DRM_FORMAT_NV12 || dma->format == DRM_FORMAT_P010) {
+        return false;
+    }
 
     /* Release any previously owned SHM texture without stalling GPU */
     if (surf->vk_tex && surf->vk_tex_owned) {
@@ -1068,6 +1082,18 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
         surf->vk_tex = dma->vk_tex;
         surf->vk_tex_owned = false;
         return true;
+    }
+
+    /* Multi-plane compressed buffers (Intel CCS / AMD DCC) must share a single backing fd
+     * unless disjoint binding is used; verify backing inode consistency before import. */
+    struct stat st0;
+    if (fstat(dma->fds[0], &st0) != 0) return false;
+    for (int i = 1; i < dma->n_planes; i++) {
+        struct stat sti;
+        if (dma->fds[i] < 0 || fstat(dma->fds[i], &sti) != 0 ||
+            sti.st_dev != st0.st_dev || sti.st_ino != st0.st_ino) {
+            return false;
+        }
     }
 
     int dup_fd = fcntl(dma->fds[0], F_DUPFD_CLOEXEC, 0);
@@ -1088,19 +1114,26 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
 
-    VkSubresourceLayout plane_layout = {
-        .offset = dma->offsets[0],
-        .rowPitch = dma->strides[0],
-    };
+    VkSubresourceLayout plane_layouts[SWM_MAX_DMABUF_PLANES];
+    memset(plane_layouts, 0, sizeof(plane_layouts));
+    for (int i = 0; i < dma->n_planes; i++) {
+        plane_layouts[i].offset = dma->offsets[i];
+        plane_layouts[i].rowPitch = dma->strides[i];
+    }
     VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .pNext = &ext_info,
         .drmFormatModifier = dma->modifier,
-        .drmFormatModifierPlaneCount = 1,
-        .pPlaneLayouts = &plane_layout,
+        .drmFormatModifierPlaneCount = (uint32_t)dma->n_planes,
+        .pPlaneLayouts = plane_layouts,
     };
 
     bool use_mod = vk->has_drm_mod_ext && (dma->modifier != DRM_FORMAT_MOD_INVALID);
+    if (!use_mod && dma->n_planes > 1) {
+        close(dup_fd);
+        free(tex);
+        return false;
+    }
 
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1689,6 +1722,10 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         dev_exts[dev_ext_cnt++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
         vk->has_foreign_queue_ext = true;
     }
+    if (has_device_ext(vk->phys_dev, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+        dev_exts[dev_ext_cnt++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+        vk->has_ext_sem_fd_ext = true;
+    }
     vk->drm_sync_submit = swm_vk_should_sync_drm_submit(
         vk->has_foreign_queue_ext, getenv("WLS_WM_SYNC_SUBMIT"));
 
@@ -1714,6 +1751,10 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     vkGetDeviceQueue(vk->device, vk->gfx_family, 0, &vk->gfx_queue);
     vk->get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)
         vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
+    if (vk->has_ext_sem_fd_ext) {
+        vk->get_sem_fd = (PFN_vkGetSemaphoreFdKHR)
+            vkGetDeviceProcAddr(vk->device, "vkGetSemaphoreFdKHR");
+    }
 
     VkCommandPoolCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1750,12 +1791,25 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     };
     vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs);
 
+    VkExportSemaphoreCreateInfo esci = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkSemaphoreCreateInfo ssci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &esci,
+    };
     VkFenceCreateInfo fci = {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
         .flags = VK_FENCE_CREATE_SIGNALED_BIT,
     };
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         vkCreateFence(vk->device, &fci, NULL, &vk->in_flight[i]);
+        if (vk->has_ext_sem_fd_ext && vk->get_sem_fd) {
+            if (vkCreateSemaphore(vk->device, &ssci, NULL, &vk->drm_sync_sem[i]) != VK_SUCCESS) {
+                vk->drm_sync_sem[i] = VK_NULL_HANDLE;
+            }
+        }
     }
 
     vk->dummy_tex = create_2d_texture(vk, 1, 1, VK_FORMAT_B8G8R8A8_UNORM);
@@ -1826,6 +1880,7 @@ void swm_vk_destroy(struct swm_vk *vk) {
             if (vk->staging_mem[i]) vkFreeMemory(vk->device, vk->staging_mem[i], NULL);
             if (vk->img_avail[i]) vkDestroySemaphore(vk->device, vk->img_avail[i], NULL);
             if (vk->render_done[i]) vkDestroySemaphore(vk->device, vk->render_done[i], NULL);
+            if (vk->drm_sync_sem[i]) vkDestroySemaphore(vk->device, vk->drm_sync_sem[i], NULL);
             if (vk->in_flight[i]) vkDestroyFence(vk->device, vk->in_flight[i], NULL);
         }
         destroy_swapchain(vk);
@@ -2621,7 +2676,9 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     return true;
 }
 
-bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx) {
+bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx,
+                                int *out_fence_fd) {
+    if (out_fence_fd) *out_fence_fd = -1;
     if (!vk || !vk->device || !vk->is_drm || fb_idx >= vk->swap_img_count) {
         return false;
     }
@@ -2673,10 +2730,14 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
 
     vkEndCommandBuffer(cmd);
 
+    bool export_sync = (out_fence_fd != NULL && vk->has_ext_sem_fd_ext &&
+                        vk->get_sem_fd != NULL && vk->drm_sync_sem[fi] != VK_NULL_HANDLE);
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = export_sync ? 1u : 0u,
+        .pSignalSemaphores = export_sync ? &vk->drm_sync_sem[fi] : NULL,
     };
     if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
         VkFenceCreateInfo fci = {
@@ -2690,8 +2751,19 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
         }
         return false;
     }
-    if (vk->drm_sync_submit) {
-        /* Default synchronous wait (opt-out with WLS_WM_SYNC_SUBMIT=0 when foreign-queue sync is reliable) */
+    if (export_sync) {
+        VkSemaphoreGetFdInfoKHR gfdi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            .semaphore = vk->drm_sync_sem[fi],
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        int sfd = -1;
+        if (vk->get_sem_fd(vk->device, &gfdi, &sfd) == VK_SUCCESS && sfd >= 0) {
+            *out_fence_fd = sfd;
+        }
+    }
+    if (vk->drm_sync_submit && (!out_fence_fd || *out_fence_fd < 0)) {
+        /* Fallback synchronous wait when atomic IN_FENCE_FD sync_file export is unavailable */
         vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
         drain_retired_textures(vk, fi);
         vk->staging_used[fi] = 0;
@@ -2703,6 +2775,10 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
     vk->last_rendered_frame_idx = fi;
     vk->has_rendered_frame = true;
     return true;
+}
+
+bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx) {
+    return swm_vk_render_drm_frame_ex(vk, s, fb_idx, NULL);
 }
 
 bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h) {

@@ -354,7 +354,9 @@ int main(int argc, char **argv) {
         !swm_layer_shell_init(&server) ||
         !swm_protocols_ext_init(&server) ||
         !swm_text_input_init(&server) ||
-        !swm_dmabuf_init(&server)) {
+        !swm_dmabuf_init(&server) ||
+        !swm_syncobj_init(&server) ||
+        !swm_output_mgmt_init(&server)) {
         fprintf(stderr, "[wls-wm] failed to initialize Wayland globals\n");
         return 1;
     }

@@ -2,6 +2,14 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.20.0 (2026-12-26)
+- **Tier 3 Strategic Atomic KMS, Explicit Sync, Multi-Output Management & Multi-Plane DMA-BUF (25 Wayland Protocols):**
+  - **Explicit Synchronization (`linux-drm-syncobj-v1`):** Vendored `protocols/linux-drm-syncobj-v1.xml` and implemented `src/syncobj.c` (`wp_linux_drm_syncobj_manager_v1`, refcounted `wp_linux_drm_syncobj_timeline_v1`, and double-buffered `wp_linux_drm_syncobj_surface_v1` with full spec error validation and `drmSyncobjTimelineSignal()` release signaling).
+  - **Atomic DRM/KMS + `IN_FENCE_FD`:** Enabled `DRM_CLIENT_CAP_ATOMIC` in `src/backend_drm.c` (opt-out via `WLS_WM_LEGACY_DRM=1`) with primary-plane `FB_ID`/`IN_FENCE_FD` discovery, non-blocking `drmModeAtomicCommit()` + `VK_KHR_external_semaphore_fd` (`SYNC_FD`) export in `swm_vk_render_drm_frame_ex()`, and automatic fallback to legacy `drmModePageFlip()`.
+  - **Multi-Output Management (`wlr-output-management-unstable-v1` v4):** Vendored `protocols/wlr-output-management-unstable-v1.xml` and implemented `src/output_mgmt.c` (`zwlr_output_manager_v1`, heads, modes, `test`/`apply`/stale-serial `cancelled`), populated all connected DRM connectors into `s->output_heads[]` on init/hotplug/switch, and forwarded head logical `(x, y)` positions to `zxdg_output_v1`.
+  - **Multi-Plane DMA-BUF (`NV12` / `P010` / Intel CCS / AMD DCC):** Extended `src/dmabuf.c` and `src/vk_render.c` to validate up to `SWM_MAX_DMABUF_PLANES` (4) planes, advertise multi-plane modifiers, and build full per-plane `VkSubresourceLayout` arrays for `VkImageDrmFormatModifierExplicitCreateInfoEXT`.
+  - **Expanded Real-Wire + ASan/UBSan/LSan Coverage:** Added real-wire integration tests for multi-plane DMA-BUF, `linux-drm-syncobj-v1`, and `wlr-output-management-v1` in `tests/test_wire.c` (and `test_wire_soak`) while preserving the strict 8-library runtime ceiling.
+
 ## v0.19.0 (2026-12-26)
 - **Tier 2 Modularization, Wayland Protocol Completeness & Real-Wire Testing:**
   - **Modular Architecture:** Extracted unified action dispatcher, compositor key handler, hot-edge dwell logic, and Mod-drag helpers into `src/actions.c` (cutting `src/backend_nested.c` by 46% and removing duplicated DRM/nested code); unified action-name lookup via `swm_parse_action_name()` across `src/config.c` and `src/main.c`; split `ext-session-lock-v1` (`src/session_lock.c`) and `wlr-screencopy-unstable-v1` (`src/screencopy.c`) out of `src/protocols_ext.c`; removed file-scoped `g_server_ref` from `src/wl_core.c`; moved viewport/layout sync out of `record_scene_pass()` in `src/vk_render.c`.

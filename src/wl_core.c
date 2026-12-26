@@ -323,6 +323,9 @@ static void surface_resource_destroy(struct wl_resource *res) {
         wl_resource_set_user_data(surf->viewport_res, NULL);
         surf->viewport_res = NULL;
     }
+    if (surf->syncobj) {
+        swm_syncobj_surface_on_wl_destroy(surf);
+    }
     if (surf->subsurface_res) {
         wl_resource_set_user_data(surf->subsurface_res, NULL);
         surf->subsurface_res = NULL;
@@ -709,6 +712,14 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     surf->pending_dmg_full = false;
     surf->pending_dmg_x1 = surf->pending_dmg_y1 = 0;
     surf->pending_dmg_x2 = surf->pending_dmg_y2 = 0;
+
+    if (surf->syncobj) {
+        bool has_buf = (surf->has_pending_buffer && surf->pending_buffer != NULL);
+        bool is_dma = has_buf && swm_buffer_is_dmabuf(surf->pending_buffer);
+        if (!swm_syncobj_surface_commit(surf, surf->has_pending_buffer, has_buf, is_dma)) {
+            return;
+        }
+    }
 
     if (surf->has_pending_buffer) {
         struct wl_resource *next_buf = surf->pending_buffer;

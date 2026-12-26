@@ -64,7 +64,7 @@ static void params_resource_destroy(struct wl_resource *res) {
     struct dmabuf_params *p = wl_resource_get_user_data(res);
     if (!p) return;
     if (p->dma) {
-        for (int i = 0; i < p->dma->n_planes; i++) {
+        for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
             if (p->dma->fds[i] >= 0) close(p->dma->fds[i]);
         }
         free(p->dma);
@@ -80,8 +80,8 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
                        int32_t fd, uint32_t plane_idx, uint32_t offset,
                        uint32_t stride, uint32_t mod_hi, uint32_t mod_lo) {
     struct dmabuf_params *p = wl_resource_get_user_data(res);
-    /* Single-plane RGBA/BGRA import only; reject out-of-range planes cleanly */
-    if (!p->dma || plane_idx != 0u) {
+    (void)client;
+    if (!p->dma || plane_idx >= SWM_MAX_DMABUF_PLANES) {
         close(fd);
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
                                "invalid plane index %u", plane_idx);
@@ -93,25 +93,74 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
                                "plane %u already set", plane_idx);
         return;
     }
+    uint64_t mod = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
+    if (p->dma->n_planes > 0 && p->dma->modifier != mod) {
+        close(fd);
+        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                               "mismatched dmabuf plane modifier");
+        return;
+    }
     p->dma->fds[plane_idx] = fd;
     p->dma->offsets[plane_idx] = offset;
     p->dma->strides[plane_idx] = stride;
-    p->dma->modifier = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
-    p->dma->n_planes = 1;
+    p->dma->modifier = mod;
+    if ((int)plane_idx + 1 > p->dma->n_planes) {
+        p->dma->n_planes = (int)plane_idx + 1;
+    }
+}
+
+static bool dmabuf_format_is_yuv_biplanar(uint32_t fmt) {
+    return fmt == DRM_FORMAT_NV12 || fmt == DRM_FORMAT_P010;
 }
 
 static bool dmabuf_format_supported(uint32_t fmt) {
     return fmt == DRM_FORMAT_ARGB8888 || fmt == DRM_FORMAT_XRGB8888 ||
-           fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888;
+           fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888 ||
+           dmabuf_format_is_yuv_biplanar(fmt);
 }
 
 static void free_pending_dma(struct dmabuf_params *p) {
     if (!p || !p->dma) return;
-    for (int i = 0; i < p->dma->n_planes; i++) {
+    for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
         if (p->dma->fds[i] >= 0) close(p->dma->fds[i]);
     }
     free(p->dma);
     p->dma = NULL;
+}
+
+static bool validate_dmabuf_planes(const struct swm_dmabuf *dma, int32_t width,
+                                   int32_t height, uint32_t format) {
+    if (!dma || dma->n_planes < 1 || dma->n_planes > SWM_MAX_DMABUF_PLANES) {
+        return false;
+    }
+    /* Ensure all planes 0..n_planes-1 are populated (no gaps) */
+    for (int i = 0; i < dma->n_planes; i++) {
+        if (dma->fds[i] < 0 || dma->strides[i] == 0) return false;
+    }
+    if (dmabuf_format_is_yuv_biplanar(format)) {
+        if (dma->n_planes != 2) return false;
+        uint64_t bpp = (format == DRM_FORMAT_P010) ? 2ULL : 1ULL;
+        uint64_t min_y_stride = (uint64_t)width * bpp;
+        uint64_t uv_h = ((uint64_t)height + 1ULL) / 2ULL;
+        uint64_t span0 = (uint64_t)dma->offsets[0] + (uint64_t)dma->strides[0] * (uint64_t)height;
+        uint64_t span1 = (uint64_t)dma->offsets[1] + (uint64_t)dma->strides[1] * uv_h;
+        return (uint64_t)dma->strides[0] >= min_y_stride &&
+               (uint64_t)dma->strides[1] >= min_y_stride &&
+               span0 <= (256ULL * 1024ULL * 1024ULL) &&
+               span1 <= (256ULL * 1024ULL * 1024ULL);
+    }
+    /* RGB/BGR (1 plane linear/tiled or 2..4 planes for Intel CCS / AMD DCC compression) */
+    uint64_t span0 = (uint64_t)dma->offsets[0] + (uint64_t)dma->strides[0] * (uint64_t)height;
+    if ((uint64_t)dma->strides[0] < (uint64_t)width * 4ULL ||
+        span0 > (256ULL * 1024ULL * 1024ULL)) {
+        return false;
+    }
+    /* Auxiliary compression metadata planes (planes 1..n_planes-1) must also stay bounded */
+    for (int i = 1; i < dma->n_planes; i++) {
+        uint64_t span = (uint64_t)dma->offsets[i] + (uint64_t)dma->strides[i] * (uint64_t)height;
+        if (span > (256ULL * 1024ULL * 1024ULL)) return false;
+    }
+    return true;
 }
 
 static void create_dmabuf_common(struct wl_client *client, struct wl_resource *params_res,
@@ -124,16 +173,11 @@ static void create_dmabuf_common(struct wl_client *client, struct wl_resource *p
         return;
     }
 
-    uint64_t span_bytes = (height > 0)
-        ? (uint64_t)p->dma->offsets[0] + (uint64_t)p->dma->strides[0] * (uint64_t)height
-        : 0;
-    bool valid = (p->dma->n_planes == 1 && p->dma->fds[0] >= 0 &&
-                  (flags & ~(uint32_t)ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) == 0u &&
+    bool valid = ((flags & ~(uint32_t)ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) == 0u &&
                   width > 0 && height > 0 &&
                   width <= SWM_MAX_BUFFER_DIM && height <= SWM_MAX_BUFFER_DIM &&
                   dmabuf_format_supported(format) &&
-                  (uint64_t)p->dma->strides[0] >= (uint64_t)width * (uint64_t)4 &&
-                  span_bytes <= (256ULL * 1024ULL * 1024ULL));
+                  validate_dmabuf_planes(p->dma, width, height, format));
 
     if (!valid) {
         /* Enforce single-use params semantics even on failed create */

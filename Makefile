@@ -39,7 +39,9 @@ PROTO_SRCS := \
 	$(BUILD)/pointer-gestures-unstable-v1-protocol.c \
 	$(BUILD)/text-input-unstable-v3-protocol.c \
 	$(BUILD)/input-method-unstable-v2-protocol.c \
-	$(BUILD)/xdg-output-unstable-v1-protocol.c
+	$(BUILD)/xdg-output-unstable-v1-protocol.c \
+	$(BUILD)/linux-drm-syncobj-v1-protocol.c \
+	$(BUILD)/wlr-output-management-unstable-v1-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -60,7 +62,9 @@ PROTO_HDRS := \
 	$(BUILD)/pointer-gestures-unstable-v1-server-protocol.h \
 	$(BUILD)/text-input-unstable-v3-server-protocol.h \
 	$(BUILD)/input-method-unstable-v2-server-protocol.h \
-	$(BUILD)/xdg-output-unstable-v1-server-protocol.h
+	$(BUILD)/xdg-output-unstable-v1-server-protocol.h \
+	$(BUILD)/linux-drm-syncobj-v1-server-protocol.h \
+	$(BUILD)/wlr-output-management-unstable-v1-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -83,6 +87,8 @@ CORE_SRCS := \
 	$(SRC)/protocols_ext.c \
 	$(SRC)/text_input.c \
 	$(SRC)/dmabuf.c \
+	$(SRC)/syncobj.c \
+	$(SRC)/output_mgmt.c \
 	$(SRC)/ipc.c \
 	$(SRC)/backend_nested.c \
 	$(SRC)/backend_drm.c
@@ -165,7 +171,9 @@ WIRE_CLIENT_HDRS := \
 	$(BUILD)/viewporter-client-protocol.h \
 	$(BUILD)/xdg-output-unstable-v1-client-protocol.h \
 	$(BUILD)/linux-dmabuf-v1-client-protocol.h \
-	$(BUILD)/input-method-unstable-v2-client-protocol.h
+	$(BUILD)/input-method-unstable-v2-client-protocol.h \
+	$(BUILD)/linux-drm-syncobj-v1-client-protocol.h \
+	$(BUILD)/wlr-output-management-unstable-v1-client-protocol.h
 
 WIRE_SRCS := \
 	$(TEST_COMMON_SRCS) \
@@ -173,7 +181,9 @@ WIRE_SRCS := \
 	$(SRC)/wl_core.c \
 	$(SRC)/xdg_shell.c \
 	$(SRC)/layer_shell.c \
-	$(SRC)/dmabuf.c
+	$(SRC)/dmabuf.c \
+	$(SRC)/syncobj.c \
+	$(SRC)/output_mgmt.c
 
 # Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, text_input, and IPC
 $(BUILD)/test_core: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)

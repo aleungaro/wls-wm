@@ -9,9 +9,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 #define SWM_VERSION_MAJOR 0
-#define SWM_VERSION_MINOR 19
+#define SWM_VERSION_MINOR 20
 #define SWM_VERSION_PATCH 0
-#define SWM_VERSION "0.19.0"
+#define SWM_VERSION "0.20.0"
 
 /* Forward declarations */
 struct swm_server;
@@ -27,6 +27,7 @@ struct swm_data_control_source;
 struct swm_text_input;
 struct swm_input_method;
 struct swm_im_popup;
+struct swm_syncobj_surface;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -149,9 +150,10 @@ struct swm_surface {
     struct swm_vk_texture *vk_tex;
     bool vk_tex_owned;
 
-    /* Fractional scale & viewporter extensions (double-buffered on commit) */
+    /* Fractional scale, viewporter & explicit sync extensions (double-buffered on commit) */
     struct wl_resource *fractional_scale_res;
     struct wl_resource *viewport_res;
+    struct swm_syncobj_surface *syncobj;
     double vp_src_x, vp_src_y, vp_src_w, vp_src_h;
     bool has_vp_src;
     int32_t vp_dst_w;
@@ -701,10 +703,39 @@ enum swm_drag_mode {
 };
 
 #define SWM_MAX_OUTPUT_SCALES 8
+#define SWM_MAX_OUTPUT_HEADS  8
+#define SWM_MAX_HEAD_MODES    16
 
 struct swm_output_scale_entry {
     char name[32];
     double scale;
+};
+
+struct swm_output_head_mode {
+    int32_t width;
+    int32_t height;
+    int32_t refresh_mhz;
+    bool preferred;
+};
+
+struct swm_output_head {
+    char name[32];
+    char description[96];
+    char make[48];
+    char model[48];
+    uint32_t connector_id;
+    uint32_t crtc_id;
+    int32_t phys_w_mm;
+    int32_t phys_h_mm;
+    int32_t x;
+    int32_t y;
+    int32_t transform;
+    double scale;
+    bool enabled;
+    bool adaptive_sync;
+    struct swm_output_head_mode modes[SWM_MAX_HEAD_MODES];
+    int mode_count;
+    int current_mode_idx;
 };
 
 struct swm_server {
@@ -737,9 +768,18 @@ struct swm_server {
     struct wl_global *text_input_global;
     struct wl_global *input_method_global;
     struct wl_global *xdg_output_global;
+    struct wl_global *syncobj_global;
+    struct wl_global *output_manager_global;
 
-    /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback */
+    /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback & syncobj fd */
     uint64_t drm_dev_id;
+    int drm_syncobj_fd;
+
+    /* Multi-output head table (wlr-output-management-unstable-v1 + DRM multi-CRTC) */
+    struct swm_output_head output_heads[SWM_MAX_OUTPUT_HEADS];
+    int output_head_count;
+    struct wl_list output_managers;
+    uint32_t output_mgmt_serial;
 
     /* Session lock state (ext-session-lock-v1) */
     bool session_lock_active;
@@ -1010,6 +1050,18 @@ void swm_dmabuf_set_device(struct swm_server *s, uint64_t dev_id);
 bool swm_buffer_is_dmabuf(struct wl_resource *buffer_res);
 struct swm_dmabuf *swm_dmabuf_from_resource(struct wl_resource *buffer_res);
 
+/* syncobj.c (wp_linux_drm_syncobj_manager_v1 explicit synchronization) */
+bool swm_syncobj_init(struct swm_server *s);
+void swm_syncobj_set_drm_fd(struct swm_server *s, int drm_fd);
+bool swm_syncobj_surface_commit(struct swm_surface *surf, bool buffer_attached,
+                                bool has_buffer, bool is_dmabuf);
+void swm_syncobj_surface_signal_release(struct swm_surface *surf);
+void swm_syncobj_surface_on_wl_destroy(struct swm_surface *surf);
+
+/* output_mgmt.c (zwlr_output_manager_v1 v4 multi-output management) */
+bool swm_output_mgmt_init(struct swm_server *s);
+void swm_output_mgmt_notify_all(struct swm_server *s);
+
 /* backend_nested.c & backend_drm.c */
 struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, int height);
 struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz);
@@ -1137,6 +1189,8 @@ bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height);
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s);
 bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx);
+bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx,
+                                int *out_fence_fd);
 bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h);
 bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h,

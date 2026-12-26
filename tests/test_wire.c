@@ -20,6 +20,9 @@
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#include "wlr-output-management-unstable-v1-client-protocol.h"
+#include <libdrm/drm_fourcc.h>
 
 /* ---------- Minimal Vulkan & Main Stubs ---------- */
 
@@ -92,12 +95,16 @@ struct wire_client {
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct zwp_linux_dmabuf_v1 *dmabuf;
     struct zwp_input_method_manager_v2 *im_mgr;
+    struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;
+    struct zwlr_output_manager_v1 *output_mgr;
 
     /* Observed events */
     int32_t xdg_out_x, xdg_out_y, xdg_out_w, xdg_out_h;
     char xdg_out_name[64];
     int xdg_out_events;
     int dmabuf_formats;
+    int dmabuf_created;
+    struct wl_buffer *last_dmabuf;
     int dmabuf_failed;
     int popup_configured;
     int toplevel_configured;
@@ -105,6 +112,17 @@ struct wire_client {
     uint32_t im_grab_last_key;
     uint32_t im_grab_key_events;
     uint32_t im_grab_mod_events;
+
+    /* wlr-output-management-v1 observed state */
+    struct zwlr_output_head_v1 *om_heads[8];
+    int om_head_count;
+    struct zwlr_output_mode_v1 *om_modes[16];
+    int om_mode_count;
+    uint32_t om_serial;
+    int om_done_events;
+    int om_cfg_succeeded;
+    int om_cfg_failed;
+    int om_cfg_cancelled;
 };
 
 static void pump(struct swm_server *s, struct wire_client *c, int iters) {
@@ -151,6 +169,8 @@ static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
     .modifier = on_dmabuf_mod,
 };
 
+static const struct zwlr_output_manager_v1_listener om_mgr_listener;
+
 static void on_reg_global(void *data, struct wl_registry *reg,
                           uint32_t name, const char *iface, uint32_t version) {
     struct wire_client *c = data;
@@ -176,6 +196,11 @@ static void on_reg_global(void *data, struct wl_registry *reg,
         zwp_linux_dmabuf_v1_add_listener(c->dmabuf, &dmabuf_listener, c);
     } else if (strcmp(iface, zwp_input_method_manager_v2_interface.name) == 0) {
         c->im_mgr = wl_registry_bind(reg, name, &zwp_input_method_manager_v2_interface, 1);
+    } else if (strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
+        c->syncobj_mgr = wl_registry_bind(reg, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
+    } else if (strcmp(iface, zwlr_output_manager_v1_interface.name) == 0) {
+        c->output_mgr = wl_registry_bind(reg, name, &zwlr_output_manager_v1_interface, version < 4 ? version : 4);
+        zwlr_output_manager_v1_add_listener(c->output_mgr, &om_mgr_listener, c);
     }
 }
 static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
@@ -283,8 +308,11 @@ static const struct zwlr_layer_surface_v1_listener layer_listener = {
 };
 
 static void on_params_created(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *b) {
-    (void)data; (void)p;
-    if (b) wl_buffer_destroy(b);
+    struct wire_client *c = data;
+    (void)p;
+    c->dmabuf_created++;
+    if (c->last_dmabuf) wl_buffer_destroy(c->last_dmabuf);
+    c->last_dmabuf = b;
 }
 static void on_params_failed(void *data, struct zwp_linux_buffer_params_v1 *p) {
     struct wire_client *c = data;
@@ -294,6 +322,93 @@ static void on_params_failed(void *data, struct zwp_linux_buffer_params_v1 *p) {
 static const struct zwp_linux_buffer_params_v1_listener params_listener = {
     .created = on_params_created,
     .failed = on_params_failed,
+};
+
+/* ---------- wlr-output-management-v1 client listeners ---------- */
+
+static void on_om_mode_size(void *d, struct zwlr_output_mode_v1 *m, int32_t w, int32_t h) {
+    (void)d; (void)m; (void)w; (void)h;
+}
+static void on_om_mode_refresh(void *d, struct zwlr_output_mode_v1 *m, int32_t r) {
+    (void)d; (void)m; (void)r;
+}
+static void on_om_mode_preferred(void *d, struct zwlr_output_mode_v1 *m) { (void)d; (void)m; }
+static void on_om_mode_finished(void *d, struct zwlr_output_mode_v1 *m) { (void)d; (void)m; }
+static const struct zwlr_output_mode_v1_listener om_mode_listener = {
+    .size = on_om_mode_size,
+    .refresh = on_om_mode_refresh,
+    .preferred = on_om_mode_preferred,
+    .finished = on_om_mode_finished,
+};
+
+static void on_om_head_name(void *d, struct zwlr_output_head_v1 *h, const char *n) { (void)d; (void)h; (void)n; }
+static void on_om_head_desc(void *d, struct zwlr_output_head_v1 *h, const char *n) { (void)d; (void)h; (void)n; }
+static void on_om_head_phys(void *d, struct zwlr_output_head_v1 *h, int32_t w, int32_t hh) { (void)d; (void)h; (void)w; (void)hh; }
+static void on_om_head_mode(void *d, struct zwlr_output_head_v1 *h, struct zwlr_output_mode_v1 *m) {
+    struct wire_client *c = d;
+    (void)h;
+    zwlr_output_mode_v1_add_listener(m, &om_mode_listener, c);
+    if (c->om_mode_count < 16) c->om_modes[c->om_mode_count++] = m;
+}
+static void on_om_head_enabled(void *d, struct zwlr_output_head_v1 *h, int32_t e) { (void)d; (void)h; (void)e; }
+static void on_om_head_cur_mode(void *d, struct zwlr_output_head_v1 *h, struct zwlr_output_mode_v1 *m) { (void)d; (void)h; (void)m; }
+static void on_om_head_pos(void *d, struct zwlr_output_head_v1 *h, int32_t x, int32_t y) { (void)d; (void)h; (void)x; (void)y; }
+static void on_om_head_transform(void *d, struct zwlr_output_head_v1 *h, int32_t t) { (void)d; (void)h; (void)t; }
+static void on_om_head_scale(void *d, struct zwlr_output_head_v1 *h, wl_fixed_t s) { (void)d; (void)h; (void)s; }
+static void on_om_head_finished(void *d, struct zwlr_output_head_v1 *h) { (void)d; (void)h; }
+static void on_om_head_make(void *d, struct zwlr_output_head_v1 *h, const char *m) { (void)d; (void)h; (void)m; }
+static void on_om_head_model(void *d, struct zwlr_output_head_v1 *h, const char *m) { (void)d; (void)h; (void)m; }
+static void on_om_head_serial(void *d, struct zwlr_output_head_v1 *h, const char *s) { (void)d; (void)h; (void)s; }
+static void on_om_head_vrr(void *d, struct zwlr_output_head_v1 *h, uint32_t st) { (void)d; (void)h; (void)st; }
+static const struct zwlr_output_head_v1_listener om_head_listener = {
+    .name = on_om_head_name,
+    .description = on_om_head_desc,
+    .physical_size = on_om_head_phys,
+    .mode = on_om_head_mode,
+    .enabled = on_om_head_enabled,
+    .current_mode = on_om_head_cur_mode,
+    .position = on_om_head_pos,
+    .transform = on_om_head_transform,
+    .scale = on_om_head_scale,
+    .finished = on_om_head_finished,
+    .make = on_om_head_make,
+    .model = on_om_head_model,
+    .serial_number = on_om_head_serial,
+    .adaptive_sync = on_om_head_vrr,
+};
+
+static void on_om_head(void *data, struct zwlr_output_manager_v1 *mgr, struct zwlr_output_head_v1 *h) {
+    struct wire_client *c = data;
+    (void)mgr;
+    zwlr_output_head_v1_add_listener(h, &om_head_listener, c);
+    if (c->om_head_count < 8) c->om_heads[c->om_head_count++] = h;
+}
+static void on_om_done(void *data, struct zwlr_output_manager_v1 *mgr, uint32_t serial) {
+    struct wire_client *c = data;
+    (void)mgr;
+    c->om_serial = serial;
+    c->om_done_events++;
+}
+static void on_om_finished(void *data, struct zwlr_output_manager_v1 *mgr) { (void)data; (void)mgr; }
+static const struct zwlr_output_manager_v1_listener om_mgr_listener = {
+    .head = on_om_head,
+    .done = on_om_done,
+    .finished = on_om_finished,
+};
+
+static void on_om_cfg_ok(void *data, struct zwlr_output_configuration_v1 *cfg) {
+    struct wire_client *c = data; (void)cfg; c->om_cfg_succeeded++;
+}
+static void on_om_cfg_fail(void *data, struct zwlr_output_configuration_v1 *cfg) {
+    struct wire_client *c = data; (void)cfg; c->om_cfg_failed++;
+}
+static void on_om_cfg_cancel(void *data, struct zwlr_output_configuration_v1 *cfg) {
+    struct wire_client *c = data; (void)cfg; c->om_cfg_cancelled++;
+}
+static const struct zwlr_output_configuration_v1_listener om_cfg_listener = {
+    .succeeded = on_om_cfg_ok,
+    .failed = on_om_cfg_fail,
+    .cancelled = on_om_cfg_cancel,
 };
 
 static void on_im_grab_keymap(void *data, struct zwp_input_method_keyboard_grab_v2 *g,
@@ -353,6 +468,8 @@ static void init_server(struct swm_server *s) {
     assert(swm_data_device_init(s));
     assert(swm_text_input_init(s));
     assert(swm_dmabuf_init(s));
+    assert(swm_syncobj_init(s));
+    assert(swm_output_mgmt_init(s));
 }
 
 static void finish_server(struct swm_server *s) {
@@ -380,7 +497,9 @@ int main(void) {
 
     pump(&s, &c, 8);
     assert(c.compositor && c.shm && c.output && c.seat && c.wm_base &&
-           c.layer_shell && c.viewporter && c.xdg_output_mgr && c.dmabuf && c.im_mgr);
+           c.layer_shell && c.viewporter && c.xdg_output_mgr && c.dmabuf &&
+           c.im_mgr && c.syncobj_mgr && c.output_mgr);
+    assert(c.om_done_events >= 1 && c.om_head_count == 1 && c.om_mode_count >= 1);
 
     /* 1. zxdg_output_manager_v1 reports logical size & updates on scale/mode change */
     struct zxdg_output_v1 *xout = zxdg_output_manager_v1_get_xdg_output(c.xdg_output_mgr, c.output);
@@ -518,12 +637,104 @@ int main(void) {
     assert(c.im_grab_key_events == 1 && c.im_grab_last_key == 30);
     assert(c.im_grab_mod_events == 1);
 
-    /* 6. Shared actions & edge detection sanity */
+    /* 6. Tier 3: Multi-plane DMA-BUF (NV12 + 2-plane compressed XRGB8888) & linux-drm-syncobj-v1 */
+    int dma_fd0 = memfd_create("wls-wm-dma0", MFD_CLOEXEC);
+    int dma_fd1 = memfd_create("wls-wm-dma1", MFD_CLOEXEC);
+    assert(dma_fd0 >= 0 && dma_fd1 >= 0);
+
+    /* 2-plane NV12 DMA-BUF */
+    struct zwp_linux_buffer_params_v1 *dp_nv12 = zwp_linux_dmabuf_v1_create_params(c.dmabuf);
+    zwp_linux_buffer_params_v1_add_listener(dp_nv12, &params_listener, &c);
+    zwp_linux_buffer_params_v1_add(dp_nv12, dma_fd0, 0, 0, 64, 0, 0);
+    zwp_linux_buffer_params_v1_add(dp_nv12, dma_fd1, 1, 0, 64, 0, 0);
+    zwp_linux_buffer_params_v1_create(dp_nv12, 64, 64, DRM_FORMAT_NV12, 0);
+    pump(&s, &c, 6);
+    assert(c.dmabuf_created == 1 && c.last_dmabuf != NULL);
+
+    /* 2-plane compressed RGB DMA-BUF + explicit syncobj commit */
+    struct zwp_linux_buffer_params_v1 *dp_ccs = zwp_linux_dmabuf_v1_create_params(c.dmabuf);
+    zwp_linux_buffer_params_v1_add_listener(dp_ccs, &params_listener, &c);
+    zwp_linux_buffer_params_v1_add(dp_ccs, dma_fd0, 0, 0, 256, 0, 0);
+    zwp_linux_buffer_params_v1_add(dp_ccs, dma_fd1, 1, 0, 64, 0, 0);
+    zwp_linux_buffer_params_v1_create(dp_ccs, 64, 64, DRM_FORMAT_XRGB8888, 0);
+    pump(&s, &c, 6);
+    assert(c.dmabuf_created == 2 && c.last_dmabuf != NULL);
+
+    struct wl_surface *sync_surf = wl_compositor_create_surface(c.compositor);
+    struct wp_linux_drm_syncobj_surface_v1 *sync_s =
+        wp_linux_drm_syncobj_manager_v1_get_surface(c.syncobj_mgr, sync_surf);
+    int tl_fd = memfd_create("wls-wm-tl", MFD_CLOEXEC);
+    assert(tl_fd >= 0);
+    struct wp_linux_drm_syncobj_timeline_v1 *tl =
+        wp_linux_drm_syncobj_manager_v1_import_timeline(c.syncobj_mgr, tl_fd);
+    close(tl_fd);
+    close(dma_fd0);
+    close(dma_fd1);
+
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync_s, tl, 0, 1);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(sync_s, tl, 0, 2);
+    wl_surface_attach(sync_surf, c.last_dmabuf, 0, 0);
+    wl_surface_commit(sync_surf);
+    pump(&s, &c, 6);
+
+    /* 7. Tier 3: wlr-output-management-unstable-v1 test, apply & stale-serial cancel */
+    uint32_t valid_serial = c.om_serial;
+    struct zwlr_output_configuration_v1 *oc_test =
+        zwlr_output_manager_v1_create_configuration(c.output_mgr, valid_serial);
+    zwlr_output_configuration_v1_add_listener(oc_test, &om_cfg_listener, &c);
+    struct zwlr_output_configuration_head_v1 *och_test =
+        zwlr_output_configuration_v1_enable_head(oc_test, c.om_heads[0]);
+    zwlr_output_configuration_head_v1_set_scale(och_test, wl_fixed_from_double(1.5));
+    zwlr_output_configuration_head_v1_set_position(och_test, 100, 0);
+    zwlr_output_configuration_v1_test(oc_test);
+    pump(&s, &c, 6);
+    assert(c.om_cfg_succeeded == 1);
+    assert(fabs(s.layout.scale - 1.0) < 0.01); /* test() must not mutate */
+
+    struct zwlr_output_configuration_v1 *oc_apply =
+        zwlr_output_manager_v1_create_configuration(c.output_mgr, valid_serial);
+    zwlr_output_configuration_v1_add_listener(oc_apply, &om_cfg_listener, &c);
+    struct zwlr_output_configuration_head_v1 *och_apply =
+        zwlr_output_configuration_v1_enable_head(oc_apply, c.om_heads[0]);
+    zwlr_output_configuration_head_v1_set_scale(och_apply, wl_fixed_from_double(1.5));
+    zwlr_output_configuration_head_v1_set_position(och_apply, 100, 0);
+    zwlr_output_configuration_v1_apply(oc_apply);
+    pump(&s, &c, 6);
+    assert(c.om_cfg_succeeded == 2);
+    assert(fabs(s.layout.scale - 1.5) < 0.01);
+    assert(c.xdg_out_x == 100 && c.xdg_out_y == 0);
+    assert(c.om_serial != valid_serial);
+
+    /* Stale serial is cleanly cancelled */
+    struct zwlr_output_configuration_v1 *oc_stale =
+        zwlr_output_manager_v1_create_configuration(c.output_mgr, valid_serial);
+    zwlr_output_configuration_v1_add_listener(oc_stale, &om_cfg_listener, &c);
+    zwlr_output_configuration_v1_apply(oc_stale);
+    pump(&s, &c, 6);
+    assert(c.om_cfg_cancelled == 1);
+
+    /* 8. Shared actions & edge detection sanity */
     assert(swm_parse_action_name("toggle-overview") == SWM_ACT_TOGGLE_OVERVIEW);
     assert(swm_parse_action_name("spawn") == SWM_ACT_NONE);
     assert(swm_detect_edge_zone(&s.layout, 2.0, 2.0) == SWM_EDGE_TOP_LEFT);
 
     /* Clean teardown (must pass ASan + UBSan + LSan with 0 leaks) */
+    zwlr_output_configuration_v1_destroy(oc_stale);
+    zwlr_output_configuration_head_v1_destroy(och_apply);
+    zwlr_output_configuration_v1_destroy(oc_apply);
+    zwlr_output_configuration_head_v1_destroy(och_test);
+    zwlr_output_configuration_v1_destroy(oc_test);
+    for (int i = 0; i < c.om_mode_count; i++) zwlr_output_mode_v1_release(c.om_modes[i]);
+    for (int i = 0; i < c.om_head_count; i++) zwlr_output_head_v1_release(c.om_heads[i]);
+    zwlr_output_manager_v1_stop(c.output_mgr);
+    zwlr_output_manager_v1_destroy(c.output_mgr);
+    wp_linux_drm_syncobj_surface_v1_destroy(sync_s);
+    wp_linux_drm_syncobj_timeline_v1_destroy(tl);
+    wl_surface_destroy(sync_surf);
+    if (c.last_dmabuf) wl_buffer_destroy(c.last_dmabuf);
+    zwp_linux_buffer_params_v1_destroy(dp_ccs);
+    zwp_linux_buffer_params_v1_destroy(dp_nv12);
+    wp_linux_drm_syncobj_manager_v1_destroy(c.syncobj_mgr);
     zwp_input_popup_surface_v2_destroy(im_pop);
     wl_surface_destroy(im_surf);
     zwp_input_method_keyboard_grab_v2_release(grab);
@@ -560,6 +771,6 @@ int main(void) {
     wl_event_loop_dispatch(s.loop, 0);
 
     finish_server(&s);
-    printf("All real-wire Wayland protocol tests passed (wl_core, xdg_shell, layer_shell, dmabuf, viewporter, xdg_output, input_method_v2, actions)!\n");
+    printf("All real-wire Wayland protocol tests passed (wl_core, xdg_shell, layer_shell, multi-plane dmabuf, syncobj_v1, output_mgmt_v1, viewporter, xdg_output, input_method_v2, actions)!\n");
     return 0;
 }
