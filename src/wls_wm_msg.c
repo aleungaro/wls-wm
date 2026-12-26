@@ -10,7 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.18.1"
+#define WLS_WM_MSG_VERSION "0.18.2"
 
 static void print_usage(void) {
     fprintf(stderr,
@@ -22,6 +22,21 @@ static void print_usage(void) {
             "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1,\n"
             "                             focus-window <id>, focus-previous, toggle-scratchpad,\n"
             "                             switch-kb-layout, output-scale 1.5, switch-output [DP-1])\n");
+}
+
+static bool socket_is_live(const char *path) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t len = strlen(path);
+    if (len >= sizeof(addr.sun_path)) return false;
+    memcpy(addr.sun_path, path, len + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    bool ok = (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 ||
+               errno == EINPROGRESS || errno == EAGAIN);
+    close(fd);
+    return ok;
 }
 
 static bool find_socket_path(char *out, size_t cap) {
@@ -60,6 +75,9 @@ static bool find_socket_path(char *out, size_t cap) {
             if (wn < 0 || (size_t)wn >= sizeof(candidate)) continue;
             struct stat st;
             if (lstat(candidate, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != my_uid) {
+                continue;
+            }
+            if (!socket_is_live(candidate)) {
                 continue;
             }
             snprintf(out, cap, "%s", candidate);
@@ -152,10 +170,21 @@ int main(int argc, char **argv) {
     cmd[pos++] = '\n';
     cmd[pos] = '\0';
 
-    if (write(fd, cmd, pos) != (ssize_t)pos) {
-        perror("write");
-        close(fd);
-        return 1;
+    size_t sent = 0;
+    while (sent < pos) {
+        ssize_t wn = write(fd, cmd + sent, pos - sent);
+        if (wn < 0) {
+            if (errno == EINTR) continue;
+            perror("write");
+            close(fd);
+            return 1;
+        }
+        if (wn == 0) {
+            fprintf(stderr, "wls-wm-msg: short write\n");
+            close(fd);
+            return 1;
+        }
+        sent += (size_t)wn;
     }
 
     bool streaming = (strcmp(argv[argi], "subscribe") == 0);

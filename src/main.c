@@ -12,8 +12,9 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         if (s->session_lock_active || !arg) return false;
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
-        if (end == arg || idx < 0 || idx > 64) return false;
+        if (end == arg || *end != '\0' || idx < 0 || idx > 64) return false;
         if (!swm_layout_focus_workspace(&s->layout, (int)idx)) return false;
+        swm_popups_dismiss_all(s);
         swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
@@ -55,6 +56,7 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         long idx = strtol(arg, &end, 10);
         if (end == arg || *end != '\0' || idx < 0 || idx > 16) return false;
         if (!swm_layout_move_to_workspace_index(&s->layout, (int)idx)) return false;
+        swm_popups_dismiss_all(s);
         swm_configure_all_views(s);
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
@@ -109,6 +111,10 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
     else if (strcmp(act, "quit") == 0)                  type = SWM_ACT_QUIT;
     else return false; /* Raw shell 'spawn' is intentionally disallowed over IPC */
 
+    if (s->session_lock_active &&
+        type != SWM_ACT_OUTPUT_OFF && type != SWM_ACT_OUTPUT_ON) {
+        return false;
+    }
     swm_execute_action(s, type, NULL);
     return true;
 }

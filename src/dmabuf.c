@@ -291,7 +291,8 @@ static void send_dmabuf_feedback(struct swm_server *s, struct wl_resource *fb_re
     }
     memcpy(map, entries, table_size);
     munmap(map, table_size);
-    (void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+    (void)fcntl(fd, F_ADD_SEALS,
+                F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
 
     zwp_linux_dmabuf_feedback_v1_send_format_table(fb_res, fd, (uint32_t)table_size);
     close(fd);

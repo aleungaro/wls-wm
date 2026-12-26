@@ -1,6 +1,6 @@
 # wls-wm — Wayland Simple Window Manager
 
-**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.17.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.18.2`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
@@ -75,7 +75,7 @@ Uses `mod = alt` (Left Option) so shortcuts never conflict with the host composi
 ./build/wls-wm --drm              # Force bare-metal DRM/KMS
 ./build/wls-wm --nested           # Force nested Wayland
 ./build/wls-wm --help             # Show CLI usage
-./build/wls-wm --version          # Print version (wls-wm 0.17.0)
+./build/wls-wm --version          # Print version (wls-wm 0.18.2)
 ./build/wls-wm 1920 1080          # Override startup resolution
 ```
 
@@ -89,7 +89,7 @@ WLS_WM_VK_VALIDATION=1 ./build/wls-wm -c ./config.nested.conf
 
 # Optional DRM scanout / submit overrides (bare-metal troubleshooting):
 WLS_WM_LINEAR_SCANOUT=1 ./build/wls-wm -c ./config.tty.conf   # Force linear GBM scanout BOs
-WLS_WM_SYNC_SUBMIT=1 ./build/wls-wm -c ./config.tty.conf      # Force synchronous DRM Vulkan submit wait
+WLS_WM_SYNC_SUBMIT=0 ./build/wls-wm -c ./config.tty.conf      # Opt out of default synchronous DRM Vulkan submit wait
 
 # Query or control a running session via IPC:
 ./build/wls-wm-msg get-state

@@ -2,6 +2,15 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.18.2 (2026-12-26)
+- **Tier 1 Security, Reliability & Integration Hardening:**
+  - Hardened `wls-wm-msg` build in `Makefile` (`MSG_CFLAGS`/`MSG_LDFLAGS` with stack-protector, `_FORTIFY_SOURCE=2`, PIE, RELRO), collapsed protocol rules to 3 pattern rules + `-MMD -MP`, and added `connect()` stale-socket probing + `EINTR`-safe write loop in `src/wls_wm_msg.c`.
+  - Fixed Vulkan `vkAcquireNextImageKHR` error handling and `vkQueueSubmit` fence recovery in `src/vk_render.c`, derived `VK_MAKE_VERSION` from `SWM_VERSION_*`, and added `F_SEAL_WRITE` to DMA-BUF format-table `memfd`.
+  - Fixed session-lock crash recovery (`lock_mgr_lock` now allows a replacement locker when `session_lock_active && !session_lock_res`).
+  - Hardened IPC (`src/ipc.c`, `src/main.c`): UTF-8 boundary-safe string truncation, floating views included in per-workspace `urgent`, `"focused"` + `"title"` serialized last (mitigating flat-parser spoofing), `32 KiB` `get-windows` buffer, strict `*end != '\0'` on `focus-workspace`, popup dismissal on workspace switches, and `{"ok":false}` when locked.
+  - Gated horizontal-scroll strip panning behind `Mod` (or overview/background) so applications retain normal horizontal scrolling.
+  - Synced docs/manpage/`BENCHMARKS.md` versions, added `WLS_WM_SYNC_SUBMIT=0` correction, added manpage/`DT_NEEDED`/`build/bench` checks to CI, and stripped release binaries in `release.yml`.
+
 ## v0.18.1 (2026-12-19)
 - **Phase 3 Release Checksum Automation:** Updated `.github/workflows/release.yml` to compute the real tag-tarball SHA-256 checksum and attach an AUR-ready `PKGBUILD` to GitHub Releases.
 

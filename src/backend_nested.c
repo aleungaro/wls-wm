@@ -646,8 +646,11 @@ static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
     double val = wl_fixed_to_double(value);
     bool mod_held = s->config.mod_mask != 0 &&
                     ((nb->mods & s->config.mod_mask) == s->config.mod_mask);
-    if (!s->session_lock_active && (mod_held || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL)) {
-        /* Mod+Wheel or horizontal touchpad scroll pans the strip */
+    if (!s->session_lock_active &&
+        (mod_held ||
+         (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL &&
+          (s->layout.overview_active || !s->pointer_focus)))) {
+        /* Mod+Wheel or background/overview horizontal scroll pans the strip */
         swm_layout_scroll_delta(&s->layout, val * 6.0);
         swm_schedule_redraw(s);
         return;

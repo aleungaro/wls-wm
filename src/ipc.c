@@ -86,24 +86,50 @@ static void jb_append_str(struct json_buf *jb, const char *s) {
     jb_append(jb, "\"");
     if (s) {
         size_t emitted = 0;
-        for (const unsigned char *p = (const unsigned char *)s;
-             *p && emitted < SWM_IPC_MAX_STR_BYTES && jb->len + 7 < jb->cap;
-             p++, emitted++) {
+        const unsigned char *p = (const unsigned char *)s;
+        while (*p && emitted < SWM_IPC_MAX_STR_BYTES && jb->len + 7 < jb->cap) {
             unsigned char c = *p;
-            if (c == '"')       jb_append(jb, "\\\"");
-            else if (c == '\\') jb_append(jb, "\\\\");
-            else if (c == '\b') jb_append(jb, "\\b");
-            else if (c == '\f') jb_append(jb, "\\f");
-            else if (c == '\n') jb_append(jb, "\\n");
-            else if (c == '\r') jb_append(jb, "\\r");
-            else if (c == '\t') jb_append(jb, "\\t");
-            else if (c < 0x20u) {
-                char esc[8];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                jb_append(jb, esc);
+            if (c < 0x80u) {
+                if (c == '"')       jb_append(jb, "\\\"");
+                else if (c == '\\') jb_append(jb, "\\\\");
+                else if (c == '\b') jb_append(jb, "\\b");
+                else if (c == '\f') jb_append(jb, "\\f");
+                else if (c == '\n') jb_append(jb, "\\n");
+                else if (c == '\r') jb_append(jb, "\\r");
+                else if (c == '\t') jb_append(jb, "\\t");
+                else if (c < 0x20u) {
+                    char esc[8];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                    jb_append(jb, esc);
+                } else {
+                    jb->data[jb->len++] = (char)c;
+                    jb->data[jb->len] = '\0';
+                }
+                p++;
+                emitted++;
             } else {
-                jb->data[jb->len++] = (char)c;
+                size_t clen = 1;
+                if ((c & 0xE0u) == 0xC0u)      clen = 2;
+                else if ((c & 0xF0u) == 0xE0u) clen = 3;
+                else if ((c & 0xF8u) == 0xF0u) clen = 4;
+                bool valid = (clen > 1);
+                for (size_t k = 1; valid && k < clen; k++) {
+                    if ((p[k] & 0xC0u) != 0x80u) valid = false;
+                }
+                if (!valid) {
+                    p++;
+                    continue;
+                }
+                if (emitted + clen > SWM_IPC_MAX_STR_BYTES ||
+                    jb->len + clen + 2 >= jb->cap) {
+                    break;
+                }
+                for (size_t k = 0; k < clen; k++) {
+                    jb->data[jb->len++] = (char)p[k];
+                }
                 jb->data[jb->len] = '\0';
+                p += clen;
+                emitted += clen;
             }
         }
     }
@@ -245,13 +271,21 @@ bool swm_output_scale_lookup(const struct swm_server *s, const char *name, doubl
     return false;
 }
 
-static bool workspace_any_urgent(const struct swm_workspace *ws) {
+static bool workspace_any_urgent(const struct swm_layout *l, const struct swm_workspace *ws) {
     if (!ws) return false;
     const struct swm_column *col;
     wl_list_for_each(col, &ws->columns, link) {
         const struct swm_view *v;
         wl_list_for_each(v, &col->views, link) {
             if (v->mapped && v->urgent) return true;
+        }
+    }
+    if (l) {
+        const struct swm_view *fv;
+        wl_list_for_each(fv, &l->floating_views, link) {
+            if (fv->mapped && fv->urgent && (fv->sticky || fv->float_ws == ws)) {
+                return true;
+            }
         }
     }
     return false;
@@ -261,7 +295,7 @@ static bool any_mapped_view_urgent(const struct swm_layout *l) {
     if (!l) return false;
     const struct swm_workspace *ws;
     wl_list_for_each(ws, &l->workspaces, link) {
-        if (workspace_any_urgent(ws)) return true;
+        if (workspace_any_urgent(l, ws)) return true;
     }
     const struct swm_view *fv;
     wl_list_for_each(fv, &l->floating_views, link) {
@@ -323,10 +357,8 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         int col_idx = (foc->column && foc->column->ws)
             ? column_index_of(foc->column->ws, foc->column) : -1;
 
-        jb_append(&jb, ",\"focused\":{\"app_id\":");
-        jb_append_str(&jb, foc->app_id ? foc->app_id : "");
-        jb_append(&jb, ",\"title\":");
-        jb_append_str(&jb, foc->title ? foc->title : "");
+        jb_append(&jb, ",\"focused\":{\"id\":");
+        jb_append_int(&jb, (int)foc->id);
         jb_append(&jb, ",\"floating\":");
         jb_append_bool(&jb, foc->floating);
         jb_append(&jb, ",\"sticky\":");
@@ -337,6 +369,10 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         jb_append_bool(&jb, is_max);
         jb_append(&jb, ",\"column\":");
         jb_append_int(&jb, col_idx);
+        jb_append(&jb, ",\"app_id\":");
+        jb_append_str(&jb, foc->app_id ? foc->app_id : "");
+        jb_append(&jb, ",\"title\":");
+        jb_append_str(&jb, foc->title ? foc->title : "");
         jb_append(&jb, "}");
     } else {
         jb_append(&jb, ",\"focused\":null");
@@ -359,7 +395,7 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         jb_append(&jb, ",\"focused_column\":");
         jb_append_int(&jb, fcol);
         jb_append(&jb, ",\"urgent\":");
-        jb_append_bool(&jb, workspace_any_urgent(ws));
+        jb_append_bool(&jb, workspace_any_urgent(l, ws));
         jb_append(&jb, "}");
     }
     jb_append(&jb, "]}\n");
@@ -497,7 +533,7 @@ static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
     }
 
     if (strcmp(line, "get-windows") == 0) {
-        char wins[SWM_IPC_STATE_CAP];
+        char wins[32768];
         size_t wlen = swm_ipc_format_windows(ipc->server, wins, sizeof(wins));
         if (!ipc_send_raw(c, wins, wlen)) {
             ipc_close_client(c);

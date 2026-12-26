@@ -1297,7 +1297,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "wls-wm",
-        .applicationVersion = VK_MAKE_VERSION(0, 17, 0),
+        .applicationVersion = VK_MAKE_VERSION(SWM_VERSION_MAJOR, SWM_VERSION_MINOR, SWM_VERSION_PATCH),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {
@@ -1599,7 +1599,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "wls-wm",
-        .applicationVersion = VK_MAKE_VERSION(0, 17, 0),
+        .applicationVersion = VK_MAKE_VERSION(SWM_VERSION_MAJOR, SWM_VERSION_MINOR, SWM_VERSION_PATCH),
         .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo ici = {
@@ -2457,8 +2457,10 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     uint32_t img_idx = 0;
     VkResult acq = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX,
                                          vk->img_avail[fi], VK_NULL_HANDLE, &img_idx);
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-        vk->need_recreate = true;
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            vk->need_recreate = true;
+        }
         return false;
     }
 
@@ -2488,7 +2490,18 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &vk->render_done[fi],
     };
-    vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]);
+    if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
+        VkFenceCreateInfo fci = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+        };
+        VkFence fresh = VK_NULL_HANDLE;
+        if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
+            vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
+            vk->in_flight[fi] = fresh;
+        }
+        return false;
+    }
     vk->last_rendered_img_idx = img_idx;
     vk->last_rendered_frame_idx = fi;
     vk->has_rendered_frame = true;
@@ -2566,10 +2579,19 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
         .pCommandBuffers = &cmd,
     };
     if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
+        VkFenceCreateInfo fci = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+        };
+        VkFence fresh = VK_NULL_HANDLE;
+        if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
+            vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
+            vk->in_flight[fi] = fresh;
+        }
         return false;
     }
     if (vk->drm_sync_submit) {
-        /* Explicit synchronous wait when foreign-queue sync is unavailable or WLS_WM_SYNC_SUBMIT=1 */
+        /* Default synchronous wait (opt-out with WLS_WM_SYNC_SUBMIT=0 when foreign-queue sync is reliable) */
         vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
         drain_retired_textures(vk, fi);
         vk->staging_used[fi] = 0;

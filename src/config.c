@@ -763,7 +763,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         } else if (streq_ci(key, "accel_speed")) {
             char *end = NULL;
             double spd = strtod(val, &end);
-            if (end == val || spd < -1.0 || spd > 1.0) {
+            if (end == val || *trim(end) != '\0' || !isfinite(spd) || spd < -1.0 || spd > 1.0) {
                 fprintf(stderr, "[config] %s:%d: accel_speed must be -1.0..1.0\n", path, lineno);
                 ok = false;
                 break;
@@ -830,7 +830,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         } else if (streq_ci(key, "scale")) {
             char *end = NULL;
             double sc = strtod(val, &end);
-            if (end == val || sc < 0.5 || sc > 4.0) {
+            if (end == val || *trim(end) != '\0' || !isfinite(sc) || sc < 0.5 || sc > 4.0) {
                 fprintf(stderr, "[config] %s:%d: invalid scale '%s' (use 0.5..4.0)\n",
                         path, lineno, val);
                 ok = false;
@@ -862,7 +862,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         } else if (streq_ci(key, "edge_dwell_ms")) {
             char *end = NULL;
             long ms = strtol(val, &end, 10);
-            if (end == val || ms < 20 || ms > 5000) {
+            if (end == val || *trim(end) != '\0' || ms < 20 || ms > 5000) {
                 fprintf(stderr, "[config] %s:%d: edge_dwell_ms must be 20..5000\n", path, lineno);
                 ok = false;
                 break;

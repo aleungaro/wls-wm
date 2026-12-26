@@ -541,7 +541,7 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
         wl_client_post_no_memory(client);
         return;
     }
-    if (s->session_lock_active) {
+    if (s->session_lock_active && s->session_lock_res != NULL) {
         wl_resource_set_implementation(lr, &session_lock_impl, NULL, NULL);
         ext_session_lock_v1_send_finished(lr);
         return;

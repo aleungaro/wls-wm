@@ -1,4 +1,4 @@
-CC       := gcc
+CC       ?= gcc
 SCANNER  := wayland-scanner
 GLSLC    := glslc
 XXD      := xxd
@@ -11,11 +11,14 @@ PREFIX   ?= /usr/local
 DESTDIR  ?=
 
 PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm gbm libseat libinput
-CFLAGS   ?= -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2
+BASE_CFLAGS := -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE
+CFLAGS   ?= $(BASE_CFLAGS)
+MSG_CFLAGS := $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
 CFLAGS   += -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter \
-            -D_POSIX_C_SOURCE=200809L -I$(SRC) -I$(BUILD) \
+            -D_POSIX_C_SOURCE=200809L -MMD -MP -I$(SRC) -I$(BUILD) \
             $(shell pkg-config --cflags $(PKG_DEPS))
-LDFLAGS  ?= -Wl,-z,relro,-z,now
+LDFLAGS  ?= -Wl,-z,relro,-z,now -pie
+MSG_LDFLAGS := $(LDFLAGS)
 LDFLAGS  += $(shell pkg-config --libs $(PKG_DEPS)) -lm
 
 PROTO_SRCS := \
@@ -95,115 +98,13 @@ $(BUILD):
 
 # --- Wayland protocol generation ---
 
-$(BUILD)/xdg-shell-server-protocol.h: $(PROTO)/xdg-shell.xml | $(BUILD)
+$(BUILD)/%-server-protocol.h: $(PROTO)/%.xml | $(BUILD)
 	$(SCANNER) server-header $< $@
 
-$(BUILD)/xdg-shell-client-protocol.h: $(PROTO)/xdg-shell.xml | $(BUILD)
+$(BUILD)/%-client-protocol.h: $(PROTO)/%.xml | $(BUILD)
 	$(SCANNER) client-header $< $@
 
-$(BUILD)/xdg-shell-protocol.c: $(PROTO)/xdg-shell.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/linux-dmabuf-v1-server-protocol.h: $(PROTO)/linux-dmabuf-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/linux-dmabuf-v1-protocol.c: $(PROTO)/linux-dmabuf-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/xdg-decoration-unstable-v1-server-protocol.h: $(PROTO)/xdg-decoration-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/xdg-decoration-unstable-v1-protocol.c: $(PROTO)/xdg-decoration-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/wlr-layer-shell-unstable-v1-server-protocol.h: $(PROTO)/wlr-layer-shell-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/wlr-layer-shell-unstable-v1-protocol.c: $(PROTO)/wlr-layer-shell-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/fractional-scale-v1-server-protocol.h: $(PROTO)/fractional-scale-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/fractional-scale-v1-protocol.c: $(PROTO)/fractional-scale-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/viewporter-server-protocol.h: $(PROTO)/viewporter.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/viewporter-protocol.c: $(PROTO)/viewporter.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/ext-idle-notify-v1-server-protocol.h: $(PROTO)/ext-idle-notify-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/ext-idle-notify-v1-protocol.c: $(PROTO)/ext-idle-notify-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/ext-session-lock-v1-server-protocol.h: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/ext-session-lock-v1-client-protocol.h: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
-	$(SCANNER) client-header $< $@
-
-$(BUILD)/ext-session-lock-v1-protocol.c: $(PROTO)/ext-session-lock-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/idle-inhibit-unstable-v1-server-protocol.h: $(PROTO)/idle-inhibit-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/idle-inhibit-unstable-v1-protocol.c: $(PROTO)/idle-inhibit-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/cursor-shape-v1-server-protocol.h: $(PROTO)/cursor-shape-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/cursor-shape-v1-protocol.c: $(PROTO)/cursor-shape-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/xdg-activation-v1-server-protocol.h: $(PROTO)/xdg-activation-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/xdg-activation-v1-protocol.c: $(PROTO)/xdg-activation-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/primary-selection-unstable-v1-server-protocol.h: $(PROTO)/primary-selection-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/primary-selection-unstable-v1-protocol.c: $(PROTO)/primary-selection-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/wlr-screencopy-unstable-v1-server-protocol.h: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
-	$(SCANNER) client-header $< $@
-
-$(BUILD)/wlr-screencopy-unstable-v1-protocol.c: $(PROTO)/wlr-screencopy-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/wlr-data-control-unstable-v1-server-protocol.h: $(PROTO)/wlr-data-control-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/wlr-data-control-unstable-v1-protocol.c: $(PROTO)/wlr-data-control-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/pointer-gestures-unstable-v1-server-protocol.h: $(PROTO)/pointer-gestures-unstable-v1.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/pointer-gestures-unstable-v1-protocol.c: $(PROTO)/pointer-gestures-unstable-v1.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/text-input-unstable-v3-server-protocol.h: $(PROTO)/text-input-unstable-v3.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/text-input-unstable-v3-protocol.c: $(PROTO)/text-input-unstable-v3.xml | $(BUILD)
-	$(SCANNER) private-code $< $@
-
-$(BUILD)/input-method-unstable-v2-server-protocol.h: $(PROTO)/input-method-unstable-v2.xml | $(BUILD)
-	$(SCANNER) server-header $< $@
-
-$(BUILD)/input-method-unstable-v2-protocol.c: $(PROTO)/input-method-unstable-v2.xml | $(BUILD)
+$(BUILD)/%-protocol.c: $(PROTO)/%.xml | $(BUILD)
 	$(SCANNER) private-code $< $@
 
 # --- GLSL -> SPIR-V -> embedded C header ---
@@ -232,7 +133,9 @@ $(BUILD)/wls-wm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
 	$(CC) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/wls-wm-msg: $(SRC)/wls_wm_msg.c | $(BUILD)
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L $< -o $@
+	$(CC) $(MSG_CFLAGS) $< $(MSG_LDFLAGS) -o $@
+
+-include $(wildcard $(BUILD)/*.d)
 
 # Verify all non-Vulkan C objects + protocol glue + shaders compile cleanly
 check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)

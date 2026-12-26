@@ -1,6 +1,6 @@
-# wls-wm v0.17.0 Performance Benchmarks
+# wls-wm v0.18.2 Performance Benchmarks
 
-Reproducible performance and footprint measurements for **`wls-wm` (Wayland Simple Window Manager) `v0.17.0`**, measured directly against the production C11 modules compiled with `-O2` and zero external benchmark dependencies (`tests/bench.c`).
+Reproducible performance and footprint measurements for **`wls-wm` (Wayland Simple Window Manager) `v0.18.2`**, measured directly against the production C11 modules compiled with `-O2` and zero external benchmark dependencies (`tests/bench.c`).
 
 ---
 
@@ -8,7 +8,7 @@ Reproducible performance and footprint measurements for **`wls-wm` (Wayland Simp
 
 | Property | Value |
 | :--- | :--- |
-| **Version** | `wls-wm v0.17.0` |
+| **Version** | `wls-wm v0.18.2` |
 | **CPU** | Intel(R) Core(TM) i7-9750H CPU @ 2.60 GHz (6 cores / 12 threads, 0.80–4.50 GHz) |
 | **Architecture** | `x86_64` |
 | **Kernel** | `Linux 7.3.4-arch1-Watanare-DHH-Is-A-Fascist-T2-2-t2` |

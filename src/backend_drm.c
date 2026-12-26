@@ -972,19 +972,30 @@ static void handle_li_axis(struct drm_backend *drm, enum libinput_event_type typ
         return;
     }
 
+    bool mod_held = (s->config.mod_mask != 0 &&
+                     (drm->mods & s->config.mod_mask) == s->config.mod_mask);
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
         double dx = libinput_event_pointer_get_scroll_value(
             pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-        if (dx != 0.0) {
-            swm_layout_scroll_delta(&s->layout, dx * 6.0);
-            swm_schedule_redraw(s);
+        if (mod_held || s->layout.overview_active || !s->pointer_focus) {
+            if (dx != 0.0) {
+                swm_layout_scroll_delta(&s->layout, dx * 6.0);
+                swm_schedule_redraw(s);
+            }
+        } else {
+            int32_t v120 = is_wheel
+                ? (int32_t)llround(libinput_event_pointer_get_scroll_value_v120(
+                      pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL))
+                : 0;
+            bool is_stop = is_finger && (dx == 0.0);
+            swm_seat_pointer_axis_ex(s, time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                     dx, wl_src, v120, is_stop);
         }
     }
     if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
         double dy = libinput_event_pointer_get_scroll_value(
             pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
-        if (s->config.mod_mask != 0 &&
-            (drm->mods & s->config.mod_mask) == s->config.mod_mask) {
+        if (mod_held) {
             if (dy != 0.0) {
                 swm_layout_scroll_delta(&s->layout, dy * 6.0);
                 swm_schedule_redraw(s);

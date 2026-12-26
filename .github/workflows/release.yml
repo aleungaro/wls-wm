@@ -133,6 +133,7 @@ jobs:
 
           install -Dm755 build/wls-wm "dist/${WM_BIN_ARTIFACT}"
           install -Dm755 build/wls-wm-msg "dist/${MSG_BIN_ARTIFACT}"
+          strip --strip-unneeded "dist/${WM_BIN_ARTIFACT}" "dist/${MSG_BIN_ARTIFACT}"
 
           make DESTDIR="${STAGE_DIR}" PREFIX=/usr install
           install -Dm644 LICENSE "${STAGE_DIR}/LICENSE"
