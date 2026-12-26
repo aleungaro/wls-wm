@@ -13,11 +13,20 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include <wayland-server-protocol.h>
 
 #define MAX_FRAMES_IN_FLIGHT  2
 #define MAX_DESCRIPTORS       2048
 #define MAX_PENDING_UPLOADS   64
 #define INITIAL_STAGING_BYTES (1ULL * 1024ULL * 1024ULL)
+
+/* Deferred DMA-BUF wl_buffer.release entry (drained after frame fence signals) */
+struct swm_vk_buf_release {
+    struct wl_resource *buf_res;
+    struct wl_listener destroy_listener;
+    struct swm_vk_buf_release *next;
+    struct swm_vk_buf_release **head_ptr;
+};
 
 struct swm_vk_shm_upload {
     VkImage dst_image;
@@ -102,8 +111,9 @@ struct swm_vk {
     struct swm_vk_texture *overlay_tex;
     struct swm_vk_texture *cursor_tex;
 
-    /* Deferred texture deletion rings (drained after fence wait — zero vkDeviceWaitIdle stalls) */
+    /* Deferred texture & DMA-BUF buffer-release rings (drained after fence wait) */
     struct swm_vk_texture *retire_ring[MAX_FRAMES_IN_FLIGHT];
+    struct swm_vk_buf_release *release_ring[MAX_FRAMES_IN_FLIGHT];
 
     /* Reusable per-frame persistently-mapped staging ring for async wl_shm uploads */
     VkBuffer staging_buf[MAX_FRAMES_IN_FLIGHT];
@@ -337,11 +347,49 @@ static void drain_retired_textures(struct swm_vk *vk, uint32_t slot) {
     }
 }
 
+static void on_deferred_buf_destroy(struct wl_listener *listener, void *data) {
+    struct swm_vk_buf_release *entry = wl_container_of(listener, entry, destroy_listener);
+    (void)data;
+    wl_list_remove(&entry->destroy_listener.link);
+    wl_list_init(&entry->destroy_listener.link);
+    entry->buf_res = NULL;
+}
+
+static void drain_deferred_releases(struct swm_vk *vk, uint32_t slot) {
+    struct swm_vk_buf_release *cur = vk->release_ring[slot];
+    vk->release_ring[slot] = NULL;
+    while (cur) {
+        struct swm_vk_buf_release *next = cur->next;
+        if (cur->buf_res) {
+            wl_list_remove(&cur->destroy_listener.link);
+            wl_buffer_send_release(cur->buf_res);
+            cur->buf_res = NULL;
+        }
+        free(cur);
+        cur = next;
+    }
+}
+
+bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res) {
+    if (!vk || !buf_res || !vk->device) return false;
+    struct swm_vk_buf_release *entry = calloc(1, sizeof(*entry));
+    if (!entry) return false;
+    uint32_t slot = vk->frame_idx % MAX_FRAMES_IN_FLIGHT;
+    entry->buf_res = buf_res;
+    entry->destroy_listener.notify = on_deferred_buf_destroy;
+    wl_resource_add_destroy_listener(buf_res, &entry->destroy_listener);
+    entry->head_ptr = &vk->release_ring[slot];
+    entry->next = vk->release_ring[slot];
+    vk->release_ring[slot] = entry;
+    return true;
+}
+
 static void prepare_frame_slot(struct swm_vk *vk) {
     uint32_t fi = vk->frame_idx;
     if (!vk->frame_fence_waited) {
         vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
         drain_retired_textures(vk, fi);
+        drain_deferred_releases(vk, fi);
         vk->staging_used[fi] = 0;
         vk->frame_fence_waited = true;
     }
@@ -1764,6 +1812,7 @@ void swm_vk_destroy(struct swm_vk *vk) {
         vkDeviceWaitIdle(vk->device);
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
             drain_retired_textures(vk, i);
+            drain_deferred_releases(vk, i);
         }
         if (vk->cursor_tex) destroy_texture_now(vk, vk->cursor_tex);
         if (vk->overlay_tex) destroy_texture_now(vk, vk->overlay_tex);
@@ -1816,27 +1865,54 @@ static void draw_quad(VkCommandBuffer cmd, struct swm_vk *vk,
 static void compute_surface_uv(const struct swm_surface *surf,
                                bool has_geom, int32_t gx, int32_t gy, int32_t gw, int32_t gh,
                                float out_uv[4]) {
-    float u0 = 0.0f, v0 = 0.0f, du = 1.0f, dv = 1.0f;
-    if (surf && has_geom && gw > 0 && gh > 0 && surf->width > 0 && surf->height > 0) {
+    double u0 = 0.0, v0 = 0.0, du = 1.0, dv = 1.0;
+    if (surf && surf->width > 0 && surf->height > 0) {
         double bscale = surf->buffer_scale > 0 ? (double)surf->buffer_scale : 1.0;
-        double bw = (surf->has_vp_dst && surf->vp_dst_w > 0)
-            ? (double)surf->vp_dst_w : ((double)surf->width / bscale);
-        double bh = (surf->has_vp_dst && surf->vp_dst_h > 0)
-            ? (double)surf->vp_dst_h : ((double)surf->height / bscale);
-        if (bw > 0.0 && bh > 0.0) {
-            double x0 = (double)gx / bw;
-            double y0 = (double)gy / bh;
-            double x1 = ((double)gx + (double)gw) / bw;
-            double y1 = ((double)gy + (double)gh) / bh;
-            if (x0 < 0.0) x0 = 0.0;
-            if (y0 < 0.0) y0 = 0.0;
-            if (x1 > 1.0) x1 = 1.0;
-            if (y1 > 1.0) y1 = 1.0;
-            if (x1 > x0 + 1e-4 && y1 > y0 + 1e-4) {
-                u0 = (float)x0;
-                v0 = (float)y0;
-                du = (float)(x1 - x0);
-                dv = (float)(y1 - y0);
+        double buf_lw = (double)surf->width / bscale;
+        double buf_lh = (double)surf->height / bscale;
+
+        /* 1. wp_viewport.set_source crop in buffer-local coordinates */
+        if (surf->has_vp_src && surf->vp_src_w > 0.0 && surf->vp_src_h > 0.0 &&
+            buf_lw > 0.0 && buf_lh > 0.0) {
+            double sx0 = surf->vp_src_x / buf_lw;
+            double sy0 = surf->vp_src_y / buf_lh;
+            double sx1 = (surf->vp_src_x + surf->vp_src_w) / buf_lw;
+            double sy1 = (surf->vp_src_y + surf->vp_src_h) / buf_lh;
+            if (sx0 < 0.0) sx0 = 0.0;
+            if (sy0 < 0.0) sy0 = 0.0;
+            if (sx1 > 1.0) sx1 = 1.0;
+            if (sy1 > 1.0) sy1 = 1.0;
+            if (sx1 > sx0 + 1e-4 && sy1 > sy0 + 1e-4) {
+                u0 = sx0;
+                v0 = sy0;
+                du = sx1 - sx0;
+                dv = sy1 - sy0;
+            }
+        }
+
+        /* 2. xdg_surface.set_window_geometry sub-crop in surface-local coordinates */
+        if (has_geom && gw > 0 && gh > 0) {
+            double bw = (surf->has_vp_dst && surf->vp_dst_w > 0)
+                ? (double)surf->vp_dst_w
+                : (surf->has_vp_src && surf->vp_src_w > 0.0 ? surf->vp_src_w : buf_lw);
+            double bh = (surf->has_vp_dst && surf->vp_dst_h > 0)
+                ? (double)surf->vp_dst_h
+                : (surf->has_vp_src && surf->vp_src_h > 0.0 ? surf->vp_src_h : buf_lh);
+            if (bw > 0.0 && bh > 0.0) {
+                double x0 = (double)gx / bw;
+                double y0 = (double)gy / bh;
+                double x1 = ((double)gx + (double)gw) / bw;
+                double y1 = ((double)gy + (double)gh) / bh;
+                if (x0 < 0.0) x0 = 0.0;
+                if (y0 < 0.0) y0 = 0.0;
+                if (x1 > 1.0) x1 = 1.0;
+                if (y1 > 1.0) y1 = 1.0;
+                if (x1 > x0 + 1e-4 && y1 > y0 + 1e-4) {
+                    u0 = u0 + x0 * du;
+                    v0 = v0 + y0 * dv;
+                    du = (x1 - x0) * du;
+                    dv = (y1 - y0) * dv;
+                }
             }
         }
     }
@@ -1844,10 +1920,10 @@ static void compute_surface_uv(const struct swm_surface *surf,
         v0 = v0 + dv;
         dv = -dv;
     }
-    out_uv[0] = u0;
-    out_uv[1] = v0;
-    out_uv[2] = du;
-    out_uv[3] = dv;
+    out_uv[0] = (float)u0;
+    out_uv[1] = (float)v0;
+    out_uv[2] = (float)du;
+    out_uv[3] = (float)dv;
 }
 
 static void draw_surface_tree(VkCommandBuffer cmd, struct swm_vk *vk,
@@ -1909,18 +1985,36 @@ static void draw_layer_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
 
 static void draw_popups(VkCommandBuffer cmd, struct swm_vk *vk,
                         struct swm_server *s, float vw, float vh, float scale) {
-    if (wl_list_empty(&s->popups)) return;
-    swm_popups_update_positions(s);
-    struct swm_popup *p;
-    wl_list_for_each(p, &s->popups, link) {
-        if (!p->mapped || !p->surface) continue;
-        double pw = (double)(p->w > 0 ? p->w : p->surface->width);
-        double ph = (double)(p->h > 0 ? p->h : p->surface->height);
-        if (pw <= 0.0 || ph <= 0.0) continue;
-        draw_surface_tree(cmd, vk, p->surface,
-                          p->has_geom, p->geom_x, p->geom_y, p->geom_w, p->geom_h,
-                          (float)(p->screen_x * scale), (float)(p->screen_y * scale),
-                          (float)(pw * scale), (float)(ph * scale),
+    if (!wl_list_empty(&s->popups)) {
+        swm_popups_update_positions(s);
+        struct swm_popup *p;
+        wl_list_for_each(p, &s->popups, link) {
+            if (!p->mapped || !p->surface) continue;
+            double pw = (double)(p->w > 0 ? p->w : p->surface->width);
+            double ph = (double)(p->h > 0 ? p->h : p->surface->height);
+            if (pw <= 0.0 || ph <= 0.0) continue;
+            draw_surface_tree(cmd, vk, p->surface,
+                              p->has_geom, p->geom_x, p->geom_y, p->geom_w, p->geom_h,
+                              (float)(p->screen_x * scale), (float)(p->screen_y * scale),
+                              (float)(pw * scale), (float)(ph * scale),
+                              vw, vh, scale, 1.0f, 0.0f, 0);
+        }
+    }
+    /* Render mapped input-method-v2 candidate popups above windows/popups */
+    struct swm_im_popup *ip;
+    wl_list_for_each(ip, &s->im_popups, link) {
+        double ix = 0.0, iy = 0.0;
+        struct swm_surface *isurf = NULL;
+        if (!swm_im_popup_get_rect(ip, &ix, &iy, &isurf) || !isurf) continue;
+        double bscale = isurf->buffer_scale > 0 ? (double)isurf->buffer_scale : 1.0;
+        double iw = (isurf->has_vp_dst && isurf->vp_dst_w > 0)
+            ? (double)isurf->vp_dst_w : ((double)isurf->width / bscale);
+        double ih = (isurf->has_vp_dst && isurf->vp_dst_h > 0)
+            ? (double)isurf->vp_dst_h : ((double)isurf->height / bscale);
+        if (iw <= 0.0 || ih <= 0.0) continue;
+        draw_surface_tree(cmd, vk, isurf, false, 0, 0, 0, 0,
+                          (float)(ix * scale), (float)(iy * scale),
+                          (float)(iw * scale), (float)(ih * scale),
                           vw, vh, scale, 1.0f, 0.0f, 0);
     }
 }
@@ -2094,17 +2188,6 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     VkRect2D scissor = { { 0, 0 }, vk->swap_extent };
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-    /* Keep layout logical viewport strictly synced with actual Vulkan swapchain extent */
-    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
-    double expected_lw = (double)vk->swap_extent.width / sc;
-    double expected_lh = (double)vk->swap_extent.height / sc;
-    if (fabs(s->layout.viewport_w - expected_lw) > 1.0 ||
-        fabs(s->layout.viewport_h - expected_lh) > 1.0) {
-        swm_layout_resize_viewport(&s->layout, expected_lw, expected_lh, sc);
-        swm_layer_arrange(s);
-        swm_configure_all_views(s);
-    }
 
     const struct swm_layout *l = &s->layout;
     float scale = (float)l->scale;
@@ -2439,6 +2522,19 @@ draw_cursor:
     vkCmdEndRenderPass(cmd);
 }
 
+static void sync_viewport_before_pass(struct swm_vk *vk, struct swm_server *s) {
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    double expected_lw = (double)vk->swap_extent.width / sc;
+    double expected_lh = (double)vk->swap_extent.height / sc;
+    if (fabs(s->layout.viewport_w - expected_lw) > 1.0 ||
+        fabs(s->layout.viewport_h - expected_lh) > 1.0) {
+        swm_layout_resize_viewport(&s->layout, expected_lw, expected_lh, sc);
+        swm_layer_arrange(s);
+        swm_configure_all_views(s);
+        swm_xdg_output_notify_all(s);
+    }
+}
+
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     if (!vk || !vk->device || vk->is_drm) return false;
 
@@ -2450,6 +2546,8 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         }
         vk->need_recreate = false;
     }
+
+    sync_viewport_before_pass(vk, s);
 
     uint32_t fi = vk->frame_idx;
     prepare_frame_slot(vk);
@@ -2527,6 +2625,8 @@ bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t f
     if (!vk || !vk->device || !vk->is_drm || fb_idx >= vk->swap_img_count) {
         return false;
     }
+
+    sync_viewport_before_pass(vk, s);
 
     uint32_t fi = vk->frame_idx;
     prepare_frame_slot(vk);

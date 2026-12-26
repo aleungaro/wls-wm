@@ -76,40 +76,11 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         return s->backend->ops->switch_output(s->backend, arg);
     }
 
-    enum swm_action_type type = SWM_ACT_NONE;
-    if (strcmp(act, "focus-left") == 0)                 type = SWM_ACT_FOCUS_LEFT;
-    else if (strcmp(act, "focus-right") == 0)           type = SWM_ACT_FOCUS_RIGHT;
-    else if (strcmp(act, "focus-up") == 0)              type = SWM_ACT_FOCUS_UP;
-    else if (strcmp(act, "focus-down") == 0)            type = SWM_ACT_FOCUS_DOWN;
-    else if (strcmp(act, "workspace-up") == 0)          type = SWM_ACT_WORKSPACE_UP;
-    else if (strcmp(act, "workspace-down") == 0)        type = SWM_ACT_WORKSPACE_DOWN;
-    else if (strcmp(act, "move-left") == 0)             type = SWM_ACT_MOVE_LEFT;
-    else if (strcmp(act, "move-right") == 0)            type = SWM_ACT_MOVE_RIGHT;
-    else if (strcmp(act, "move-workspace-up") == 0)     type = SWM_ACT_MOVE_WS_UP;
-    else if (strcmp(act, "move-workspace-down") == 0)   type = SWM_ACT_MOVE_WS_DOWN;
-    else if (strcmp(act, "consume-window") == 0)        type = SWM_ACT_CONSUME_WINDOW;
-    else if (strcmp(act, "expel-window") == 0)          type = SWM_ACT_EXPEL_WINDOW;
-    else if (strcmp(act, "cycle-width") == 0)           type = SWM_ACT_CYCLE_WIDTH;
-    else if (strcmp(act, "maximize-column") == 0 ||
-             strcmp(act, "toggle-maximize") == 0)       type = SWM_ACT_MAXIMIZE_COLUMN;
-    else if (strcmp(act, "toggle-fullscreen") == 0 ||
-             strcmp(act, "fullscreen") == 0)            type = SWM_ACT_TOGGLE_FULLSCREEN;
-    else if (strcmp(act, "resize-grow") == 0)           type = SWM_ACT_RESIZE_GROW;
-    else if (strcmp(act, "resize-shrink") == 0)         type = SWM_ACT_RESIZE_SHRINK;
-    else if (strcmp(act, "center-column") == 0)         type = SWM_ACT_CENTER_COLUMN;
-    else if (strcmp(act, "toggle-floating") == 0)       type = SWM_ACT_TOGGLE_FLOATING;
-    else if (strcmp(act, "toggle-sticky") == 0)         type = SWM_ACT_TOGGLE_STICKY;
-    else if (strcmp(act, "toggle-scratchpad") == 0)     type = SWM_ACT_TOGGLE_SCRATCHPAD;
-    else if (strcmp(act, "toggle-overview") == 0)       type = SWM_ACT_TOGGLE_OVERVIEW;
-    else if (strcmp(act, "focus-previous") == 0)        type = SWM_ACT_FOCUS_PREVIOUS;
-    else if (strcmp(act, "switch-kb-layout") == 0)      type = SWM_ACT_SWITCH_KB_LAYOUT;
-    else if (strcmp(act, "close") == 0)                 type = SWM_ACT_CLOSE;
-    else if (strcmp(act, "show-hotkeys") == 0)          type = SWM_ACT_SHOW_HOTKEYS;
-    else if (strcmp(act, "reload-config") == 0)         type = SWM_ACT_RELOAD_CONFIG;
-    else if (strcmp(act, "output-off") == 0)            type = SWM_ACT_OUTPUT_OFF;
-    else if (strcmp(act, "output-on") == 0)             type = SWM_ACT_OUTPUT_ON;
-    else if (strcmp(act, "quit") == 0)                  type = SWM_ACT_QUIT;
-    else return false; /* Raw shell 'spawn' is intentionally disallowed over IPC */
+    /* Raw shell 'spawn' is intentionally disallowed over IPC */
+    enum swm_action_type type = swm_parse_action_name(act);
+    if (type == SWM_ACT_NONE) {
+        return false;
+    }
 
     if (s->session_lock_active &&
         type != SWM_ACT_OUTPUT_OFF && type != SWM_ACT_OUTPUT_ON) {

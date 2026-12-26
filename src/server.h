@@ -9,9 +9,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 #define SWM_VERSION_MAJOR 0
-#define SWM_VERSION_MINOR 18
-#define SWM_VERSION_PATCH 2
-#define SWM_VERSION "0.18.2"
+#define SWM_VERSION_MINOR 19
+#define SWM_VERSION_PATCH 0
+#define SWM_VERSION "0.19.0"
 
 /* Forward declarations */
 struct swm_server;
@@ -26,6 +26,7 @@ struct swm_data_offer;
 struct swm_data_control_source;
 struct swm_text_input;
 struct swm_input_method;
+struct swm_im_popup;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -148,24 +149,60 @@ struct swm_surface {
     struct swm_vk_texture *vk_tex;
     bool vk_tex_owned;
 
-    /* Fractional scale & viewporter extensions */
+    /* Fractional scale & viewporter extensions (double-buffered on commit) */
     struct wl_resource *fractional_scale_res;
     struct wl_resource *viewport_res;
+    double vp_src_x, vp_src_y, vp_src_w, vp_src_h;
+    bool has_vp_src;
     int32_t vp_dst_w;
     int32_t vp_dst_h;
     bool has_vp_dst;
+    double pending_vp_src_x, pending_vp_src_y, pending_vp_src_w, pending_vp_src_h;
+    bool pending_has_vp_src;
+    int32_t pending_vp_dst_w;
+    int32_t pending_vp_dst_h;
+    bool pending_has_vp_dst;
+    bool pending_vp_src_dirty;
+    bool pending_vp_dst_dirty;
 
-    /* Optional role back-pointers (mutually exclusive: view OR popup OR layer_surface OR lock_surface OR subsurface) */
+    /* Opaque & input regions (double-buffered on commit) */
+    bool has_opaque_region;
+    bool opaque_empty;
+    int32_t opaque_x1, opaque_y1, opaque_x2, opaque_y2;
+    bool pending_opaque_dirty;
+    bool pending_has_opaque_region;
+    bool pending_opaque_empty;
+    int32_t pending_opaque_x1, pending_opaque_y1, pending_opaque_x2, pending_opaque_y2;
+
+    bool has_input_region;
+    bool input_empty;
+    int32_t input_x1, input_y1, input_x2, input_y2;
+    bool pending_input_dirty;
+    bool pending_has_input_region;
+    bool pending_input_empty;
+    int32_t pending_input_x1, pending_input_y1, pending_input_x2, pending_input_y2;
+
+    /* Optional role back-pointers (mutually exclusive) */
     bool xdg_surface_bound;
     struct swm_view *view;
     struct swm_popup *popup;
     struct swm_layer_surface *layer_surface;
     struct swm_lock_surface *lock_surface;
+    struct swm_im_popup *im_popup;
 };
 
 static inline bool swm_surface_has_role(const struct swm_surface *surf) {
     return surf && (surf->xdg_surface_bound || surf->view || surf->popup ||
-                    surf->layer_surface || surf->lock_surface || surf->subsurface_res);
+                    surf->layer_surface || surf->lock_surface ||
+                    surf->subsurface_res || surf->im_popup);
+}
+
+static inline bool swm_surface_contains_input_point(const struct swm_surface *surf,
+                                                    double sx, double sy) {
+    if (!surf || !surf->has_input_region) return true;
+    if (surf->input_empty) return false;
+    return sx >= (double)surf->input_x1 && sx < (double)surf->input_x2 &&
+           sy >= (double)surf->input_y1 && sy < (double)surf->input_y2;
 }
 
 /* ---------- Scrollable Tiling Layout (2D Canvas: Workspaces x Columns) ---------- */
@@ -221,9 +258,16 @@ struct swm_view {
     bool last_cfg_suspended;
     bool has_sent_cfg;
 
-    /* Client-reported window geometry offset (CSD shadows, if any) */
+    /* Client-reported window geometry offset (CSD shadows, double-buffered on commit) */
     int32_t geom_x, geom_y, geom_w, geom_h;
     bool has_geom;
+    int32_t pending_geom_x, pending_geom_y, pending_geom_w, pending_geom_h;
+    bool pending_has_geom;
+    bool pending_geom_dirty;
+
+    /* Client-declared xdg_toplevel size constraints (0 = unbounded) */
+    int32_t min_w, min_h;
+    int32_t max_w, max_h;
 
     /* Computed logical coordinates (strip space if tiled, viewport space if floating/sticky) */
     double x;
@@ -241,16 +285,29 @@ struct swm_popup {
     struct wl_resource *xdg_popup;
     struct swm_view *parent_view;
     struct swm_popup *parent_popup;
+    struct swm_layer_surface *parent_layer;
     struct wl_list link; /* swm_server.popups (back-to-front) */
 
     int32_t rel_x, rel_y;
     int32_t w, h;
     int32_t geom_x, geom_y, geom_w, geom_h;
     bool has_geom;
+    int32_t pending_geom_x, pending_geom_y, pending_geom_w, pending_geom_h;
+    bool pending_has_geom;
+    bool pending_geom_dirty;
     double screen_x, screen_y;
     bool configured;
     bool mapped;
     bool grabbed;
+};
+
+struct swm_im_popup {
+    struct swm_server *server;
+    struct swm_input_method *im;
+    struct swm_surface *surface;
+    struct wl_resource *resource;
+    struct wl_list link; /* server->im_popups */
+    bool mapped;
 };
 
 /* ---------- Layer Shell Surfaces (External Shelves: Waybar, Fuzzel, Eww) ---------- */
@@ -622,6 +679,7 @@ const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg
 /* ---------- Seat & Input ---------- */
 
 struct swm_seat_client {
+    struct swm_server *server;
     struct wl_resource *seat;
     struct wl_list keyboards;
     struct wl_list pointers;
@@ -678,6 +736,7 @@ struct swm_server {
     struct wl_global *pointer_gestures_global;
     struct wl_global *text_input_global;
     struct wl_global *input_method_global;
+    struct wl_global *xdg_output_global;
 
     /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback */
     uint64_t drm_dev_id;
@@ -696,6 +755,8 @@ struct swm_server {
     struct wl_list primary_devices;
     struct wl_list data_control_devices;
     struct wl_list outputs;
+    struct wl_list xdg_outputs;
+    struct wl_list im_popups;
     struct wl_list idle_notifications;
     struct wl_list idle_inhibitors;
     struct wl_list activation_tokens;
@@ -756,13 +817,16 @@ struct swm_server {
     uint32_t cursor_pixels[SWM_CURSOR_SIZE * SWM_CURSOR_SIZE];
     bool cursor_dirty;
 
-    /* Interactive Mod+Left-Drag (move) and Mod+Right-Drag (resize) */
+    /* Interactive Mod+Left-Drag (move) and Mod+Right-Drag / xdg_toplevel.resize */
     struct swm_view *drag_view;
     enum swm_drag_mode drag_mode;
+    uint32_t drag_edges;
     double drag_off_x;
     double drag_off_y;
     double drag_start_x;
     double drag_start_y;
+    double drag_start_view_x;
+    double drag_start_view_y;
     double drag_start_w;
     double drag_start_h;
 
@@ -800,9 +864,13 @@ struct swm_server {
 
 /* ---------- Module Entry Points ---------- */
 
-/* backend_nested.c / actions */
+/* actions.c */
+enum swm_action_type swm_parse_action_name(const char *name);
 void swm_execute_action(struct swm_server *s, enum swm_action_type action, const char *arg);
 void swm_configure_all_views(struct swm_server *s);
+enum swm_edge_zone swm_detect_edge_zone(const struct swm_layout *l, double x, double y);
+void swm_hot_edge_update(struct swm_server *s, double x, double y);
+bool swm_handle_mod_button(struct swm_server *s, uint32_t button, uint32_t state, uint32_t mods);
 
 /* wl_core.c */
 bool swm_wl_core_init(struct swm_server *s);
@@ -879,9 +947,12 @@ void swm_layer_surface_commit(struct swm_layer_surface *ls);
 struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, double y,
                                                double *out_sx, double *out_sy);
 
-/* protocols_ext.c */
+/* protocols_ext.c, session_lock.c, screencopy.c */
 bool swm_protocols_ext_init(struct swm_server *s);
+bool swm_session_lock_init(struct swm_server *s);
+bool swm_screencopy_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
+void swm_xdg_output_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
 int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms);
 bool swm_idle_is_inhibited(const struct swm_server *s);
@@ -922,7 +993,16 @@ void swm_text_input_on_surface_destroy(struct swm_server *s, struct swm_surface 
 void swm_text_input_on_lock_change(struct swm_server *s, bool locked);
 bool swm_text_input_has_active_im(const struct swm_server *s);
 bool swm_text_input_is_enabled(const struct swm_server *s);
+bool swm_text_input_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
+bool swm_text_input_send_modifiers(struct swm_server *s);
+bool swm_im_popup_get_rect(const struct swm_im_popup *ip,
+                           double *out_x, double *out_y,
+                           struct swm_surface **out_surf);
+void swm_im_popup_commit(struct swm_im_popup *ip);
+void swm_im_popup_on_wl_destroy(struct swm_im_popup *ip);
 uint32_t swm_text_input_clamp_offset(int32_t offset, size_t text_len);
+bool swm_popup_attach_layer(struct wl_resource *popup_res, struct swm_layer_surface *ls);
+void swm_popups_dismiss_for_layer(struct swm_server *s, struct swm_layer_surface *ls);
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);
@@ -1043,6 +1123,7 @@ bool swm_vk_rebind_drm_fbs(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs,
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
+bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res);
 int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
                                 uint64_t *out_mods, int max_mods);
 bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,

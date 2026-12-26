@@ -38,7 +38,8 @@ PROTO_SRCS := \
 	$(BUILD)/wlr-data-control-unstable-v1-protocol.c \
 	$(BUILD)/pointer-gestures-unstable-v1-protocol.c \
 	$(BUILD)/text-input-unstable-v3-protocol.c \
-	$(BUILD)/input-method-unstable-v2-protocol.c
+	$(BUILD)/input-method-unstable-v2-protocol.c \
+	$(BUILD)/xdg-output-unstable-v1-protocol.c
 
 PROTO_HDRS := \
 	$(BUILD)/xdg-shell-server-protocol.h \
@@ -58,7 +59,8 @@ PROTO_HDRS := \
 	$(BUILD)/wlr-data-control-unstable-v1-server-protocol.h \
 	$(BUILD)/pointer-gestures-unstable-v1-server-protocol.h \
 	$(BUILD)/text-input-unstable-v3-server-protocol.h \
-	$(BUILD)/input-method-unstable-v2-server-protocol.h
+	$(BUILD)/input-method-unstable-v2-server-protocol.h \
+	$(BUILD)/xdg-output-unstable-v1-server-protocol.h
 
 SPV_HDRS := \
 	$(BUILD)/quad_vert_spv.h \
@@ -66,6 +68,7 @@ SPV_HDRS := \
 
 CORE_SRCS := \
 	$(SRC)/main.c \
+	$(SRC)/actions.c \
 	$(SRC)/config.c \
 	$(SRC)/overlay.c \
 	$(SRC)/spring.c \
@@ -75,6 +78,8 @@ CORE_SRCS := \
 	$(SRC)/data_device.c \
 	$(SRC)/xdg_shell.c \
 	$(SRC)/layer_shell.c \
+	$(SRC)/session_lock.c \
+	$(SRC)/screencopy.c \
 	$(SRC)/protocols_ext.c \
 	$(SRC)/text_input.c \
 	$(SRC)/dmabuf.c \
@@ -141,25 +146,63 @@ $(BUILD)/wls-wm-msg: $(SRC)/wls_wm_msg.c | $(BUILD)
 check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
 	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
 
-# Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, text_input, and IPC
-$(BUILD)/test_core: tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+TEST_COMMON_SRCS := \
+	$(SRC)/config.c \
+	$(SRC)/overlay.c \
+	$(SRC)/spring.c \
+	$(SRC)/layout.c \
+	$(SRC)/ipc.c \
+	$(SRC)/cursor.c \
+	$(SRC)/session_lock.c \
+	$(SRC)/screencopy.c \
+	$(SRC)/protocols_ext.c \
+	$(SRC)/data_device.c \
+	$(SRC)/text_input.c
 
-test: $(BUILD)/test_core
+WIRE_CLIENT_HDRS := \
+	$(BUILD)/xdg-shell-client-protocol.h \
+	$(BUILD)/wlr-layer-shell-unstable-v1-client-protocol.h \
+	$(BUILD)/viewporter-client-protocol.h \
+	$(BUILD)/xdg-output-unstable-v1-client-protocol.h \
+	$(BUILD)/linux-dmabuf-v1-client-protocol.h \
+	$(BUILD)/input-method-unstable-v2-client-protocol.h
+
+WIRE_SRCS := \
+	$(TEST_COMMON_SRCS) \
+	$(SRC)/actions.c \
+	$(SRC)/wl_core.c \
+	$(SRC)/xdg_shell.c \
+	$(SRC)/layer_shell.c \
+	$(SRC)/dmabuf.c
+
+# Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, text_input, and IPC
+$(BUILD)/test_core: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+
+# Real-wire Wayland protocol integration tests (wl_core, xdg_shell, layer_shell, dmabuf, actions, xdg_output, input_method_v2)
+$(BUILD)/test_wire: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
+
+test: $(BUILD)/test_core $(BUILD)/test_wire
 	./$(BUILD)/test_core
+	./$(BUILD)/test_wire
 
 SOAK_SANITIZE := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 # High-iteration ASan + UBSan + LSan soak & stress test suite
-$(BUILD)/test_soak: tests/test_soak.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(BUILD)/ext-session-lock-v1-client-protocol.h $(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h | $(BUILD)
-	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
+$(BUILD)/test_soak: tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(BUILD)/ext-session-lock-v1-client-protocol.h $(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h | $(BUILD)
+	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
 
-soak: $(BUILD)/test_soak
+$(BUILD)/test_wire_soak: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
+
+soak: $(BUILD)/test_soak $(BUILD)/test_wire_soak
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_soak
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_wire_soak
 
 # Reproducible micro-benchmark suite (compiled with -O2, zero extra dependencies)
-$(BUILD)/bench: tests/bench.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/bench.c $(SRC)/config.c $(SRC)/overlay.c $(SRC)/spring.c $(SRC)/layout.c $(SRC)/ipc.c $(SRC)/cursor.c $(SRC)/protocols_ext.c $(SRC)/data_device.c $(SRC)/text_input.c $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+$(BUILD)/bench: tests/bench.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/bench.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench

@@ -2,6 +2,13 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.19.0 (2026-12-26)
+- **Tier 2 Modularization, Wayland Protocol Completeness & Real-Wire Testing:**
+  - **Modular Architecture:** Extracted unified action dispatcher, compositor key handler, hot-edge dwell logic, and Mod-drag helpers into `src/actions.c` (cutting `src/backend_nested.c` by 46% and removing duplicated DRM/nested code); unified action-name lookup via `swm_parse_action_name()` across `src/config.c` and `src/main.c`; split `ext-session-lock-v1` (`src/session_lock.c`) and `wlr-screencopy-unstable-v1` (`src/screencopy.c`) out of `src/protocols_ext.c`; removed file-scoped `g_server_ref` from `src/wl_core.c`; moved viewport/layout sync out of `record_scene_pass()` in `src/vk_render.c`.
+  - **`xdg-output-unstable-v1` (23rd protocol):** Vendored `protocols/xdg-output-unstable-v1.xml` and implemented `zxdg_output_manager_v1` / `zxdg_output_v1` with live logical-size broadcasts on output/scale changes (fixes `slurp` under fractional scaling).
+  - **Complete Wayland & IME Semantics:** Implemented `input-method-v2` keyboard grab key/modifier forwarding and `zwp_input_popup_surface_v2` role/positioning/rendering; wired `zwlr_layer_surface_v1.get_popup` for layer-shell dropdown menus; implemented `wl_region` tracking for `set_opaque_region` (unlocking `pipeline_opaque` on opaque ARGB8888 clients) and `set_input_region` (click-through layer-shell overlays); double-buffered `wp_viewport` (`set_source` UV cropping + `set_destination`) and `xdg_surface.set_window_geometry`; wired `xdg_toplevel` `min/max_size` and edge-aware interactive resize; added fence-deferred `wl_buffer.release` for GPU-sampled DMA-BUFs (`swm_vk_defer_buffer_release`).
+  - **Real-Wire Protocol Test Suite:** Added `tests/test_wire.c` (`build/test_wire` & ASan+UBSan+LSan `build/test_wire_soak`, integrated into `make test` and `make soak`) exercising real `wl_core.c`, `xdg_shell.c`, `layer_shell.c`, `dmabuf.c`, `actions.c`, `viewporter`, `xdg-output-v1`, and `input-method-v2` over `socketpair` with 0 leaks.
+
 ## v0.18.2 (2026-12-26)
 - **Tier 1 Security, Reliability & Integration Hardening:**
   - Hardened `wls-wm-msg` build in `Makefile` (`MSG_CFLAGS`/`MSG_LDFLAGS` with stack-protector, `_FORTIFY_SOURCE=2`, PIE, RELRO), collapsed protocol rules to 3 pattern rules + `-MMD -MP`, and added `connect()` stale-socket probing + `EINTR`-safe write loop in `src/wls_wm_msg.c`.

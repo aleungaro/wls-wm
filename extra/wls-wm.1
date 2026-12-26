@@ -1,4 +1,4 @@
-.TH WLS-WM 1 "2026-12-26" "wls-wm 0.18.2" "User Commands"
+.TH WLS-WM 1 "2026-12-26" "wls-wm 0.19.0" "User Commands"
 .SH NAME
 wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling Wayland compositor)
 .SH SYNOPSIS
@@ -21,8 +21,8 @@ runs either directly on a bare-metal Linux TTY using DRM/KMS, GBM, libseat,
 and libinput (supporting VT switching, hardware cursors, Direct Scanout, VRR,
 live output switching, hotplug failover, kinetic touchpad scrolling, pointer
 gestures, and DPMS), or nested inside an existing Wayland compositor.
-It exposes 22 Wayland protocols including \fBwlr-data-control-v1\fR,
-damage-paced \fBwlr-screencopy-v1\fR with cursor overlay,
+It exposes 23 Wayland protocols including \fBxdg-output-unstable-v1\fR,
+\fBwlr-data-control-v1\fR, damage-paced \fBwlr-screencopy-v1\fR with cursor overlay,
 \fBpointer-gestures-v1\fR, \fBtext-input-v3\fR, and \fBinput-method-v2\fR.
 .SH OPTIONS
 .TP

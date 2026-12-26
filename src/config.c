@@ -549,6 +549,43 @@ static bool parse_widths(struct swm_config *cfg, char *val) {
     return cfg->width_preset_count > 0;
 }
 
+enum swm_action_type swm_parse_action_name(const char *name) {
+    if (!name) return SWM_ACT_NONE;
+    if (streq_ci(name, "focus-left"))          return SWM_ACT_FOCUS_LEFT;
+    if (streq_ci(name, "focus-right"))         return SWM_ACT_FOCUS_RIGHT;
+    if (streq_ci(name, "focus-up"))            return SWM_ACT_FOCUS_UP;
+    if (streq_ci(name, "focus-down"))          return SWM_ACT_FOCUS_DOWN;
+    if (streq_ci(name, "workspace-up"))        return SWM_ACT_WORKSPACE_UP;
+    if (streq_ci(name, "workspace-down"))      return SWM_ACT_WORKSPACE_DOWN;
+    if (streq_ci(name, "move-left"))           return SWM_ACT_MOVE_LEFT;
+    if (streq_ci(name, "move-right"))          return SWM_ACT_MOVE_RIGHT;
+    if (streq_ci(name, "move-workspace-up"))   return SWM_ACT_MOVE_WS_UP;
+    if (streq_ci(name, "move-workspace-down")) return SWM_ACT_MOVE_WS_DOWN;
+    if (streq_ci(name, "consume-window"))      return SWM_ACT_CONSUME_WINDOW;
+    if (streq_ci(name, "expel-window"))        return SWM_ACT_EXPEL_WINDOW;
+    if (streq_ci(name, "cycle-width"))         return SWM_ACT_CYCLE_WIDTH;
+    if (streq_ci(name, "maximize-column") ||
+        streq_ci(name, "toggle-maximize"))     return SWM_ACT_MAXIMIZE_COLUMN;
+    if (streq_ci(name, "toggle-fullscreen") ||
+        streq_ci(name, "fullscreen"))          return SWM_ACT_TOGGLE_FULLSCREEN;
+    if (streq_ci(name, "resize-grow"))         return SWM_ACT_RESIZE_GROW;
+    if (streq_ci(name, "resize-shrink"))       return SWM_ACT_RESIZE_SHRINK;
+    if (streq_ci(name, "center-column"))       return SWM_ACT_CENTER_COLUMN;
+    if (streq_ci(name, "toggle-floating"))     return SWM_ACT_TOGGLE_FLOATING;
+    if (streq_ci(name, "toggle-sticky"))       return SWM_ACT_TOGGLE_STICKY;
+    if (streq_ci(name, "toggle-scratchpad"))   return SWM_ACT_TOGGLE_SCRATCHPAD;
+    if (streq_ci(name, "toggle-overview"))     return SWM_ACT_TOGGLE_OVERVIEW;
+    if (streq_ci(name, "focus-previous"))      return SWM_ACT_FOCUS_PREVIOUS;
+    if (streq_ci(name, "switch-kb-layout"))    return SWM_ACT_SWITCH_KB_LAYOUT;
+    if (streq_ci(name, "close"))               return SWM_ACT_CLOSE;
+    if (streq_ci(name, "show-hotkeys"))        return SWM_ACT_SHOW_HOTKEYS;
+    if (streq_ci(name, "reload-config"))       return SWM_ACT_RELOAD_CONFIG;
+    if (streq_ci(name, "output-off"))          return SWM_ACT_OUTPUT_OFF;
+    if (streq_ci(name, "output-on"))           return SWM_ACT_OUTPUT_ON;
+    if (streq_ci(name, "quit"))                return SWM_ACT_QUIT;
+    return SWM_ACT_NONE;
+}
+
 static bool parse_action(char *act_str, enum swm_action_type *out_act, const char **out_arg) {
     *out_arg = NULL;
     char *s = trim(act_str);
@@ -592,38 +629,7 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
         *out_act = SWM_ACT_FOCUS_COLUMN;
         *out_arg = arg;
         return true;
-    } else if (streq_ci(s, "focus-left"))          { *out_act = SWM_ACT_FOCUS_LEFT; return true; }
-    else if (streq_ci(s, "focus-right"))           { *out_act = SWM_ACT_FOCUS_RIGHT; return true; }
-    else if (streq_ci(s, "focus-up"))              { *out_act = SWM_ACT_FOCUS_UP; return true; }
-    else if (streq_ci(s, "focus-down"))            { *out_act = SWM_ACT_FOCUS_DOWN; return true; }
-    else if (streq_ci(s, "workspace-up"))          { *out_act = SWM_ACT_WORKSPACE_UP; return true; }
-    else if (streq_ci(s, "workspace-down"))        { *out_act = SWM_ACT_WORKSPACE_DOWN; return true; }
-    else if (streq_ci(s, "move-left"))             { *out_act = SWM_ACT_MOVE_LEFT; return true; }
-    else if (streq_ci(s, "move-right"))            { *out_act = SWM_ACT_MOVE_RIGHT; return true; }
-    else if (streq_ci(s, "move-workspace-up"))     { *out_act = SWM_ACT_MOVE_WS_UP; return true; }
-    else if (streq_ci(s, "move-workspace-down"))   { *out_act = SWM_ACT_MOVE_WS_DOWN; return true; }
-    else if (streq_ci(s, "consume-window"))        { *out_act = SWM_ACT_CONSUME_WINDOW; return true; }
-    else if (streq_ci(s, "expel-window"))          { *out_act = SWM_ACT_EXPEL_WINDOW; return true; }
-    else if (streq_ci(s, "cycle-width"))           { *out_act = SWM_ACT_CYCLE_WIDTH; return true; }
-    else if (streq_ci(s, "maximize-column") ||
-             streq_ci(s, "toggle-maximize"))       { *out_act = SWM_ACT_MAXIMIZE_COLUMN; return true; }
-    else if (streq_ci(s, "toggle-fullscreen") ||
-             streq_ci(s, "fullscreen"))            { *out_act = SWM_ACT_TOGGLE_FULLSCREEN; return true; }
-    else if (streq_ci(s, "resize-grow"))           { *out_act = SWM_ACT_RESIZE_GROW; return true; }
-    else if (streq_ci(s, "resize-shrink"))         { *out_act = SWM_ACT_RESIZE_SHRINK; return true; }
-    else if (streq_ci(s, "center-column"))         { *out_act = SWM_ACT_CENTER_COLUMN; return true; }
-    else if (streq_ci(s, "toggle-floating"))       { *out_act = SWM_ACT_TOGGLE_FLOATING; return true; }
-    else if (streq_ci(s, "toggle-sticky"))         { *out_act = SWM_ACT_TOGGLE_STICKY; return true; }
-    else if (streq_ci(s, "toggle-scratchpad"))     { *out_act = SWM_ACT_TOGGLE_SCRATCHPAD; return true; }
-    else if (streq_ci(s, "toggle-overview"))       { *out_act = SWM_ACT_TOGGLE_OVERVIEW; return true; }
-    else if (streq_ci(s, "focus-previous"))        { *out_act = SWM_ACT_FOCUS_PREVIOUS; return true; }
-    else if (streq_ci(s, "switch-kb-layout"))      { *out_act = SWM_ACT_SWITCH_KB_LAYOUT; return true; }
-    else if (streq_ci(s, "close"))                 { *out_act = SWM_ACT_CLOSE; return true; }
-    else if (streq_ci(s, "show-hotkeys"))          { *out_act = SWM_ACT_SHOW_HOTKEYS; return true; }
-    else if (streq_ci(s, "reload-config"))         { *out_act = SWM_ACT_RELOAD_CONFIG; return true; }
-    else if (streq_ci(s, "output-off"))            { *out_act = SWM_ACT_OUTPUT_OFF; return true; }
-    else if (streq_ci(s, "output-on"))             { *out_act = SWM_ACT_OUTPUT_ON; return true; }
-    else if (streq_ci(s, "output-scale")) {
+    } else if (streq_ci(s, "output-scale")) {
         if (!arg) return false;
         char *end = NULL;
         double sc = strtod(arg, &end);
@@ -641,7 +647,12 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
         *out_act = SWM_ACT_SWITCH_OUTPUT;
         *out_arg = arg;
         return true;
-    } else if (streq_ci(s, "quit"))                { *out_act = SWM_ACT_QUIT; return true; }
+    }
+    enum swm_action_type act = swm_parse_action_name(s);
+    if (act != SWM_ACT_NONE) {
+        *out_act = act;
+        return true;
+    }
     return false;
 }
 

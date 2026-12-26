@@ -187,8 +187,13 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
         wl_list_for_each(ls, &s->layer_surfaces, link) {
             if (!ls->mapped || !ls->surface || ls->layer != order[i]) continue;
             if (x >= ls->x && x <= ls->x + ls->w && y >= ls->y && y <= ls->y + ls->h) {
-                if (out_sx) *out_sx = x - ls->x;
-                if (out_sy) *out_sy = y - ls->y;
+                double sx = x - ls->x;
+                double sy = y - ls->y;
+                if (!swm_surface_contains_input_point(ls->surface, sx, sy)) {
+                    continue;
+                }
+                if (out_sx) *out_sx = sx;
+                if (out_sy) *out_sy = sy;
                 return ls;
             }
         }
@@ -208,6 +213,7 @@ static void ls_resource_destroy(struct wl_resource *res) {
     if (s->layer_ptr_focus == ls) {
         s->layer_ptr_focus = NULL;
     }
+    swm_popups_dismiss_for_layer(s, ls);
     if (ls->surface) {
         ls->surface->layer_surface = NULL;
     }
@@ -267,7 +273,12 @@ static void ls_set_kb_interactivity(struct wl_client *c, struct wl_resource *r, 
     ls->pending_dirty = true;
 }
 
-static void ls_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *popup) {}
+static void ls_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *popup) {
+    (void)c;
+    struct swm_layer_surface *ls = wl_resource_get_user_data(r);
+    if (!ls || !popup) return;
+    swm_popup_attach_layer(popup, ls);
+}
 static void ls_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
 static void ls_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 

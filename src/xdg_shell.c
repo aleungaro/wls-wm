@@ -151,6 +151,11 @@ static bool popup_parent_screen_origin(const struct swm_popup *p, double *out_x,
         *out_y = p->parent_popup->screen_y;
         return true;
     }
+    if (p->parent_layer) {
+        *out_x = p->parent_layer->x;
+        *out_y = p->parent_layer->y;
+        return true;
+    }
     if (p->parent_view) {
         const struct swm_view *v = p->parent_view;
         const struct swm_layout *l = &p->server->layout;
@@ -426,6 +431,41 @@ static void dismiss_child_popups_of_popup(struct swm_server *s, struct swm_popup
     }
 }
 
+static bool popup_descends_from_layer(const struct swm_popup *p,
+                                      const struct swm_layer_surface *ls) {
+    int guard = 0;
+    for (const struct swm_popup *cur = p; cur && guard < SWM_MAX_POPUPS; cur = cur->parent_popup, guard++) {
+        if (cur->parent_layer == ls) return true;
+    }
+    return false;
+}
+
+void swm_popups_dismiss_for_layer(struct swm_server *s, struct swm_layer_surface *ls) {
+    if (!s || !ls) return;
+    struct swm_popup *p, *tmp;
+    wl_list_for_each_reverse_safe(p, tmp, &s->popups, link) {
+        if (popup_descends_from_layer(p, ls)) {
+            if (p->parent_layer == ls) p->parent_layer = NULL;
+            p->mapped = false;
+            if (s->popup_ptr_focus == p) s->popup_ptr_focus = NULL;
+            if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
+        }
+    }
+}
+
+static const struct xdg_popup_interface popup_impl;
+
+bool swm_popup_attach_layer(struct wl_resource *popup_res, struct swm_layer_surface *ls) {
+    if (!popup_res || !ls || !ls->server) return false;
+    if (!wl_resource_instance_of(popup_res, &xdg_popup_interface, &popup_impl)) return false;
+    struct swm_popup *p = wl_resource_get_user_data(popup_res);
+    if (!p || p->parent_view || p->parent_popup || p->parent_layer) return false;
+    if (wl_resource_get_client(popup_res) != wl_resource_get_client(ls->resource)) return false;
+    p->parent_layer = ls;
+    swm_popups_update_positions(ls->server);
+    return true;
+}
+
 void swm_popups_update_positions(struct swm_server *s) {
     if (!s) return;
     struct swm_popup *p;
@@ -481,6 +521,20 @@ void swm_popup_commit(struct swm_popup *p) {
     struct swm_server *s = p->server;
 
     if (!p->configured) {
+        /* If created with NULL parent and never attached via zwlr_layer_surface_v1.get_popup,
+         * fall back only to the same client's focused view (Security S3). */
+        if (!p->parent_view && !p->parent_popup && !p->parent_layer) {
+            struct swm_view *foc = swm_layout_focused_view(&s->layout);
+            struct wl_client *pc = p->xdg_popup ? wl_resource_get_client(p->xdg_popup) : NULL;
+            if (foc && foc->surface && foc->surface->resource &&
+                pc && wl_resource_get_client(foc->surface->resource) == pc) {
+                p->parent_view = foc;
+            } else {
+                if (p->xdg_popup) xdg_popup_send_popup_done(p->xdg_popup);
+                return;
+            }
+        }
+        swm_popups_update_positions(s);
         p->configured = true;
         if (p->xdg_popup && p->xdg_surface) {
             xdg_popup_send_configure(p->xdg_popup, p->rel_x, p->rel_y, p->w, p->h);
@@ -812,7 +866,7 @@ static void toplevel_move(struct wl_client *c, struct wl_resource *r,
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
                             struct wl_resource *seat, uint32_t serial, uint32_t edges) {
-    (void)seat; (void)edges;
+    (void)seat;
     struct swm_view *view = wl_resource_get_user_data(r);
     if (!view || !view->server) return;
     struct swm_server *s = view->server;
@@ -827,16 +881,27 @@ static void toplevel_resize(struct wl_client *c, struct wl_resource *r,
     swm_seat_set_keyboard_focus(s, view);
     s->drag_view = view;
     s->drag_mode = SWM_DRAG_RESIZE;
+    s->drag_edges = edges;
     s->drag_start_x = s->pointer_x;
     s->drag_start_y = s->pointer_y;
+    s->drag_start_view_x = view->x;
+    s->drag_start_view_y = view->y;
     s->drag_start_w = view->w;
     s->drag_start_h = view->h;
 }
 static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)w; (void)h;
+    (void)c;
+    struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view || w < 0 || h < 0) return;
+    view->max_w = w > SWM_MAX_BUFFER_DIM ? SWM_MAX_BUFFER_DIM : w;
+    view->max_h = h > SWM_MAX_BUFFER_DIM ? SWM_MAX_BUFFER_DIM : h;
 }
 static void toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)w; (void)h;
+    (void)c;
+    struct swm_view *view = wl_resource_get_user_data(r);
+    if (!view || w < 0 || h < 0) return;
+    view->min_w = w > SWM_MAX_BUFFER_DIM ? SWM_MAX_BUFFER_DIM : w;
+    view->min_h = h > SWM_MAX_BUFFER_DIM ? SWM_MAX_BUFFER_DIM : h;
 }
 static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
     struct swm_view *view = wl_resource_get_user_data(r);
@@ -1019,17 +1084,9 @@ static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *
         }
         parent_view = pxs->view;
         parent_popup = pxs->popup;
-    } else {
-        /* Security (S3): only allow NULL parent fallback to the same client's focused view */
-        struct swm_view *foc = swm_layout_focused_view(&xs->server->layout);
-        if (!foc || !foc->surface || !foc->surface->resource ||
-            wl_resource_get_client(foc->surface->resource) != client) {
-            wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
-                                   "popup without parent requires same-client focused view");
-            return;
-        }
-        parent_view = foc;
     }
+    /* When parent_res == NULL, the client may attach this popup to a zwlr_layer_surface_v1
+     * via get_popup() before initial commit; otherwise swm_popup_commit() validates fallback. */
 
     int popup_count = 0;
     struct swm_popup *iter;
@@ -1088,18 +1145,20 @@ static void xdg_surface_set_window_geometry(struct wl_client *client, struct wl_
     xs->has_geom = true;
 
     if (xs->view) {
-        xs->view->geom_x = x;
-        xs->view->geom_y = y;
-        xs->view->geom_w = w;
-        xs->view->geom_h = h;
-        xs->view->has_geom = true;
+        xs->view->pending_geom_x = x;
+        xs->view->pending_geom_y = y;
+        xs->view->pending_geom_w = w;
+        xs->view->pending_geom_h = h;
+        xs->view->pending_has_geom = true;
+        xs->view->pending_geom_dirty = true;
     }
     if (xs->popup) {
-        xs->popup->geom_x = x;
-        xs->popup->geom_y = y;
-        xs->popup->geom_w = w;
-        xs->popup->geom_h = h;
-        xs->popup->has_geom = true;
+        xs->popup->pending_geom_x = x;
+        xs->popup->pending_geom_y = y;
+        xs->popup->pending_geom_w = w;
+        xs->popup->pending_geom_h = h;
+        xs->popup->pending_has_geom = true;
+        xs->popup->pending_geom_dirty = true;
     }
 }
 

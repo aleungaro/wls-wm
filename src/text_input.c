@@ -40,6 +40,7 @@ struct swm_text_input {
 struct swm_input_method {
     struct swm_server *server;
     struct wl_resource *resource;
+    struct wl_resource *kbd_grab_res;
     bool active;
     uint32_t done_serial;
 
@@ -395,6 +396,78 @@ static void bind_text_input_mgr(struct wl_client *client, void *data,
 
 /* ---------- zwp_input_method_v2 ---------- */
 
+static void im_popup_notify_rect(struct swm_server *s, struct swm_im_popup *ip) {
+    if (!s || !ip || !ip->resource) return;
+    if (s->active_text_input && s->active_text_input->current.has_cursor_rect) {
+        const struct swm_text_input_state *st = &s->active_text_input->current;
+        zwp_input_popup_surface_v2_send_text_input_rectangle(ip->resource,
+                                                             st->cursor_x, st->cursor_y,
+                                                             st->cursor_w, st->cursor_h);
+    }
+}
+
+void swm_im_popup_commit(struct swm_im_popup *ip) {
+    if (!ip || !ip->server || !ip->surface) return;
+    ip->mapped = ip->surface->has_buffer;
+    swm_schedule_redraw(ip->server);
+}
+
+void swm_im_popup_on_wl_destroy(struct swm_im_popup *ip) {
+    if (!ip) return;
+    ip->surface = NULL;
+    ip->mapped = false;
+    if (ip->server) swm_schedule_redraw(ip->server);
+}
+
+bool swm_im_popup_get_rect(const struct swm_im_popup *ip,
+                           double *out_x, double *out_y,
+                           struct swm_surface **out_surf) {
+    if (!ip || !ip->mapped || !ip->surface || !ip->server) return false;
+    struct swm_server *s = ip->server;
+    double px = 0.0, py = 0.0;
+    if (s->active_text_input && s->active_text_input->focused_surface) {
+        struct swm_surface *fs = s->active_text_input->focused_surface;
+        if (fs->view) {
+            const struct swm_view *v = fs->view;
+            if (v->fullscreen) {
+                px = 0.0; py = 0.0;
+            } else if (v->floating) {
+                px = v->x; py = v->y;
+            } else if (v->column && v->column->ws) {
+                double ws_y = (double)v->column->ws->index * s->layout.viewport_h - s->layout.cam_y.pos;
+                px = v->x - v->column->ws->cam_x.pos;
+                py = v->y + ws_y;
+            } else {
+                px = v->x; py = v->y;
+            }
+        } else if (fs->layer_surface) {
+            px = fs->layer_surface->x;
+            py = fs->layer_surface->y;
+        }
+        if (s->active_text_input->current.has_cursor_rect) {
+            px += (double)s->active_text_input->current.cursor_x;
+            py += (double)s->active_text_input->current.cursor_y +
+                  (double)s->active_text_input->current.cursor_h;
+        }
+    }
+    if (out_x) *out_x = px;
+    if (out_y) *out_y = py;
+    if (out_surf) *out_surf = ip->surface;
+    return true;
+}
+
+static void im_popup_resource_destroy(struct wl_resource *res) {
+    struct swm_im_popup *ip = wl_resource_get_user_data(res);
+    if (!ip) return;
+    struct swm_server *s = ip->server;
+    if (ip->surface && ip->surface->im_popup == ip) {
+        ip->surface->im_popup = NULL;
+    }
+    wl_list_remove(&ip->link);
+    free(ip);
+    if (s) swm_schedule_redraw(s);
+}
+
 static void im_popup_destroy(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     wl_resource_destroy(r);
@@ -403,6 +476,13 @@ static void im_popup_destroy(struct wl_client *c, struct wl_resource *r) {
 static const struct zwp_input_popup_surface_v2_interface im_popup_impl = {
     .destroy = im_popup_destroy,
 };
+
+static void im_kbd_grab_resource_destroy(struct wl_resource *res) {
+    struct swm_input_method *im = wl_resource_get_user_data(res);
+    if (im && im->kbd_grab_res == res) {
+        im->kbd_grab_res = NULL;
+    }
+}
 
 static void im_kbd_grab_release(struct wl_client *c, struct wl_resource *r) {
     (void)c;
@@ -416,8 +496,21 @@ static const struct zwp_input_method_keyboard_grab_v2_interface im_kbd_grab_impl
 static void im_resource_destroy(struct wl_resource *res) {
     struct swm_input_method *im = wl_resource_get_user_data(res);
     if (!im) return;
-    if (im->server && im->server->active_im == im) {
-        im->server->active_im = NULL;
+    if (im->kbd_grab_res) {
+        wl_resource_set_user_data(im->kbd_grab_res, NULL);
+        im->kbd_grab_res = NULL;
+    }
+    if (im->server) {
+        struct swm_im_popup *ip;
+        wl_list_for_each(ip, &im->server->im_popups, link) {
+            if (ip->im == im) {
+                ip->im = NULL;
+                ip->mapped = false;
+            }
+        }
+        if (im->server->active_im == im) {
+            im->server->active_im = NULL;
+        }
     }
     im_clear_pending(im);
     free(im);
@@ -499,13 +592,24 @@ static void im_get_input_popup_surface(struct wl_client *client, struct wl_resou
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(pr, &im_popup_impl, NULL, NULL);
-    if (im && im->server && im->server->active_text_input &&
-        im->server->active_text_input->current.has_cursor_rect) {
-        const struct swm_text_input_state *st = &im->server->active_text_input->current;
-        zwp_input_popup_surface_v2_send_text_input_rectangle(pr, st->cursor_x, st->cursor_y,
-                                                             st->cursor_w, st->cursor_h);
+    if (!im || !im->server || !surf) {
+        wl_resource_set_implementation(pr, &im_popup_impl, NULL, NULL);
+        return;
     }
+    struct swm_im_popup *ip = calloc(1, sizeof(*ip));
+    if (!ip) {
+        wl_resource_destroy(pr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    ip->server = im->server;
+    ip->im = im;
+    ip->surface = surf;
+    ip->resource = pr;
+    surf->im_popup = ip;
+    wl_list_insert(im->server->im_popups.prev, &ip->link);
+    wl_resource_set_implementation(pr, &im_popup_impl, ip, im_popup_resource_destroy);
+    im_popup_notify_rect(im->server, ip);
 }
 
 static void im_grab_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -517,7 +621,13 @@ static void im_grab_keyboard(struct wl_client *client, struct wl_resource *res, 
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(kr, &im_kbd_grab_impl, NULL, NULL);
+    if (im && im->kbd_grab_res) {
+        wl_resource_set_user_data(im->kbd_grab_res, NULL);
+    }
+    if (im) {
+        im->kbd_grab_res = kr;
+    }
+    wl_resource_set_implementation(kr, &im_kbd_grab_impl, im, im_kbd_grab_resource_destroy);
     if (im && im->server) {
         struct swm_server *s = im->server;
         if (s->xkb_keymap_fd >= 0) {
@@ -528,6 +638,27 @@ static void im_grab_keyboard(struct wl_client *client, struct wl_resource *res, 
         int delay = s->config.repeat_delay > 0 ? s->config.repeat_delay : 250;
         zwp_input_method_keyboard_grab_v2_send_repeat_info(kr, rate, delay);
     }
+}
+
+bool swm_text_input_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state) {
+    if (!s || !s->active_im || !s->active_im->kbd_grab_res || s->session_lock_active) {
+        return false;
+    }
+    uint32_t serial = wl_display_next_serial(s->display);
+    zwp_input_method_keyboard_grab_v2_send_key(s->active_im->kbd_grab_res,
+                                               serial, time_ms, key, state);
+    return true;
+}
+
+bool swm_text_input_send_modifiers(struct swm_server *s) {
+    if (!s || !s->active_im || !s->active_im->kbd_grab_res || s->session_lock_active) {
+        return false;
+    }
+    uint32_t serial = wl_display_next_serial(s->display);
+    zwp_input_method_keyboard_grab_v2_send_modifiers(s->active_im->kbd_grab_res, serial,
+                                                     s->mods_depressed, s->mods_latched,
+                                                     s->mods_locked, s->mods_group);
+    return true;
 }
 
 static void im_destroy(struct wl_client *c, struct wl_resource *r) {
@@ -601,6 +732,7 @@ static void bind_input_method_mgr(struct wl_client *client, void *data,
 
 bool swm_text_input_init(struct swm_server *s) {
     wl_list_init(&s->text_inputs);
+    wl_list_init(&s->im_popups);
     s->active_im = NULL;
     s->text_input_focus = NULL;
     s->active_text_input = NULL;

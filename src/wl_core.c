@@ -11,15 +11,66 @@
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 
-/* ---------- Minimal wl_region stub ---------- */
+/* ---------- wl_region (bounding-box tracking for opaque & input regions) ---------- */
+
+struct swm_region {
+    bool empty;
+    int32_t x1, y1, x2, y2;
+};
+
+static int32_t clamp_reg_coord(int64_t v) {
+    if (v < -SWM_MAX_BUFFER_DIM) return -SWM_MAX_BUFFER_DIM;
+    if (v > SWM_MAX_BUFFER_DIM)  return SWM_MAX_BUFFER_DIM;
+    return (int32_t)v;
+}
+
+static void region_resource_destroy(struct wl_resource *res) {
+    struct swm_region *reg = wl_resource_get_user_data(res);
+    free(reg);
+}
 
 static void region_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
     wl_resource_destroy(res);
 }
+
 static void region_add(struct wl_client *client, struct wl_resource *res,
-                       int32_t x, int32_t y, int32_t w, int32_t h) {}
+                       int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)client;
+    struct swm_region *reg = wl_resource_get_user_data(res);
+    if (!reg || w <= 0 || h <= 0) return;
+    int32_t rx1 = clamp_reg_coord((int64_t)x);
+    int32_t ry1 = clamp_reg_coord((int64_t)y);
+    int32_t rx2 = clamp_reg_coord((int64_t)x + (int64_t)w);
+    int32_t ry2 = clamp_reg_coord((int64_t)y + (int64_t)h);
+    if (rx2 <= rx1 || ry2 <= ry1) return;
+    if (reg->empty) {
+        reg->x1 = rx1; reg->y1 = ry1;
+        reg->x2 = rx2; reg->y2 = ry2;
+        reg->empty = false;
+    } else {
+        if (rx1 < reg->x1) reg->x1 = rx1;
+        if (ry1 < reg->y1) reg->y1 = ry1;
+        if (rx2 > reg->x2) reg->x2 = rx2;
+        if (ry2 > reg->y2) reg->y2 = ry2;
+    }
+}
+
 static void region_subtract(struct wl_client *client, struct wl_resource *res,
-                            int32_t x, int32_t y, int32_t w, int32_t h) {}
+                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)client;
+    struct swm_region *reg = wl_resource_get_user_data(res);
+    if (!reg || reg->empty || w <= 0 || h <= 0) return;
+    int32_t sx1 = clamp_reg_coord((int64_t)x);
+    int32_t sy1 = clamp_reg_coord((int64_t)y);
+    int32_t sx2 = clamp_reg_coord((int64_t)x + (int64_t)w);
+    int32_t sy2 = clamp_reg_coord((int64_t)y + (int64_t)h);
+    /* If subtracted rect covers the entire bounding box, mark region empty */
+    if (sx1 <= reg->x1 && sy1 <= reg->y1 && sx2 >= reg->x2 && sy2 >= reg->y2) {
+        reg->empty = true;
+        reg->x1 = reg->y1 = reg->x2 = reg->y2 = 0;
+    }
+}
 
 static const struct wl_region_interface region_impl = {
     .destroy = region_destroy,
@@ -292,6 +343,10 @@ static void surface_resource_destroy(struct wl_resource *res) {
         swm_lock_surface_on_wl_destroy(surf->lock_surface);
         surf->lock_surface = NULL;
     }
+    if (surf->im_popup) {
+        swm_im_popup_on_wl_destroy(surf->im_popup);
+        surf->im_popup = NULL;
+    }
     if (surf->server && surf->server->cursor_surface == surf) {
         surf->server->cursor_surface = NULL;
         if (surf->server->cursor_mode == SWM_CURSOR_SURFACE) {
@@ -410,9 +465,62 @@ static void surface_frame(struct wl_client *client, struct wl_resource *res, uin
 }
 
 static void surface_set_opaque_region(struct wl_client *client, struct wl_resource *res,
-                                      struct wl_resource *region) {}
+                                      struct wl_resource *region) {
+    (void)client;
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    if (!surf) return;
+    surf->pending_opaque_dirty = true;
+    if (!region) {
+        surf->pending_has_opaque_region = false;
+        surf->pending_opaque_empty = true;
+        surf->pending_opaque_x1 = surf->pending_opaque_y1 = 0;
+        surf->pending_opaque_x2 = surf->pending_opaque_y2 = 0;
+        return;
+    }
+    struct swm_region *reg = wl_resource_get_user_data(region);
+    if (!reg || reg->empty) {
+        surf->pending_has_opaque_region = true;
+        surf->pending_opaque_empty = true;
+        surf->pending_opaque_x1 = surf->pending_opaque_y1 = 0;
+        surf->pending_opaque_x2 = surf->pending_opaque_y2 = 0;
+    } else {
+        surf->pending_has_opaque_region = true;
+        surf->pending_opaque_empty = false;
+        surf->pending_opaque_x1 = reg->x1;
+        surf->pending_opaque_y1 = reg->y1;
+        surf->pending_opaque_x2 = reg->x2;
+        surf->pending_opaque_y2 = reg->y2;
+    }
+}
+
 static void surface_set_input_region(struct wl_client *client, struct wl_resource *res,
-                                     struct wl_resource *region) {}
+                                     struct wl_resource *region) {
+    (void)client;
+    struct swm_surface *surf = wl_resource_get_user_data(res);
+    if (!surf) return;
+    surf->pending_input_dirty = true;
+    if (!region) {
+        surf->pending_has_input_region = false;
+        surf->pending_input_empty = false;
+        surf->pending_input_x1 = surf->pending_input_y1 = 0;
+        surf->pending_input_x2 = surf->pending_input_y2 = 0;
+        return;
+    }
+    struct swm_region *reg = wl_resource_get_user_data(region);
+    if (!reg || reg->empty) {
+        surf->pending_has_input_region = true;
+        surf->pending_input_empty = true;
+        surf->pending_input_x1 = surf->pending_input_y1 = 0;
+        surf->pending_input_x2 = surf->pending_input_y2 = 0;
+    } else {
+        surf->pending_has_input_region = true;
+        surf->pending_input_empty = false;
+        surf->pending_input_x1 = reg->x1;
+        surf->pending_input_y1 = reg->y1;
+        surf->pending_input_x2 = reg->x2;
+        surf->pending_input_y2 = reg->y2;
+    }
+}
 static void surface_set_buffer_transform(struct wl_client *client, struct wl_resource *res,
                                          int32_t transform) {}
 
@@ -535,6 +643,62 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     wl_list_insert_list(surf->frame_cbs.prev, &surf->pending_frame_cbs);
     wl_list_init(&surf->pending_frame_cbs);
 
+    /* Apply double-buffered wp_viewport state atomically on commit */
+    if (surf->pending_vp_src_dirty) {
+        surf->has_vp_src = surf->pending_has_vp_src;
+        surf->vp_src_x = surf->pending_vp_src_x;
+        surf->vp_src_y = surf->pending_vp_src_y;
+        surf->vp_src_w = surf->pending_vp_src_w;
+        surf->vp_src_h = surf->pending_vp_src_h;
+        surf->pending_vp_src_dirty = false;
+        visual_change = true;
+    }
+    if (surf->pending_vp_dst_dirty) {
+        surf->has_vp_dst = surf->pending_has_vp_dst;
+        surf->vp_dst_w = surf->pending_vp_dst_w;
+        surf->vp_dst_h = surf->pending_vp_dst_h;
+        surf->pending_vp_dst_dirty = false;
+        visual_change = true;
+    }
+    if (surf->pending_opaque_dirty) {
+        surf->has_opaque_region = surf->pending_has_opaque_region;
+        surf->opaque_empty = surf->pending_opaque_empty;
+        surf->opaque_x1 = surf->pending_opaque_x1;
+        surf->opaque_y1 = surf->pending_opaque_y1;
+        surf->opaque_x2 = surf->pending_opaque_x2;
+        surf->opaque_y2 = surf->pending_opaque_y2;
+        surf->pending_opaque_dirty = false;
+        visual_change = true;
+    }
+    if (surf->pending_input_dirty) {
+        surf->has_input_region = surf->pending_has_input_region;
+        surf->input_empty = surf->pending_input_empty;
+        surf->input_x1 = surf->pending_input_x1;
+        surf->input_y1 = surf->pending_input_y1;
+        surf->input_x2 = surf->pending_input_x2;
+        surf->input_y2 = surf->pending_input_y2;
+        surf->pending_input_dirty = false;
+    }
+    /* Apply double-buffered xdg_surface window geometry on commit */
+    if (surf->view && surf->view->pending_geom_dirty) {
+        surf->view->geom_x = surf->view->pending_geom_x;
+        surf->view->geom_y = surf->view->pending_geom_y;
+        surf->view->geom_w = surf->view->pending_geom_w;
+        surf->view->geom_h = surf->view->pending_geom_h;
+        surf->view->has_geom = surf->view->pending_has_geom;
+        surf->view->pending_geom_dirty = false;
+        visual_change = true;
+    }
+    if (surf->popup && surf->popup->pending_geom_dirty) {
+        surf->popup->geom_x = surf->popup->pending_geom_x;
+        surf->popup->geom_y = surf->popup->pending_geom_y;
+        surf->popup->geom_w = surf->popup->pending_geom_w;
+        surf->popup->geom_h = surf->popup->pending_geom_h;
+        surf->popup->has_geom = surf->popup->pending_has_geom;
+        surf->popup->pending_geom_dirty = false;
+        visual_change = true;
+    }
+
     int32_t dmg_x1 = surf->pending_dmg_x1;
     int32_t dmg_y1 = surf->pending_dmg_y1;
     int32_t dmg_x2 = surf->pending_dmg_x2;
@@ -556,6 +720,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             if (old_dma && old_dma->scanout_refs > 0) {
                 /* Defer wl_buffer.release until KMS page flip retires this scanout buffer */
                 old_dma->release_pending = true;
+            } else if (old_dma && old_dma->vk_tex && s->vk &&
+                       swm_vk_defer_buffer_release(s->vk, surf->current_buffer)) {
+                /* Defer wl_buffer.release until the in-flight Vulkan frame fence signals */
             } else {
                 wl_buffer_send_release(surf->current_buffer);
             }
@@ -691,6 +858,21 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
     }
 
+    /* Unlock opaque pipeline for ARGB8888 surfaces whose opaque_region covers the full surface */
+    if (surf->has_buffer && !surf->is_opaque &&
+        surf->has_opaque_region && !surf->opaque_empty &&
+        surf->width > 0 && surf->height > 0) {
+        double bscale = surf->buffer_scale > 0 ? (double)surf->buffer_scale : 1.0;
+        double lw = (surf->has_vp_dst && surf->vp_dst_w > 0)
+            ? (double)surf->vp_dst_w : ((double)surf->width / bscale);
+        double lh = (surf->has_vp_dst && surf->vp_dst_h > 0)
+            ? (double)surf->vp_dst_h : ((double)surf->height / bscale);
+        if ((double)surf->opaque_x1 <= 0.0 && (double)surf->opaque_y1 <= 0.0 &&
+            (double)surf->opaque_x2 >= lw - 0.5 && (double)surf->opaque_y2 >= lh - 0.5) {
+            surf->is_opaque = true;
+        }
+    }
+
     /* Notify wl_surface.enter(wl_output) once when first buffer commits */
     if (surf->has_buffer && !surf->sent_output_enter) {
         swm_surface_send_output_enter(surf);
@@ -700,6 +882,12 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     if (surf->lock_surface) {
         visual_change = true;
         swm_lock_surface_commit(surf->lock_surface);
+    }
+
+    /* Handle input-method-v2 popup surface lifecycle */
+    if (surf->im_popup) {
+        visual_change = true;
+        swm_im_popup_commit(surf->im_popup);
     }
 
     /* Handle wlr-layer-shell surface lifecycle */
@@ -848,13 +1036,20 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
 
 static void compositor_create_region(struct wl_client *client, struct wl_resource *res,
                                      uint32_t id) {
-    struct wl_resource *reg = wl_resource_create(client, &wl_region_interface,
-                                                 wl_resource_get_version(res), id);
-    if (!reg) {
+    struct wl_resource *reg_res = wl_resource_create(client, &wl_region_interface,
+                                                     wl_resource_get_version(res), id);
+    if (!reg_res) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(reg, &region_impl, NULL, NULL);
+    struct swm_region *reg = calloc(1, sizeof(*reg));
+    if (!reg) {
+        wl_resource_destroy(reg_res);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    reg->empty = true;
+    wl_resource_set_implementation(reg_res, &region_impl, reg, region_resource_destroy);
 }
 
 static const struct wl_compositor_interface compositor_impl = {
@@ -921,6 +1116,7 @@ void swm_output_broadcast_scale(struct swm_server *s) {
             wl_output_send_done(out->resource);
         }
     }
+    swm_xdg_output_notify_all(s);
 }
 
 void swm_output_broadcast_mode(struct swm_server *s) {
@@ -942,6 +1138,7 @@ void swm_output_broadcast_mode(struct swm_server *s) {
             wl_output_send_done(out->resource);
         }
     }
+    swm_xdg_output_notify_all(s);
 }
 
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -1007,16 +1204,14 @@ static void keyboard_resource_destroy(struct wl_resource *res) {
     wl_list_remove(wl_resource_get_link(res));
 }
 
-/* Helper to find server from seat client */
-static struct swm_server *g_server_ref = NULL;
-
 static struct wl_resource *active_kb_surface_res(struct swm_server *s);
 
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
                                uint32_t serial, struct wl_resource *surface,
                                int32_t hotspot_x, int32_t hotspot_y) {
     (void)serial;
-    struct swm_server *s = g_server_ref;
+    struct swm_seat_client *sc = wl_resource_get_user_data(res);
+    struct swm_server *s = sc ? sc->server : NULL;
     if (!s || !swm_seat_client_has_pointer_focus(s, client)) return;
     if (!surface) {
         swm_cursor_hide(s);
@@ -1062,7 +1257,7 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
 
 static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct swm_seat_client *sc = wl_resource_get_user_data(res);
-    struct swm_server *s = g_server_ref;
+    struct swm_server *s = sc ? sc->server : NULL;
     struct wl_resource *kbd = wl_resource_create(client, &wl_keyboard_interface,
                                                  wl_resource_get_version(res), id);
     if (!kbd) {
@@ -1141,6 +1336,7 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
         wl_client_post_no_memory(client);
         return;
     }
+    sc->server = s;
     sc->seat = res;
     wl_list_init(&sc->keyboards);
     wl_list_init(&sc->pointers);
@@ -1318,6 +1514,9 @@ void swm_seat_set_keyboard_focus(struct swm_server *s, struct swm_view *view) {
 }
 
 void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state) {
+    if (!s->session_lock_active && swm_text_input_send_key(s, time_ms, key, state)) {
+        return;
+    }
     struct wl_resource *surf_res = active_kb_surface_res(s);
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
@@ -1334,6 +1533,9 @@ void swm_seat_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uin
 }
 
 void swm_seat_send_modifiers(struct swm_server *s) {
+    if (!s->session_lock_active && swm_text_input_send_modifiers(s)) {
+        return;
+    }
     struct wl_resource *surf_res = active_kb_surface_res(s);
     if (!surf_res) return;
     struct wl_client *c = wl_resource_get_client(surf_res);
@@ -1470,11 +1672,38 @@ void swm_seat_pointer_motion(struct swm_server *s, uint32_t time_ms, double x, d
         return;
     }
 
-    /* Interactive Mod+Right-Drag resize (coalesced to VBlank via configure_pending) */
+    /* Interactive Mod+Right-Drag / xdg_toplevel.resize (edge-aware + min/max size clamped) */
     if (s->drag_view && s->drag_mode == SWM_DRAG_RESIZE) {
-        double nw = s->drag_start_w + (x - s->drag_start_x);
-        double nh = s->drag_start_h + (y - s->drag_start_y);
-        swm_layout_resize_view(&s->layout, s->drag_view, nw, nh);
+        struct swm_view *dv = s->drag_view;
+        uint32_t edges = s->drag_edges;
+        double dx = x - s->drag_start_x;
+        double dy = y - s->drag_start_y;
+        bool resize_left   = (edges & 4u) != 0;
+        bool resize_right  = (edges & 8u) != 0 || (!resize_left && edges == 0);
+        bool resize_top    = (edges & 1u) != 0;
+        bool resize_bottom = (edges & 2u) != 0 || (!resize_top && edges == 0);
+
+        double nw = s->drag_start_w;
+        double nh = s->drag_start_h;
+        if (resize_left)        nw = s->drag_start_w - dx;
+        else if (resize_right)  nw = s->drag_start_w + dx;
+        if (resize_top)         nh = s->drag_start_h - dy;
+        else if (resize_bottom) nh = s->drag_start_h + dy;
+
+        if (dv->min_w > 0 && nw < (double)dv->min_w) nw = (double)dv->min_w;
+        if (dv->max_w > 0 && nw > (double)dv->max_w) nw = (double)dv->max_w;
+        if (dv->min_h > 0 && nh < (double)dv->min_h) nh = (double)dv->min_h;
+        if (dv->max_h > 0 && nh > (double)dv->max_h) nh = (double)dv->max_h;
+
+        swm_layout_resize_view(&s->layout, dv, nw, nh);
+        if (dv->floating) {
+            if (resize_left) {
+                dv->x = swm_snap_px(s->drag_start_view_x + (s->drag_start_w - dv->w), s->layout.scale);
+            }
+            if (resize_top) {
+                dv->y = swm_snap_px(s->drag_start_view_y + (s->drag_start_h - dv->h), s->layout.scale);
+            }
+        }
         s->configure_pending = true;
         swm_schedule_redraw(s);
         return;
@@ -1849,7 +2078,6 @@ bool swm_seat_reload_xkb(struct swm_server *s) {
 }
 
 bool swm_wl_core_init(struct swm_server *s) {
-    g_server_ref = s;
     wl_list_init(&s->surfaces);
     wl_list_init(&s->seat_clients);
     wl_list_init(&s->outputs);

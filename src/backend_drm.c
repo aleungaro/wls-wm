@@ -122,50 +122,7 @@ struct drm_backend {
 
 /* ---------- Hot-Edge Helper ---------- */
 
-static enum swm_edge_zone drm_detect_edge(const struct swm_layout *l, double x, double y) {
-    const double edge = 6.0;
-    const double corner = 24.0;
-    double w = l->viewport_w;
-    double h = l->viewport_h;
-
-    bool at_l = x <= edge;
-    bool at_r = x >= w - edge;
-    bool at_t = y <= edge;
-    bool at_b = y >= h - edge;
-
-    if ((at_l && y <= corner) || (at_t && x <= corner)) return SWM_EDGE_TOP_LEFT;
-    if ((at_r && y <= corner) || (at_t && x >= w - corner)) return SWM_EDGE_TOP_RIGHT;
-    if ((at_l && y >= h - corner) || (at_b && x <= corner)) return SWM_EDGE_BOTTOM_LEFT;
-    if ((at_r && y >= h - corner) || (at_b && x >= w - corner)) return SWM_EDGE_BOTTOM_RIGHT;
-    if (at_l) return SWM_EDGE_LEFT;
-    if (at_r) return SWM_EDGE_RIGHT;
-    if (at_t) return SWM_EDGE_TOP;
-    if (at_b) return SWM_EDGE_BOTTOM;
-    return SWM_EDGE_NONE;
-}
-
-static void drm_update_hot_edge(struct swm_server *s, double x, double y) {
-    if (!s->edge_timer || s->config.edge_bind_count == 0 || s->session_lock_active) {
-        if (s->edge_timer && s->active_edge != SWM_EDGE_NONE) {
-            s->active_edge = SWM_EDGE_NONE;
-            s->edge_fired = false;
-            wl_event_source_timer_update(s->edge_timer, 0);
-        }
-        return;
-    }
-
-    enum swm_edge_zone z = drm_detect_edge(&s->layout, x, y);
-    if (z == s->active_edge) return;
-    s->active_edge = z;
-    s->edge_fired = false;
-
-    if (z != SWM_EDGE_NONE && swm_config_match_edge(&s->config, z) != NULL) {
-        int dwell = s->config.edge_dwell_ms > 0 ? s->config.edge_dwell_ms : 220;
-        wl_event_source_timer_update(s->edge_timer, dwell);
-    } else {
-        wl_event_source_timer_update(s->edge_timer, 0);
-    }
-}
+static void drm_update_cursor(struct swm_backend *b);
 
 /* ---------- Hardware Cursor (64x64 ARGB8888) ---------- */
 
@@ -874,7 +831,7 @@ static void handle_li_motion(struct drm_backend *drm, double nx, double ny, uint
     if (nx > s->layout.viewport_w - 1.0) nx = s->layout.viewport_w - 1.0;
     if (ny > s->layout.viewport_h - 1.0) ny = s->layout.viewport_h - 1.0;
 
-    drm_update_hot_edge(s, nx, ny);
+    swm_hot_edge_update(s, nx, ny);
     swm_seat_pointer_motion(s, time_ms, nx, ny);
     if (drm->hw_cursor_ok) {
         drm->cursor_pos_dirty = true;
@@ -890,39 +847,7 @@ static void handle_li_button(struct drm_backend *drm, struct libinput_event_poin
         ? 1u : 0u;
     uint32_t time_ms = libinput_event_pointer_get_time(pev);
 
-    if (s->show_hotkeys) {
-        if (st == 1u) {
-            s->show_hotkeys = false;
-            swm_schedule_redraw(s);
-        }
-        return;
-    }
-
-    bool mod_held = s->config.mod_mask != 0 &&
-                    ((drm->mods & s->config.mod_mask) == s->config.mod_mask);
-
-    if (btn == BTN_LEFT && st == 1u && mod_held &&
-        s->pointer_focus && s->pointer_focus->floating && !s->pointer_focus->fullscreen &&
-        !s->layout.overview_active) {
-        swm_layout_focus_view(&s->layout, s->pointer_focus);
-        swm_seat_set_keyboard_focus(s, s->pointer_focus);
-        s->drag_view = s->pointer_focus;
-        s->drag_mode = SWM_DRAG_MOVE;
-        s->drag_off_x = s->pointer_x - s->pointer_focus->x;
-        s->drag_off_y = s->pointer_y - s->pointer_focus->y;
-        return;
-    }
-
-    if (btn == BTN_RIGHT && st == 1u && mod_held &&
-        s->pointer_focus && !s->pointer_focus->fullscreen && !s->layout.overview_active) {
-        swm_layout_focus_view(&s->layout, s->pointer_focus);
-        swm_seat_set_keyboard_focus(s, s->pointer_focus);
-        s->drag_view = s->pointer_focus;
-        s->drag_mode = SWM_DRAG_RESIZE;
-        s->drag_start_x = s->pointer_x;
-        s->drag_start_y = s->pointer_y;
-        s->drag_start_w = s->pointer_focus->w;
-        s->drag_start_h = s->pointer_focus->h;
+    if (swm_handle_mod_button(s, btn, st, drm->mods)) {
         return;
     }
 
