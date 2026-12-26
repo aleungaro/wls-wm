@@ -10,8 +10,8 @@
 
 #define SWM_VERSION_MAJOR 0
 #define SWM_VERSION_MINOR 20
-#define SWM_VERSION_PATCH 0
-#define SWM_VERSION "0.20.0"
+#define SWM_VERSION_PATCH 1
+#define SWM_VERSION "0.20.1"
 
 /* Forward declarations */
 struct swm_server;
@@ -28,6 +28,7 @@ struct swm_text_input;
 struct swm_input_method;
 struct swm_im_popup;
 struct swm_syncobj_surface;
+struct swm_syncobj_release;
 struct swm_column;
 struct swm_workspace;
 struct swm_vk;
@@ -93,6 +94,7 @@ struct swm_dmabuf {
     bool drm_scanout_failed;
     int scanout_refs;
     bool release_pending;
+    struct swm_syncobj_release *pending_syncobj_release;
 };
 
 /* ---------- Wayland Surface ---------- */
@@ -774,6 +776,13 @@ struct swm_server {
     /* DRM render node device ID (dev_t) for linux-dmabuf v4 feedback & syncobj fd */
     uint64_t drm_dev_id;
     int drm_syncobj_fd;
+    int syncobj_timeline_count;
+    bool syncobj_mock_mode;
+
+    /* Cached sealed memfd for zwp_linux_dmabuf_feedback_v1 format table */
+    int dmabuf_fmt_fd;
+    uint32_t dmabuf_fmt_size;
+    uint16_t dmabuf_fmt_count;
 
     /* Multi-output head table (wlr-output-management-unstable-v1 + DRM multi-CRTC) */
     struct swm_output_head output_heads[SWM_MAX_OUTPUT_HEADS];
@@ -992,6 +1001,7 @@ bool swm_protocols_ext_init(struct swm_server *s);
 bool swm_session_lock_init(struct swm_server *s);
 bool swm_screencopy_init(struct swm_server *s);
 void swm_fractional_scale_notify_all(struct swm_server *s);
+void swm_xdg_output_send_all(struct swm_server *s, bool send_wl_output_done);
 void swm_xdg_output_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
 int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms);
@@ -1046,15 +1056,20 @@ void swm_popups_dismiss_for_layer(struct swm_server *s, struct swm_layer_surface
 
 /* dmabuf.c */
 bool swm_dmabuf_init(struct swm_server *s);
+void swm_dmabuf_finish(struct swm_server *s);
 void swm_dmabuf_set_device(struct swm_server *s, uint64_t dev_id);
 bool swm_buffer_is_dmabuf(struct wl_resource *buffer_res);
 struct swm_dmabuf *swm_dmabuf_from_resource(struct wl_resource *buffer_res);
 
 /* syncobj.c (wp_linux_drm_syncobj_manager_v1 explicit synchronization) */
 bool swm_syncobj_init(struct swm_server *s);
+bool swm_syncobj_init_mock(struct swm_server *s);
 void swm_syncobj_set_drm_fd(struct swm_server *s, int drm_fd);
 bool swm_syncobj_surface_commit(struct swm_surface *surf, bool buffer_attached,
-                                bool has_buffer, bool is_dmabuf);
+                                bool has_buffer, bool is_dmabuf,
+                                struct swm_syncobj_release **out_prev_release);
+bool swm_syncobj_surface_wait_acquire(struct swm_surface *surf, uint64_t timeout_ns);
+void swm_syncobj_release_signal_and_free(struct swm_syncobj_release *rel);
 void swm_syncobj_surface_signal_release(struct swm_surface *surf);
 void swm_syncobj_surface_on_wl_destroy(struct swm_surface *surf);
 
@@ -1176,6 +1191,10 @@ void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
 bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res);
+bool swm_vk_defer_buffer_release_ex(struct swm_vk *vk, struct wl_resource *buf_res,
+                                    struct swm_syncobj_release *syncobj_rel);
+void swm_vk_poll_releases(struct swm_vk *vk);
+void swm_vk_wait_last_drm_frame(struct swm_vk *vk);
 int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
                                 uint64_t *out_mods, int max_mods);
 bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,

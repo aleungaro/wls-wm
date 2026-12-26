@@ -30,6 +30,10 @@ static void dmabuf_buffer_resource_destroy(struct wl_resource *res) {
         /* When scanout_refs > 0, drm_backend retains fb_id and calls drmModeRmFB on page flip (SS3) */
         dma->drm_fb_id = 0;
     }
+    if (dma->pending_syncobj_release) {
+        swm_syncobj_release_signal_and_free(dma->pending_syncobj_release);
+        dma->pending_syncobj_release = NULL;
+    }
     if (dma->vk_tex && dma->server && dma->server->vk) {
         swm_vk_retire_texture(dma->server->vk, dma->vk_tex);
         dma->vk_tex = NULL;
@@ -81,7 +85,13 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
                        uint32_t stride, uint32_t mod_hi, uint32_t mod_lo) {
     struct dmabuf_params *p = wl_resource_get_user_data(res);
     (void)client;
-    if (!p->dma || plane_idx >= SWM_MAX_DMABUF_PLANES) {
+    if (!p || !p->dma) {
+        close(fd);
+        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "dmabuf params already used");
+        return;
+    }
+    if (plane_idx >= SWM_MAX_DMABUF_PLANES) {
         close(fd);
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
                                "invalid plane index %u", plane_idx);
@@ -109,14 +119,11 @@ static void params_add(struct wl_client *client, struct wl_resource *res,
     }
 }
 
-static bool dmabuf_format_is_yuv_biplanar(uint32_t fmt) {
-    return fmt == DRM_FORMAT_NV12 || fmt == DRM_FORMAT_P010;
-}
-
 static bool dmabuf_format_supported(uint32_t fmt) {
+    /* Only advertise/accept formats the Vulkan renderer can sample directly.
+     * Supports 1-plane linear/tiled RGB and 2..4-plane compressed RGB (Intel CCS / AMD DCC). */
     return fmt == DRM_FORMAT_ARGB8888 || fmt == DRM_FORMAT_XRGB8888 ||
-           fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888 ||
-           dmabuf_format_is_yuv_biplanar(fmt);
+           fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888;
 }
 
 static void free_pending_dma(struct dmabuf_params *p) {
@@ -130,24 +137,13 @@ static void free_pending_dma(struct dmabuf_params *p) {
 
 static bool validate_dmabuf_planes(const struct swm_dmabuf *dma, int32_t width,
                                    int32_t height, uint32_t format) {
+    (void)format;
     if (!dma || dma->n_planes < 1 || dma->n_planes > SWM_MAX_DMABUF_PLANES) {
         return false;
     }
     /* Ensure all planes 0..n_planes-1 are populated (no gaps) */
     for (int i = 0; i < dma->n_planes; i++) {
         if (dma->fds[i] < 0 || dma->strides[i] == 0) return false;
-    }
-    if (dmabuf_format_is_yuv_biplanar(format)) {
-        if (dma->n_planes != 2) return false;
-        uint64_t bpp = (format == DRM_FORMAT_P010) ? 2ULL : 1ULL;
-        uint64_t min_y_stride = (uint64_t)width * bpp;
-        uint64_t uv_h = ((uint64_t)height + 1ULL) / 2ULL;
-        uint64_t span0 = (uint64_t)dma->offsets[0] + (uint64_t)dma->strides[0] * (uint64_t)height;
-        uint64_t span1 = (uint64_t)dma->offsets[1] + (uint64_t)dma->strides[1] * uv_h;
-        return (uint64_t)dma->strides[0] >= min_y_stride &&
-               (uint64_t)dma->strides[1] >= min_y_stride &&
-               span0 <= (256ULL * 1024ULL * 1024ULL) &&
-               span1 <= (256ULL * 1024ULL * 1024ULL);
     }
     /* RGB/BGR (1 plane linear/tiled or 2..4 planes for Intel CCS / AMD DCC compression) */
     uint64_t span0 = (uint64_t)dma->offsets[0] + (uint64_t)dma->strides[0] * (uint64_t)height;
@@ -316,30 +312,41 @@ static const struct zwp_linux_dmabuf_feedback_v1_interface feedback_impl = {
     .destroy = feedback_destroy,
 };
 
-static void send_dmabuf_feedback(struct swm_server *s, struct wl_resource *fb_res) {
+static bool ensure_dmabuf_fmt_table(struct swm_server *s) {
+    if (!s) return false;
+    if (s->dmabuf_fmt_fd >= 0 && s->dmabuf_fmt_count > 0) return true;
+
     struct dmabuf_fmt_entry entries[128];
     size_t n = collect_dmabuf_entries(s, entries, 128);
-    if (n == 0) return;
+    if (n == 0) return false;
 
     size_t table_size = n * sizeof(entries[0]);
     int fd = memfd_create("swm-dmabuf-fmt", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     if (ftruncate(fd, (off_t)table_size) < 0) {
         close(fd);
-        return;
+        return false;
     }
     void *map = mmap(NULL, table_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         close(fd);
-        return;
+        return false;
     }
     memcpy(map, entries, table_size);
     munmap(map, table_size);
     (void)fcntl(fd, F_ADD_SEALS,
                 F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
 
-    zwp_linux_dmabuf_feedback_v1_send_format_table(fb_res, fd, (uint32_t)table_size);
-    close(fd);
+    s->dmabuf_fmt_fd = fd;
+    s->dmabuf_fmt_size = (uint32_t)table_size;
+    s->dmabuf_fmt_count = (uint16_t)n;
+    return true;
+}
+
+static void send_dmabuf_feedback(struct swm_server *s, struct wl_resource *fb_res) {
+    if (!ensure_dmabuf_fmt_table(s)) return;
+
+    zwp_linux_dmabuf_feedback_v1_send_format_table(fb_res, s->dmabuf_fmt_fd, s->dmabuf_fmt_size);
 
     dev_t dev = resolve_dmabuf_dev(s);
     struct wl_array dev_arr;
@@ -349,9 +356,9 @@ static void send_dmabuf_feedback(struct swm_server *s, struct wl_resource *fb_re
 
     struct wl_array idx_arr;
     wl_array_init(&idx_arr);
-    for (size_t i = 0; i < n; i++) {
+    for (uint16_t i = 0; i < s->dmabuf_fmt_count; i++) {
         uint16_t *ip = wl_array_add(&idx_arr, sizeof(uint16_t));
-        if (ip) *ip = (uint16_t)i;
+        if (ip) *ip = i;
     }
 
     zwp_linux_dmabuf_feedback_v1_send_main_device(fb_res, &dev_arr);
@@ -424,7 +431,20 @@ void swm_dmabuf_set_device(struct swm_server *s, uint64_t dev_id) {
     if (s) s->drm_dev_id = dev_id;
 }
 
+void swm_dmabuf_finish(struct swm_server *s) {
+    if (!s) return;
+    if (s->dmabuf_fmt_fd >= 0) {
+        close(s->dmabuf_fmt_fd);
+        s->dmabuf_fmt_fd = -1;
+    }
+    s->dmabuf_fmt_size = 0;
+    s->dmabuf_fmt_count = 0;
+}
+
 bool swm_dmabuf_init(struct swm_server *s) {
+    s->dmabuf_fmt_fd = -1;
+    s->dmabuf_fmt_size = 0;
+    s->dmabuf_fmt_count = 0;
     s->dmabuf_global = wl_global_create(s->display, &zwp_linux_dmabuf_v1_interface, 4,
                                         s, bind_dmabuf);
     return s->dmabuf_global != NULL;

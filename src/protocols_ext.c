@@ -1022,11 +1022,23 @@ void swm_pointer_gesture_hold_end(struct swm_server *s, uint32_t time_ms, bool c
 struct swm_xdg_output {
     struct swm_server *server;
     struct wl_resource *resource;
+    struct wl_resource *output_res;
+    struct wl_listener output_destroy;
     struct wl_list link;
 };
 
-static void xdg_output_send_info(struct swm_server *s, struct wl_resource *res, bool initial) {
-    if (!s || !res) return;
+static void on_xdg_output_wl_destroy(struct wl_listener *listener, void *data) {
+    struct swm_xdg_output *xo = wl_container_of(listener, xo, output_destroy);
+    (void)data;
+    wl_list_remove(&xo->output_destroy.link);
+    wl_list_init(&xo->output_destroy.link);
+    xo->output_res = NULL;
+}
+
+static void xdg_output_send_info(struct swm_server *s, struct swm_xdg_output *xo,
+                                 bool initial, bool send_wl_output_done) {
+    if (!s || !xo || !xo->resource) return;
+    struct wl_resource *res = xo->resource;
     int ver = wl_resource_get_version(res);
     int32_t lx = 0, ly = 0;
     int32_t lw = s->layout.viewport_w > 0.0 ? (int32_t)llround(s->layout.viewport_w) : 1280;
@@ -1049,20 +1061,31 @@ static void xdg_output_send_info(struct swm_server *s, struct wl_resource *res, 
     }
     if (ver < 3) {
         zxdg_output_v1_send_done(res);
+    } else if (send_wl_output_done && xo->output_res &&
+               wl_resource_get_version(xo->output_res) >= 2) {
+        wl_output_send_done(xo->output_res);
+    }
+}
+
+void swm_xdg_output_send_all(struct swm_server *s, bool send_wl_output_done) {
+    if (!s || wl_list_empty(&s->xdg_outputs)) return;
+    struct swm_xdg_output *xo;
+    wl_list_for_each(xo, &s->xdg_outputs, link) {
+        xdg_output_send_info(s, xo, false, send_wl_output_done);
     }
 }
 
 void swm_xdg_output_notify_all(struct swm_server *s) {
-    if (!s || wl_list_empty(&s->xdg_outputs)) return;
-    struct swm_xdg_output *xo;
-    wl_list_for_each(xo, &s->xdg_outputs, link) {
-        xdg_output_send_info(s, xo->resource, false);
-    }
+    swm_xdg_output_send_all(s, true);
 }
 
 static void xdg_output_resource_destroy(struct wl_resource *res) {
     struct swm_xdg_output *xo = wl_resource_get_user_data(res);
     if (!xo) return;
+    if (xo->output_res) {
+        wl_list_remove(&xo->output_destroy.link);
+        xo->output_res = NULL;
+    }
     wl_list_remove(&xo->link);
     free(xo);
 }
@@ -1098,13 +1121,16 @@ static void xdg_output_mgr_get(struct wl_client *client, struct wl_resource *res
     }
     xo->server = s;
     xo->resource = xr;
+    xo->output_res = output_res;
+    wl_list_init(&xo->output_destroy.link);
+    if (output_res) {
+        xo->output_destroy.notify = on_xdg_output_wl_destroy;
+        wl_resource_add_destroy_listener(output_res, &xo->output_destroy);
+    }
     wl_list_insert(&s->xdg_outputs, &xo->link);
     wl_resource_set_implementation(xr, &xdg_output_impl, xo, xdg_output_resource_destroy);
 
-    xdg_output_send_info(s, xr, true);
-    if (ver >= 3 && output_res && wl_resource_get_version(output_res) >= 2) {
-        wl_output_send_done(output_res);
-    }
+    xdg_output_send_info(s, xo, true, true);
 }
 
 static const struct zxdg_output_manager_v1_interface xdg_output_mgr_impl = {

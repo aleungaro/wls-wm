@@ -40,6 +40,14 @@ bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res)
     g_defer_release_calls++;
     return false;
 }
+bool swm_vk_defer_buffer_release_ex(struct swm_vk *vk, struct wl_resource *buf_res,
+                                    struct swm_syncobj_release *syncobj_rel) {
+    (void)vk; (void)buf_res; (void)syncobj_rel;
+    g_defer_release_calls++;
+    return false;
+}
+void swm_vk_poll_releases(struct swm_vk *vk) { (void)vk; }
+void swm_vk_wait_last_drm_frame(struct swm_vk *vk) { (void)vk; }
 int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
                                 uint64_t *out_mods, int max_mods) {
     (void)vk; (void)fourcc;
@@ -468,11 +476,13 @@ static void init_server(struct swm_server *s) {
     assert(swm_data_device_init(s));
     assert(swm_text_input_init(s));
     assert(swm_dmabuf_init(s));
-    assert(swm_syncobj_init(s));
+    assert(swm_syncobj_init_mock(s));
     assert(swm_output_mgmt_init(s));
 }
 
 static void finish_server(struct swm_server *s) {
+    wl_display_destroy_clients(s->display);
+    swm_dmabuf_finish(s);
     swm_wl_core_finish(s);
     swm_layout_finish(&s->layout);
     swm_config_free(&s->config);
@@ -637,19 +647,19 @@ int main(void) {
     assert(c.im_grab_key_events == 1 && c.im_grab_last_key == 30);
     assert(c.im_grab_mod_events == 1);
 
-    /* 6. Tier 3: Multi-plane DMA-BUF (NV12 + 2-plane compressed XRGB8888) & linux-drm-syncobj-v1 */
+    /* 6. Tier 3: Multi-plane DMA-BUF (reject unrenderable NV12, accept 2-plane compressed RGB) & syncobj */
     int dma_fd0 = memfd_create("wls-wm-dma0", MFD_CLOEXEC);
     int dma_fd1 = memfd_create("wls-wm-dma1", MFD_CLOEXEC);
     assert(dma_fd0 >= 0 && dma_fd1 >= 0);
 
-    /* 2-plane NV12 DMA-BUF */
+    /* Unrenderable 2-plane NV12 DMA-BUF is rejected cleanly via failed event */
     struct zwp_linux_buffer_params_v1 *dp_nv12 = zwp_linux_dmabuf_v1_create_params(c.dmabuf);
     zwp_linux_buffer_params_v1_add_listener(dp_nv12, &params_listener, &c);
     zwp_linux_buffer_params_v1_add(dp_nv12, dma_fd0, 0, 0, 64, 0, 0);
     zwp_linux_buffer_params_v1_add(dp_nv12, dma_fd1, 1, 0, 64, 0, 0);
     zwp_linux_buffer_params_v1_create(dp_nv12, 64, 64, DRM_FORMAT_NV12, 0);
     pump(&s, &c, 6);
-    assert(c.dmabuf_created == 1 && c.last_dmabuf != NULL);
+    assert(c.dmabuf_failed == 2 && c.dmabuf_created == 0);
 
     /* 2-plane compressed RGB DMA-BUF + explicit syncobj commit */
     struct zwp_linux_buffer_params_v1 *dp_ccs = zwp_linux_dmabuf_v1_create_params(c.dmabuf);
@@ -658,7 +668,7 @@ int main(void) {
     zwp_linux_buffer_params_v1_add(dp_ccs, dma_fd1, 1, 0, 64, 0, 0);
     zwp_linux_buffer_params_v1_create(dp_ccs, 64, 64, DRM_FORMAT_XRGB8888, 0);
     pump(&s, &c, 6);
-    assert(c.dmabuf_created == 2 && c.last_dmabuf != NULL);
+    assert(c.dmabuf_created == 1 && c.last_dmabuf != NULL);
 
     struct wl_surface *sync_surf = wl_compositor_create_surface(c.compositor);
     struct wp_linux_drm_syncobj_surface_v1 *sync_s =
@@ -712,6 +722,22 @@ int main(void) {
     zwlr_output_configuration_v1_apply(oc_stale);
     pump(&s, &c, 6);
     assert(c.om_cfg_cancelled == 1);
+
+    /* Output management is blocked with failed while session is locked */
+    s.session_lock_active = true;
+    struct zwlr_output_configuration_v1 *oc_locked =
+        zwlr_output_manager_v1_create_configuration(c.output_mgr, c.om_serial);
+    zwlr_output_configuration_v1_add_listener(oc_locked, &om_cfg_listener, &c);
+    struct zwlr_output_configuration_head_v1 *och_locked =
+        zwlr_output_configuration_v1_enable_head(oc_locked, c.om_heads[c.om_head_count - 1]);
+    zwlr_output_configuration_head_v1_set_scale(och_locked, wl_fixed_from_double(2.0));
+    zwlr_output_configuration_v1_apply(oc_locked);
+    pump(&s, &c, 6);
+    assert(c.om_cfg_failed == 1);
+    assert(fabs(s.layout.scale - 1.5) < 0.01);
+    s.session_lock_active = false;
+    zwlr_output_configuration_head_v1_destroy(och_locked);
+    zwlr_output_configuration_v1_destroy(oc_locked);
 
     /* 8. Shared actions & edge detection sanity */
     assert(swm_parse_action_name("toggle-overview") == SWM_ACT_TOGGLE_OVERVIEW);

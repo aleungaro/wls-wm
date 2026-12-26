@@ -229,6 +229,9 @@ static int on_frame_timer(void *data) {
 void swm_on_host_frame_done(struct swm_server *s) {
     if (!s || !s->running) return;
     s->host_frame_pending = false;
+    if (s->vk) {
+        swm_vk_poll_releases(s->vk);
+    }
     bool anim_pending = s->animating ||
                         s->layout.cam_y.active || s->layout.overview_zoom.active ||
                         (s->layout.active_ws && s->layout.active_ws->cam_x.active) ||
@@ -452,8 +455,14 @@ int main(int argc, char **argv) {
     wl_event_source_remove(sigint);
     wl_event_source_remove(sigterm);
 
+    /* Destroy client resources while VkDevice and DRM backend are still alive so
+     * surface/dmabuf/syncobj destructors never dereference freed Vulkan/DRM state. */
+    wl_display_destroy_clients(server.display);
     swm_vk_destroy(server.vk);
+    server.vk = NULL;
     server.backend->ops->destroy(server.backend);
+    server.backend = NULL;
+    swm_dmabuf_finish(&server);
     swm_wl_core_finish(&server);
     swm_layout_finish(&server.layout);
     swm_config_free(&server.config);

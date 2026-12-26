@@ -713,10 +713,12 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     surf->pending_dmg_x1 = surf->pending_dmg_y1 = 0;
     surf->pending_dmg_x2 = surf->pending_dmg_y2 = 0;
 
+    struct swm_syncobj_release *prev_syncobj_rel = NULL;
     if (surf->syncobj) {
         bool has_buf = (surf->has_pending_buffer && surf->pending_buffer != NULL);
         bool is_dma = has_buf && swm_buffer_is_dmabuf(surf->pending_buffer);
-        if (!swm_syncobj_surface_commit(surf, surf->has_pending_buffer, has_buf, is_dma)) {
+        if (!swm_syncobj_surface_commit(surf, surf->has_pending_buffer, has_buf, is_dma,
+                                        &prev_syncobj_rel)) {
             return;
         }
     }
@@ -729,15 +731,28 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             !surf->current_buf_released) {
             struct swm_dmabuf *old_dma = swm_dmabuf_from_resource(surf->current_buffer);
             if (old_dma && old_dma->scanout_refs > 0) {
-                /* Defer wl_buffer.release until KMS page flip retires this scanout buffer */
+                /* Defer wl_buffer.release & explicit-sync release until KMS retires scanout buffer */
                 old_dma->release_pending = true;
+                if (prev_syncobj_rel) {
+                    if (old_dma->pending_syncobj_release) {
+                        swm_syncobj_release_signal_and_free(old_dma->pending_syncobj_release);
+                    }
+                    old_dma->pending_syncobj_release = prev_syncobj_rel;
+                    prev_syncobj_rel = NULL;
+                }
             } else if (old_dma && old_dma->vk_tex && s->vk &&
-                       swm_vk_defer_buffer_release(s->vk, surf->current_buffer)) {
-                /* Defer wl_buffer.release until the in-flight Vulkan frame fence signals */
+                       swm_vk_defer_buffer_release_ex(s->vk, surf->current_buffer,
+                                                      prev_syncobj_rel)) {
+                /* Defer wl_buffer.release & syncobj release until in-flight Vulkan fence signals */
+                prev_syncobj_rel = NULL;
             } else {
                 wl_buffer_send_release(surf->current_buffer);
             }
             surf->current_buf_released = true;
+        }
+        if (prev_syncobj_rel) {
+            swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+            prev_syncobj_rel = NULL;
         }
         detach_current_buffer(surf);
         /* Clear non-owned (DMA-BUF) texture pointer immediately before upload/import (WS3) */
@@ -772,6 +787,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         visual_change = true;
     }
     surf->pending_damaged = false;
+
+    if (prev_syncobj_rel) {
+        swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+        prev_syncobj_rel = NULL;
+    }
 
     /* Upload / import committed buffer into Vulkan texture */
     if (surf->current_buffer && surf->buffer_dirty) {
@@ -1121,13 +1141,17 @@ void swm_output_broadcast_scale(struct swm_server *s) {
     if (int_scale < 1) int_scale = 1;
     struct swm_output_res *out;
     wl_list_for_each(out, &s->outputs, link) {
-        int ver = wl_resource_get_version(out->resource);
-        if (ver >= 2) {
+        if (wl_resource_get_version(out->resource) >= 2) {
             wl_output_send_scale(out->resource, int_scale);
+        }
+    }
+    /* Per xdg-output-unstable-v1 v3, emit xdg_output events BEFORE wl_output.done */
+    swm_xdg_output_send_all(s, false);
+    wl_list_for_each(out, &s->outputs, link) {
+        if (wl_resource_get_version(out->resource) >= 2) {
             wl_output_send_done(out->resource);
         }
     }
-    swm_xdg_output_notify_all(s);
 }
 
 void swm_output_broadcast_mode(struct swm_server *s) {
@@ -1146,10 +1170,14 @@ void swm_output_broadcast_mode(struct swm_server *s) {
                             w, h, hz_mhz);
         if (ver >= 2) {
             wl_output_send_scale(out->resource, int_scale);
+        }
+    }
+    swm_xdg_output_send_all(s, false);
+    wl_list_for_each(out, &s->outputs, link) {
+        if (wl_resource_get_version(out->resource) >= 2) {
             wl_output_send_done(out->resource);
         }
     }
-    swm_xdg_output_notify_all(s);
 }
 
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

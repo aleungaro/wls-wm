@@ -35,6 +35,7 @@ struct om_manager_client {
 struct om_config_head {
     struct om_config *cfg;
     struct wl_resource *resource;
+    struct wl_resource *head_res;
     int head_idx;
     bool enabled;
     bool set_mode;
@@ -59,6 +60,7 @@ struct om_config {
     uint32_t serial;
     bool used;
     bool configured_mask[SWM_MAX_OUTPUT_HEADS];
+    int head_count;
     struct wl_list heads; /* om_config_head */
 };
 
@@ -216,15 +218,23 @@ static void clear_manager_heads(struct om_manager_client *mc) {
     wl_list_for_each_safe(hi, htmp, &mc->heads, link) {
         struct om_mode_inst *mi, *mtmp;
         wl_list_for_each_safe(mi, mtmp, &hi->modes, link) {
-            zwlr_output_mode_v1_send_finished(mi->resource);
+            struct wl_resource *mres = mi->resource;
+            zwlr_output_mode_v1_send_finished(mres);
             wl_list_remove(&mi->link);
             wl_list_init(&mi->link);
             mi->head_idx = -1;
+            if (wl_resource_get_version(mres) < 3) {
+                wl_resource_destroy(mres);
+            }
         }
-        zwlr_output_head_v1_send_finished(hi->resource);
+        struct wl_resource *hres = hi->resource;
+        zwlr_output_head_v1_send_finished(hres);
         wl_list_remove(&hi->link);
         wl_list_init(&hi->link);
         hi->head_idx = -1;
+        if (wl_resource_get_version(hres) < 3) {
+            wl_resource_destroy(hres);
+        }
     }
 }
 
@@ -257,7 +267,7 @@ static void cfg_head_set_mode(struct wl_client *c, struct wl_resource *r,
         return;
     }
     struct om_mode_inst *mi = wl_resource_get_user_data(mode_res);
-    if (!mi || mi->head_idx != ch->head_idx) {
+    if (!mi || ch->head_idx < 0 || mi->head_idx != ch->head_idx) {
         wl_resource_post_error(r, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE,
                                "mode does not belong to head");
         return;
@@ -330,7 +340,7 @@ static void cfg_head_set_scale(struct wl_client *c, struct wl_resource *r, wl_fi
         return;
     }
     double sc = wl_fixed_to_double(scale);
-    if (!isfinite(sc) || sc <= 0.0 || sc > 8.0) {
+    if (!isfinite(sc) || sc <= 0.0) {
         wl_resource_post_error(r, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_SCALE,
                                "invalid scale");
         return;
@@ -376,6 +386,14 @@ static void cfg_head_resource_destroy(struct wl_resource *r) {
 
 /* ---------- zwlr_output_configuration_v1 ---------- */
 
+static bool cfg_has_head_res(const struct om_config *cfg, struct wl_resource *head_res) {
+    struct om_config_head *ch;
+    wl_list_for_each(ch, &cfg->heads, link) {
+        if (ch->head_res == head_res) return true;
+    }
+    return false;
+}
+
 static void cfg_enable_head(struct wl_client *client, struct wl_resource *res,
                             uint32_t id, struct wl_resource *head_res) {
     struct om_config *cfg = wl_resource_get_user_data(res);
@@ -387,9 +405,13 @@ static void cfg_enable_head(struct wl_client *client, struct wl_resource *res,
     struct om_head_inst *hi = wl_resource_get_user_data(head_res);
     int idx = (hi && hi->head_idx >= 0 && hi->head_idx < cfg->server->output_head_count)
         ? hi->head_idx : -1;
-    if (idx >= 0 && cfg->configured_mask[idx]) {
+    if ((idx >= 0 && cfg->configured_mask[idx]) || cfg_has_head_res(cfg, head_res)) {
         wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD,
                                "head already configured");
+        return;
+    }
+    if (cfg->head_count >= SWM_MAX_OUTPUT_HEADS * 2) {
+        wl_client_post_no_memory(client);
         return;
     }
     struct wl_resource *chr = wl_resource_create(client,
@@ -407,8 +429,10 @@ static void cfg_enable_head(struct wl_client *client, struct wl_resource *res,
     }
     ch->cfg = cfg;
     ch->resource = chr;
+    ch->head_res = head_res;
     ch->head_idx = idx;
     ch->enabled = true;
+    cfg->head_count++;
     if (idx >= 0) cfg->configured_mask[idx] = true;
     wl_list_insert(cfg->heads.prev, &ch->link);
     wl_resource_set_implementation(chr, &om_cfg_head_impl, ch, cfg_head_resource_destroy);
@@ -426,16 +450,25 @@ static void cfg_disable_head(struct wl_client *client, struct wl_resource *res,
     struct om_head_inst *hi = wl_resource_get_user_data(head_res);
     int idx = (hi && hi->head_idx >= 0 && hi->head_idx < cfg->server->output_head_count)
         ? hi->head_idx : -1;
-    if (idx >= 0 && cfg->configured_mask[idx]) {
+    if ((idx >= 0 && cfg->configured_mask[idx]) || cfg_has_head_res(cfg, head_res)) {
         wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD,
                                "head already configured");
         return;
     }
+    if (cfg->head_count >= SWM_MAX_OUTPUT_HEADS * 2) {
+        wl_client_post_no_memory(client);
+        return;
+    }
     struct om_config_head *ch = calloc(1, sizeof(*ch));
-    if (!ch) return;
+    if (!ch) {
+        wl_client_post_no_memory(client);
+        return;
+    }
     ch->cfg = cfg;
+    ch->head_res = head_res;
     ch->head_idx = idx;
     ch->enabled = false;
+    cfg->head_count++;
     if (idx >= 0) cfg->configured_mask[idx] = true;
     wl_list_insert(cfg->heads.prev, &ch->link);
 }
@@ -464,7 +497,13 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
         }
     }
 
+    if (s->session_lock_active) {
+        zwlr_output_configuration_v1_send_failed(res);
+        return;
+    }
+
     int enabled_count = 0;
+    struct om_config_head *primary_ch = NULL;
     struct om_config_head *ch;
     wl_list_for_each(ch, &cfg->heads, link) {
         if (ch->head_idx < 0 || ch->head_idx >= s->output_head_count) {
@@ -472,7 +511,9 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
             return;
         }
         if (ch->enabled) {
+            const struct swm_output_head *h = &s->output_heads[ch->head_idx];
             enabled_count++;
+            primary_ch = ch;
             if (ch->set_scale && (ch->scale < 0.5 || ch->scale > 4.0)) {
                 zwlr_output_configuration_v1_send_failed(res);
                 return;
@@ -481,9 +522,20 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
                 zwlr_output_configuration_v1_send_failed(res);
                 return;
             }
+            if (ch->set_custom_mode) {
+                zwlr_output_configuration_v1_send_failed(res);
+                return;
+            }
+            if (ch->set_mode &&
+                (ch->mode_idx < 0 || ch->mode_idx >= h->mode_count ||
+                 ch->mode_idx != h->current_mode_idx)) {
+                zwlr_output_configuration_v1_send_failed(res);
+                return;
+            }
         }
     }
-    if (enabled_count == 0) {
+    /* Single-active-output compositor: require exactly one enabled head */
+    if (enabled_count != 1 || !primary_ch) {
         zwlr_output_configuration_v1_send_failed(res);
         return;
     }
@@ -493,49 +545,60 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
         return;
     }
 
-    bool changed = false;
-    int primary_enabled = -1;
-    wl_list_for_each(ch, &cfg->heads, link) {
-        struct swm_output_head *h = &s->output_heads[ch->head_idx];
-        if (h->enabled != ch->enabled) {
-            h->enabled = ch->enabled;
-            changed = true;
+    /* Snapshot requested target parameters before any backend switch mutates output_heads[] */
+    char target_name[32];
+    snprintf(target_name, sizeof(target_name), "%s", s->output_heads[primary_ch->head_idx].name);
+    bool set_pos = primary_ch->set_position;
+    int32_t req_x = primary_ch->x;
+    int32_t req_y = primary_ch->y;
+    bool set_scale = primary_ch->set_scale;
+    double req_scale = primary_ch->scale;
+    bool set_vrr = primary_ch->set_adaptive_sync;
+    bool req_vrr = (primary_ch->adaptive_sync == ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED);
+
+    bool switched = false;
+    const char *cur_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+        ? s->backend->ops->get_output_name(s->backend) : NULL;
+    if (cur_name && strcmp(cur_name, target_name) != 0) {
+        if (!s->backend->ops->switch_output ||
+            !s->backend->ops->switch_output(s->backend, target_name)) {
+            zwlr_output_configuration_v1_send_failed(res);
+            return;
         }
-        if (ch->enabled) {
-            if (primary_enabled < 0) primary_enabled = ch->head_idx;
-            if (ch->set_position && (h->x != ch->x || h->y != ch->y)) {
-                h->x = ch->x;
-                h->y = ch->y;
-                changed = true;
-            }
-            if (ch->set_mode && ch->mode_idx >= 0 && ch->mode_idx < h->mode_count &&
-                h->current_mode_idx != ch->mode_idx) {
-                h->current_mode_idx = ch->mode_idx;
-                changed = true;
-            }
-            if (ch->set_scale && fabs(h->scale - ch->scale) > 0.001) {
-                h->scale = ch->scale;
-                swm_output_scale_remember(s, h->name, ch->scale);
-                changed = true;
-            }
-            if (ch->set_adaptive_sync) {
-                bool want = (ch->adaptive_sync == ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED);
-                if (h->adaptive_sync != want) {
-                    h->adaptive_sync = want;
-                    changed = true;
-                }
-            }
-        }
+        switched = true;
     }
 
-    if (primary_enabled >= 0) {
-        struct swm_output_head *ph = &s->output_heads[primary_enabled];
-        const char *cur_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
-            ? s->backend->ops->get_output_name(s->backend) : NULL;
-        if (cur_name && strcmp(cur_name, ph->name) != 0 &&
-            s->backend->ops->switch_output) {
-            (void)s->backend->ops->switch_output(s->backend, ph->name);
+    bool changed = switched;
+    int active_idx = -1;
+    for (int i = 0; i < s->output_head_count; i++) {
+        bool want_en = (strcmp(s->output_heads[i].name, target_name) == 0);
+        if (s->output_heads[i].enabled != want_en) {
+            s->output_heads[i].enabled = want_en;
+            changed = true;
         }
+        if (want_en) active_idx = i;
+    }
+
+    if (active_idx >= 0) {
+        struct swm_output_head *ph = &s->output_heads[active_idx];
+        if (set_pos && (ph->x != req_x || ph->y != req_y)) {
+            ph->x = req_x;
+            ph->y = req_y;
+            changed = true;
+        }
+        if (set_scale && fabs(ph->scale - req_scale) > 0.001) {
+            ph->scale = req_scale;
+            swm_output_scale_remember(s, ph->name, req_scale);
+            changed = true;
+        }
+        if (set_vrr) {
+            if (ph->adaptive_sync != req_vrr) {
+                ph->adaptive_sync = req_vrr;
+                changed = true;
+            }
+            s->config.vrr_mode = req_vrr ? SWM_VRR_ON : SWM_VRR_OFF;
+        }
+
         if (ph->scale > 0.0 && fabs(s->layout.scale - ph->scale) > 0.001) {
             double sc = ph->scale;
             int pw = (int)llround(s->layout.viewport_w * s->layout.scale);
@@ -545,12 +608,14 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
             }
             s->config.output_scale = sc;
             swm_layout_resize_viewport(&s->layout, (double)pw / sc, (double)ph_px / sc, sc);
+            swm_layer_arrange(s);
             swm_cursor_on_scale_change(s);
             swm_fractional_scale_notify_all(s);
             swm_output_broadcast_scale(s);
             swm_configure_all_views(s);
+        } else if (set_pos) {
+            swm_xdg_output_notify_all(s);
         }
-        swm_xdg_output_notify_all(s);
         swm_ipc_mark_dirty(s);
         swm_schedule_redraw(s);
     }

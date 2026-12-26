@@ -2,6 +2,15 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.20.1 (2026-12-26)
+- **Security, Explicit Sync, Atomic KMS & Vulkan Hardening:**
+  - Fixed shutdown teardown ordering (`wl_display_destroy_clients()` before `swm_vk_destroy()` and `backend->destroy()`) and eliminated cached closed-FD ioctls in `src/syncobj.c`.
+  - Advertised `wp_linux_drm_syncobj_manager_v1` only when a DRM device with `DRM_CAP_SYNCOBJ_TIMELINE` is active (preventing nested-mode client deadlocks), closed imported timeline FDs immediately after `drmSyncobjFDToHandle` with a 1,024-timeline cap, waited on acquire points before Vulkan sampling and direct scanout, and deferred release-point signaling until Vulkan fence / KMS scanout retirement.
+  - Queried `vkGetPhysicalDeviceExternalSemaphoreProperties` for `SYNC_FD` export support before creating `drm_sync_sem[]`, recreated `drm_sync_sem[fi]` on `get_sem_fd` failure, fixed `swm_vk_defer_buffer_release()` to track `last_rendered_frame_idx` with non-blocking VBlank polling (`swm_vk_poll_releases()`), used `VK_IMAGE_LAYOUT_PREINITIALIZED` + `im_popup` barriers + matching `FOREIGN_EXT` scanout acquire/release barriers, and validated DMA-BUF plane counts and linear strides.
+  - Hardened atomic KMS in `src/backend_drm.c`: captured `errno` before `drmModeAtomicFree()`, polled `in_fence_fd` before legacy `drmModePageFlip`/`drmModeSetCrtc` fallbacks, waited on the last DRM frame on `EBUSY`, matched `pl->crtc_id == drm->crtc_id` after initial `drmModeSetCrtc`, and used non-blocking `drmModeGetConnectorCurrent()` during output switching.
+  - Made `wlr-output-management-v1` `apply` transactional and session-lock-aware (blocking locked/multi-head/unsupported-mode changes cleanly, syncing VRR & `swm_layer_arrange()`, capping head lists, destroying finished v1/v2 head/mode resources, rejecting stale `-1` mode bindings, and reporting `INVALID_SCALE` only for `<= 0`).
+  - Enforced `xdg-output-unstable-v1` v3 `wl_output.done` ordering with destroy-listener safety, rejected unrenderable `NV12`/`P010` DMA-BUFs while keeping multi-plane compressed RGB (CCS/DCC), returned `ALREADY_USED` on reused `params_add`, and cached the sealed DMA-BUF format-table `memfd`.
+
 ## v0.20.0 (2026-12-26)
 - **Tier 3 Strategic Atomic KMS, Explicit Sync, Multi-Output Management & Multi-Plane DMA-BUF (25 Wayland Protocols):**
   - **Explicit Synchronization (`linux-drm-syncobj-v1`):** Vendored `protocols/linux-drm-syncobj-v1.xml` and implemented `src/syncobj.c` (`wp_linux_drm_syncobj_manager_v1`, refcounted `wp_linux_drm_syncobj_timeline_v1`, and double-buffered `wp_linux_drm_syncobj_surface_v1` with full spec error validation and `drmSyncobjTimelineSignal()` release signaling).

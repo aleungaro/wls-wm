@@ -11,6 +11,7 @@
 #include <linux/input-event-codes.h>
 #include <linux/netlink.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,10 +242,13 @@ static void detect_atomic_primary_plane(struct drm_backend *drm) {
 
     drmModePlaneRes *pres = drmModeGetPlaneResources(drm->drm_fd);
     if (!pres) return;
-    for (uint32_t i = 0; i < pres->count_planes && drm->primary_plane_id == 0; i++) {
+
+    uint32_t fallback_plane = 0, fallback_fb_prop = 0, fallback_fence_prop = 0;
+    for (uint32_t i = 0; i < pres->count_planes; i++) {
         drmModePlane *pl = drmModeGetPlane(drm->drm_fd, pres->planes[i]);
         if (!pl) continue;
-        if ((pl->possible_crtcs & (1u << (unsigned)crtc_idx)) != 0) {
+        if ((pl->possible_crtcs & (1u << (unsigned)crtc_idx)) != 0 &&
+            (pl->crtc_id == drm->crtc_id || pl->crtc_id == 0)) {
             drmModeObjectProperties *props = drmModeObjectGetProperties(
                 drm->drm_fd, pl->plane_id, DRM_MODE_OBJECT_PLANE);
             if (props) {
@@ -264,15 +268,39 @@ static void detect_atomic_primary_plane(struct drm_backend *drm) {
                 }
                 drmModeFreeObjectProperties(props);
                 if (is_primary && fb_prop != 0) {
-                    drm->primary_plane_id = pl->plane_id;
-                    drm->prop_plane_fb_id = fb_prop;
-                    drm->prop_plane_in_fence_fd = fence_prop;
+                    if (pl->crtc_id == drm->crtc_id) {
+                        drm->primary_plane_id = pl->plane_id;
+                        drm->prop_plane_fb_id = fb_prop;
+                        drm->prop_plane_in_fence_fd = fence_prop;
+                        drmModeFreePlane(pl);
+                        break;
+                    }
+                    if (fallback_plane == 0) {
+                        fallback_plane = pl->plane_id;
+                        fallback_fb_prop = fb_prop;
+                        fallback_fence_prop = fence_prop;
+                    }
                 }
             }
         }
         drmModeFreePlane(pl);
     }
     drmModeFreePlaneResources(pres);
+
+    if (drm->primary_plane_id == 0 && fallback_plane != 0) {
+        drm->primary_plane_id = fallback_plane;
+        drm->prop_plane_fb_id = fallback_fb_prop;
+        drm->prop_plane_in_fence_fd = fallback_fence_prop;
+    }
+}
+
+static void wait_sync_file_fd(int fd) {
+    if (fd < 0) return;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int pr;
+    do {
+        pr = poll(&pfd, 1, 1000);
+    } while (pr < 0 && errno == EINTR);
 }
 
 static int drm_flip_commit(struct drm_backend *drm, uint32_t fb_id, int in_fence_fd) {
@@ -290,22 +318,26 @@ static int drm_flip_commit(struct drm_backend *drm, uint32_t fb_id, int in_fence
                 int ret = drmModeAtomicCommit(drm->drm_fd, req,
                                               DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK,
                                               drm);
+                int err = (ret != 0) ? (errno ? errno : EIO) : 0;
                 drmModeAtomicFree(req);
-                if (ret == 0 || errno == EBUSY) {
-                    return ret;
-                }
-                /* Driver rejected non-blocking atomic flip; fall back to legacy page flip */
+                if (ret == 0) return 0;
+                if (err == EBUSY) return -EBUSY;
+                /* Driver rejected non-blocking atomic flip; wait on GPU fence before legacy flip */
                 drm->use_atomic = false;
             } else {
                 drmModeAtomicFree(req);
             }
         }
     }
-    return drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
-                           DRM_MODE_PAGE_FLIP_EVENT, drm);
+    wait_sync_file_fd(in_fence_fd);
+    int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
+                              DRM_MODE_PAGE_FLIP_EVENT, drm);
+    if (ret == 0) return 0;
+    int err = (ret < 0 && ret != -1) ? -ret : (errno ? errno : EIO);
+    return -err;
 }
 
-static void refresh_drm_output_heads(struct drm_backend *drm) {
+static void refresh_drm_output_heads(struct drm_backend *drm, bool probe) {
     struct swm_server *s = drm->base.server;
     if (!s || drm->drm_fd < 0) return;
     drmModeRes *res = drmModeGetResources(drm->drm_fd);
@@ -314,7 +346,9 @@ static void refresh_drm_output_heads(struct drm_backend *drm) {
     int count = 0;
     int32_t next_x = 0;
     for (int i = 0; i < res->count_connectors && count < SWM_MAX_OUTPUT_HEADS; i++) {
-        drmModeConnector *c = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        drmModeConnector *c = probe
+            ? drmModeGetConnector(drm->drm_fd, res->connectors[i])
+            : drmModeGetConnectorCurrent(drm->drm_fd, res->connectors[i]);
         if (!c) continue;
         if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
             struct swm_output_head *h = &s->output_heads[count];
@@ -410,6 +444,10 @@ static void release_scanout_slot(struct drm_backend *drm, struct drm_scanout_slo
         if (slot->dma->scanout_refs == 0 && slot->dma->release_pending && slot->buffer_res) {
             slot->dma->release_pending = false;
             wl_buffer_send_release(slot->buffer_res);
+        }
+        if (slot->dma->scanout_refs == 0 && slot->dma->pending_syncobj_release) {
+            swm_syncobj_release_signal_and_free(slot->dma->pending_syncobj_release);
+            slot->dma->pending_syncobj_release = NULL;
         }
     } else if (slot->buffer_destroyed && drm->drm_fd >= 0) {
         bool still_held = (other && other->fb_id == slot->fb_id);
@@ -530,6 +568,9 @@ static bool try_direct_scanout(struct drm_backend *drm) {
 
     uint32_t fb_id = ensure_dmabuf_drm_fb(drm, dma);
     if (fb_id == 0) return false;
+    if (fs->surface->syncobj && !swm_syncobj_surface_wait_acquire(fs->surface, 16000000ULL)) {
+        return false;
+    }
 
     int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
                               DRM_MODE_PAGE_FLIP_EVENT, drm);
@@ -1879,7 +1920,7 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     drm->dpms_prop_id = 0;
     detect_vrr_properties(drm);
     detect_atomic_primary_plane(drm);
-    refresh_drm_output_heads(drm);
+    refresh_drm_output_heads(drm, false);
 
     if (drm->mode.vrefresh > 0) {
         s->config.output_hz = (int)drm->mode.vrefresh;
@@ -1970,7 +2011,7 @@ static int on_uevent(int fd, uint32_t mask, void *data) {
                     drm->output_name);
             drm_switch_output(&drm->base, NULL);
         } else {
-            refresh_drm_output_heads(drm);
+            refresh_drm_output_heads(drm, true);
         }
     }
     return 0;
@@ -2059,12 +2100,16 @@ static bool drm_present_frame(struct swm_backend *b) {
     }
 
     int ret = drm_flip_commit(drm, drm->scanout_fbs[idx], in_fence_fd);
-    if (in_fence_fd >= 0) close(in_fence_fd);
     if (ret != 0) {
-        if (errno == EBUSY) {
+        if (ret == -EBUSY) {
+            if (in_fence_fd >= 0) close(in_fence_fd);
+            /* Ensure GPU finishes writing scanout_fbs[idx] before retrying into the same slot */
+            swm_vk_wait_last_drm_frame(s->vk);
             return false;
         }
-        /* Attempt CRTC mode restore on flip error */
+        /* Wait for GPU render completion before synchronous CRTC mode restore */
+        wait_sync_file_fd(in_fence_fd);
+        if (in_fence_fd >= 0) close(in_fence_fd);
         drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
                        0, 0, &drm->connector_id, 1, &drm->mode);
         release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
@@ -2072,6 +2117,7 @@ static bool drm_present_frame(struct swm_backend *b) {
         drm_update_cursor(&drm->base);
         return true;
     }
+    if (in_fence_fd >= 0) close(in_fence_fd);
 
     drm->back_idx = (idx + 1u) % DRM_FB_COUNT;
     drm->page_flip_pending = true;
@@ -2086,6 +2132,9 @@ static bool drm_present_frame(struct swm_backend *b) {
 static void drm_destroy(struct swm_backend *b) {
     struct drm_backend *drm = (struct drm_backend *)b;
 
+    if (drm->base.server) {
+        swm_syncobj_set_drm_fd(drm->base.server, -1);
+    }
     if (drm->uevent_ev) wl_event_source_remove(drm->uevent_ev);
     if (drm->uevent_fd >= 0) close(drm->uevent_fd);
     if (drm->flip_watchdog) wl_event_source_remove(drm->flip_watchdog);
@@ -2229,9 +2278,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     if (getenv("WLS_WM_LEGACY_DRM") == NULL &&
         drmSetClientCap(drm->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0) {
         drm->use_atomic = true;
-        detect_atomic_primary_plane(drm);
     }
-    refresh_drm_output_heads(drm);
+    refresh_drm_output_heads(drm, true);
 
     struct swm_drm_fb_desc fb_descs[DRM_FB_COUNT];
     bool tried_linear = (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
@@ -2271,6 +2319,7 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         drm_destroy(&drm->base);
         return NULL;
     }
+    detect_atomic_primary_plane(drm);
     drm->back_idx = 1;
 
     /* Center initial cursor position & upload HW cursor */
