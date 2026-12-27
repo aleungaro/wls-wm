@@ -82,7 +82,7 @@ static void pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t 
     (void)c;
     struct swm_positioner *pos = wl_resource_get_user_data(r);
     if (!pos) return;
-    if (!xdg_positioner_anchor_is_valid(a, 1)) {
+    if (a > XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT) {
         wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
                                "invalid anchor value");
         return;
@@ -94,7 +94,7 @@ static void pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t
     (void)c;
     struct swm_positioner *pos = wl_resource_get_user_data(r);
     if (!pos) return;
-    if (!xdg_positioner_gravity_is_valid(g, 1)) {
+    if (g > XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT) {
         wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT,
                                "invalid gravity value");
         return;
