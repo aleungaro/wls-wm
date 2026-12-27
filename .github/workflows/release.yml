@@ -96,6 +96,9 @@ jobs:
 
           bash -n extra/PKGBUILD
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
+          sh -n extra/wls-theme
+          sh -n extra/wls-window-switcher
+          shellcheck -s sh extra/wls-theme extra/wls-window-switcher
 
           for page in extra/wls-wm.1 extra/wls-wm-msg.1; do
             GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z "$page" 2>&1)"
@@ -112,9 +115,18 @@ jobs:
           grep -qx 'Type=Application' extra/wls-wm.desktop
           grep -qx 'DesktopNames=wls-wm' extra/wls-wm.desktop
 
-      - name: Build and run unit/IPC and soak tests
+      - name: Build, run unit/IPC/soak tests & enforce DT_NEEDED ceiling
         run: |
+          set -euo pipefail
           make clean all test
+          NON_CORE="$(readelf -d build/wls-wm | awk '/\(NEEDED\)/{gsub(/[\[\]]/,"",$5); if ($5 != "libc.so.6" && $5 != "libm.so.6") print $5}' | wc -l)"
+          if [[ "$NON_CORE" -gt 8 ]]; then
+            echo "DT_NEEDED ceiling exceeded: $NON_CORE > 8" >&2
+            exit 1
+          fi
+          for cfg in config.conf config.tty.conf config.macbook.conf config.nested.conf; do
+            ./build/wls-wm --check-config -c "$cfg"
+          done
           make soak
 
       - name: Package release artifacts
@@ -136,16 +148,20 @@ jobs:
           strip --strip-unneeded "dist/${WM_BIN_ARTIFACT}" "dist/${MSG_BIN_ARTIFACT}"
 
           make DESTDIR="${STAGE_DIR}" PREFIX=/usr install
+          strip --strip-unneeded "${STAGE_DIR}/usr/bin/wls-wm" "${STAGE_DIR}/usr/bin/wls-wm-msg"
           install -Dm644 LICENSE "${STAGE_DIR}/LICENSE"
           install -Dm644 README.md "${STAGE_DIR}/README.md"
 
           test -x "${STAGE_DIR}/usr/bin/wls-wm"
           test -x "${STAGE_DIR}/usr/bin/wls-wm-msg"
+          test -x "${STAGE_DIR}/usr/bin/wls-theme"
+          test -x "${STAGE_DIR}/usr/bin/wls-window-switcher"
           test -f "${STAGE_DIR}/usr/share/man/man1/wls-wm.1"
           test -f "${STAGE_DIR}/usr/share/man/man1/wls-wm-msg.1"
           test -f "${STAGE_DIR}/usr/share/wayland-sessions/wls-wm.desktop"
           test -f "${STAGE_DIR}/usr/share/wls-wm/config.conf"
           test -f "${STAGE_DIR}/usr/share/wls-wm/config.tty.conf"
+          test -f "${STAGE_DIR}/usr/share/wls-wm/config.macbook.conf"
           test -f "${STAGE_DIR}/usr/share/wls-wm/config.nested.conf"
           test -f "${STAGE_DIR}/usr/share/licenses/wls-wm/LICENSE"
 
@@ -155,7 +171,8 @@ jobs:
             cd dist
             SRC_SHA256="$(curl -fsSL "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
             sed "s/^sha256sums=('SKIP')/sha256sums=('${SRC_SHA256}')/" ../extra/PKGBUILD > PKGBUILD
-            sha256sum "${WM_BIN_ARTIFACT}" "${MSG_BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD > SHA256SUMS.txt
+            sed "s/^\([[:space:]]*sha256sums = \)SKIP/\1${SRC_SHA256}/" ../extra/.SRCINFO > .SRCINFO
+            sha256sum "${WM_BIN_ARTIFACT}" "${MSG_BIN_ARTIFACT}" "${TAR_ARTIFACT}" PKGBUILD .SRCINFO > SHA256SUMS.txt
           )
 
           ls -lh dist/
@@ -193,4 +210,5 @@ jobs:
             "dist/wls-wm-msg-${TAG}-linux-x86_64" \
             "dist/wls-wm-${TAG}-linux-x86_64.tar.gz" \
             "dist/PKGBUILD" \
+            "dist/.SRCINFO" \
             "dist/SHA256SUMS.txt"

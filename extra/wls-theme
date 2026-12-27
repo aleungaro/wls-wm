@@ -1,0 +1,105 @@
+#!/bin/sh
+# wls-theme — switch shared Wayland Simple (wls) suite theme & reload running components
+# Updates ${XDG_CONFIG_HOME:-$HOME/.config}/wls/theme.conf atomically and sends:
+#   SIGHUP  -> wls-wm, wls-topbar
+#   SIGUSR1 -> wls-term
+set -eu
+
+CONFIG_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}"
+THEME_DIR="$CONFIG_ROOT/wls"
+THEME_FILE="$THEME_DIR/theme.conf"
+
+usage() {
+    cat <<'EOF'
+Usage: wls-theme <dark | light | FILE | --status>
+
+Updates ~/.config/wls/theme.conf atomically and reloads running wls-* processes:
+  - wls-wm      (SIGHUP)
+  - wls-topbar  (SIGHUP)
+  - wls-term    (SIGUSR1)
+
+Options:
+  dark          Write the unified dark palette (#14171E / #DCE3F0 / #7FC8FF)
+  light         Write the unified light palette (#F4F6FA / #1B2230 / #1E6FD9)
+  FILE          Copy a custom flat theme.conf (bg, fg, accent, muted, border)
+  --status      Print current theme file path and contents
+  -h, --help    Show this help message
+EOF
+}
+
+write_dark() {
+    cat <<'EOF'
+# Wayland Simple (wls) shared theme — dark
+bg     = #14171E
+fg     = #DCE3F0
+accent = #7FC8FF
+muted  = #7A8599
+border = #2C3444
+EOF
+}
+
+write_light() {
+    cat <<'EOF'
+# Wayland Simple (wls) shared theme — light
+bg     = #F4F6FA
+fg     = #1B2230
+accent = #1E6FD9
+muted  = #5C677D
+border = #C9D2E3
+EOF
+}
+
+reload_suite() {
+    if command -v pkill >/dev/null 2>&1; then
+        MY_UID="$(id -u)"
+        pkill -u "$MY_UID" -HUP -x wls-wm >/dev/null 2>&1 || true
+        pkill -u "$MY_UID" -HUP -x wls-topbar >/dev/null 2>&1 || true
+        pkill -u "$MY_UID" -USR1 -x wls-term >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "$#" -ne 1 ]; then
+    usage >&2
+    exit 1
+fi
+
+case "$1" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --status)
+        printf 'Theme file: %s\n' "$THEME_FILE"
+        if [ -r "$THEME_FILE" ]; then
+            cat -- "$THEME_FILE"
+        else
+            printf '(not created yet; built-in dark defaults active)\n'
+        fi
+        exit 0
+        ;;
+esac
+
+mkdir -p -- "$THEME_DIR"
+TMP_FILE="$(mktemp "$THEME_DIR/.theme.conf.XXXXXX")"
+trap 'rm -f -- "$TMP_FILE"' EXIT
+
+case "$1" in
+    dark)
+        write_dark > "$TMP_FILE"
+        ;;
+    light)
+        write_light > "$TMP_FILE"
+        ;;
+    *)
+        if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+            printf 'wls-theme: cannot read theme file: %s\n' "$1" >&2
+            exit 1
+        fi
+        cat -- "$1" > "$TMP_FILE"
+        ;;
+esac
+
+mv -f -- "$TMP_FILE" "$THEME_FILE"
+trap - EXIT
+reload_suite
+printf 'wls-theme: applied %s -> %s\n' "$1" "$THEME_FILE"

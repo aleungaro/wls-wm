@@ -1,10 +1,12 @@
-.TH WLS-WM-MSG 1 "2026-12-26" "wls-wm 0.20.1" "User Commands"
+.TH WLS-WM-MSG 1 "2026-12-27" "wls-wm 0.21.0" "User Commands"
 .SH NAME
 wls-wm-msg \- IPC command-line client for wls-wm
 .SH SYNOPSIS
 .B wls-wm-msg
 .RB [ \-s | \-\-socket
 .IR PATH ]
+.RB [ \-h | \-\-help ]
+.RB [ \-v | \-\-version ]
 .I COMMAND
 .RI [ ARGS ...]
 .SH DESCRIPTION
@@ -26,15 +28,23 @@ or auto-discovering a socket owned by the current UID in
 .TP
 .BR \-h ", " \-\-help
 Display usage information and exit.
+.TP
+.BR \-v ", " \-\-version
+Print version (\fBwls-wm-msg 0.21.0\fR) and exit.
 .SH COMMANDS
 .TP
 .B get-state
 Print a single JSON object describing the live compositor state (workspaces,
-columns, active window, overview/fullscreen flags, output geometry, and scale).
+columns, active window, overview/fullscreen/locked flags, output geometry, and scale).
 .TP
 .B get-windows
 Print a JSON array of all currently mapped windows with their IDs, titles,
 app_ids, workspace/column indices, and geometry.
+.TP
+.B get-diagnostics
+Print a JSON object with compositor runtime diagnostics (\fBvulkan_device_lost\fR,
+\fBflip_timeouts\fR, \fBatomic_kms\fR, \fBdrm_connector\fR, \fBclients\fR,
+\fBviews\fR, \fBuptime_ms\fR, and \fBlocked\fR).
 .TP
 .B subscribe
 Stream newline-delimited JSON (NDJSON) state updates to standard output as
@@ -46,20 +56,30 @@ Raw shell \fBspawn\fR is intentionally disallowed over IPC.
 Supported actions include:
 .RS
 .IP \(bu 2
-\fBfocus-left\fR, \fBfocus-right\fR, \fBfocus-up\fR, \fBfocus-down\fR
+\fBfocus-left\fR, \fBfocus-right\fR, \fBfocus-up\fR, \fBfocus-down\fR, \fBfocus-previous\fR
 .IP \(bu 2
-\fBworkspace-up\fR, \fBworkspace-down\fR, \fBfocus-workspace\fR \fIN\fR, \fBfocus-column\fR \fIN\fR
+\fBworkspace-up\fR, \fBworkspace-down\fR, \fBfocus-workspace\fR \fIN\fR, \fBfocus-column\fR \fIN\fR, \fBfocus-window\fR \fIID\fR
 .IP \(bu 2
 \fBmove-left\fR, \fBmove-right\fR, \fBmove-workspace-up\fR, \fBmove-workspace-down\fR, \fBmove-to-workspace\fR \fIN\fR
 .IP \(bu 2
 \fBconsume-window\fR, \fBexpel-window\fR, \fBcycle-width\fR, \fBmaximize-column\fR, \fBtoggle-fullscreen\fR
 .IP \(bu 2
-\fBresize-grow\fR, \fBresize-shrink\fR, \fBcenter-column\fR, \fBtoggle-floating\fR, \fBtoggle-sticky\fR
+\fBresize-grow\fR, \fBresize-shrink\fR, \fBcenter-column\fR, \fBtoggle-floating\fR, \fBtoggle-sticky\fR, \fBtoggle-scratchpad\fR, \fBscratchpad-add\fR, \fBscratchpad-next\fR, \fBunscratchpad\fR
 .IP \(bu 2
-\fBtoggle-overview\fR, \fBclose\fR, \fBshow-hotkeys\fR, \fBreload-config\fR
+\fBtoggle-overview\fR, \fBswitch-kb-layout\fR, \fBclose\fR, \fBshow-hotkeys\fR, \fBreload-config\fR
 .IP \(bu 2
-\fBoutput-scale\fR \fIFACTOR\fR, \fBswitch-output\fR [\fICONNECTOR\fR], \fBoutput-off\fR, \fBoutput-on\fR, \fBquit\fR
+\fBoutput-scale\fR \fIFACTOR\fR, \fBswitch-output\fR [\fICONNECTOR\fR], \fBfocus-output\fR [\fInext\fR|\fIprev\fR|\fINAME\fR], \fBmove-to-output\fR [\fInext\fR|\fIprev\fR|\fINAME\fR], \fBoutput-off\fR, \fBoutput-on\fR, \fBquit\fR
 .RE
+.SH EXIT STATUS
+.TP
+.B 0
+Command succeeded.
+.TP
+.B 1
+CLI usage, socket connection, or I/O timeout error.
+.TP
+.B 2
+Compositor returned \fB"ok":false\fR for the requested command or action.
 .SH ENVIRONMENT
 .TP
 .B WLS_WM_SOCKET
@@ -71,8 +91,13 @@ Directory searched for \fIwls-wm-*.sock\fR when \fBWLS_WM_SOCKET\fR is unset.
 .nf
 wls-wm-msg get-state
 wls-wm-msg get-windows
+wls-wm-msg get-diagnostics
 wls-wm-msg subscribe
 wls-wm-msg action focus-workspace 1
+wls-wm-msg action focus-window 1
+wls-wm-msg action focus-previous
+wls-wm-msg action toggle-scratchpad
+wls-wm-msg action switch-kb-layout
 wls-wm-msg action output-scale 1.5
 wls-wm-msg action switch-output DP-1
 .fi

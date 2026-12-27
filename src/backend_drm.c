@@ -26,6 +26,32 @@
 
 #define DRM_MAX_SEAT_DEVS 64
 #define DRM_FB_COUNT      2
+#define DRM_MAX_EXTRA_OUTPUTS 3
+
+struct drm_backend;
+
+struct drm_flip_ctx {
+    struct drm_backend *drm;
+    int extra_idx; /* -1 = primary output, 0..DRM_MAX_EXTRA_OUTPUTS-1 = secondary CRTC */
+};
+
+struct drm_extra_output {
+    bool active;
+    uint32_t connector_id;
+    uint32_t crtc_id;
+    drmModeModeInfo mode;
+    drmModeCrtc *saved_crtc;
+    char name[32];
+    double scale;
+    int active_workspace;
+    struct gbm_bo *scanout_bos[DRM_FB_COUNT];
+    uint32_t scanout_fbs[DRM_FB_COUNT];
+    int scanout_fds[DRM_FB_COUNT];
+    int vk_target_id;
+    uint32_t back_idx;
+    bool page_flip_pending;
+    struct drm_flip_ctx flip_ctx;
+};
 
 struct seat_dev_entry {
     int fd;
@@ -77,7 +103,10 @@ struct drm_backend {
     bool vrr_enabled;
     uint32_t dpms_prop_id;
     bool output_off;
+    bool output_disconnected;
+    bool atomic_capable;
     bool use_atomic;
+    int atomic_consecutive_fails;
     uint32_t primary_plane_id;
     uint32_t prop_plane_fb_id;
     uint32_t prop_plane_in_fence_fd;
@@ -91,6 +120,11 @@ struct drm_backend {
     bool page_flip_pending;
     bool force_linear_scanout;
     struct wl_event_source *flip_watchdog;
+    struct drm_flip_ctx primary_flip_ctx;
+
+    /* Simultaneous Multi-CRTC secondary outputs (zero overhead when single-output) */
+    struct drm_extra_output extra_outs[DRM_MAX_EXTRA_OUTPUTS];
+    int extra_out_count;
 
     /* Active and pending direct-scanout client buffers (SS3 + GP9) */
     struct drm_scanout_slot scanout_active;
@@ -317,13 +351,27 @@ static int drm_flip_commit(struct drm_backend *drm, uint32_t fb_id, int in_fence
             if (r >= 0) {
                 int ret = drmModeAtomicCommit(drm->drm_fd, req,
                                               DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK,
-                                              drm);
+                                              &drm->primary_flip_ctx);
                 int err = (ret != 0) ? (errno ? errno : EIO) : 0;
                 drmModeAtomicFree(req);
-                if (ret == 0) return 0;
-                if (err == EBUSY) return -EBUSY;
-                /* Driver rejected non-blocking atomic flip; wait on GPU fence before legacy flip */
-                drm->use_atomic = false;
+                if (ret == 0) {
+                    drm->atomic_consecutive_fails = 0;
+                    return 0;
+                }
+                if (err == EBUSY || err == EAGAIN) return -EBUSY;
+                /* Transient atomic errors fall back for this frame; only suspend atomic
+                 * after repeated consecutive failures, and re-enable on VT resume/modeset. */
+                drm->atomic_consecutive_fails++;
+                if (drm->atomic_consecutive_fails >= 3) {
+                    swm_log(SWM_LOG_WARN, "drm",
+                            "atomic KMS flip failed %d times (%s); suspending atomic until VT resume/modeset",
+                            drm->atomic_consecutive_fails, strerror(err));
+                    drm->use_atomic = false;
+                } else {
+                    swm_log(SWM_LOG_DEBUG, "drm",
+                            "atomic KMS flip transient error (%s); falling back to legacy flip for this frame",
+                            strerror(err));
+                }
             } else {
                 drmModeAtomicFree(req);
             }
@@ -331,7 +379,7 @@ static int drm_flip_commit(struct drm_backend *drm, uint32_t fb_id, int in_fence
     }
     wait_sync_file_fd(in_fence_fd);
     int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
-                              DRM_MODE_PAGE_FLIP_EVENT, drm);
+                              DRM_MODE_PAGE_FLIP_EVENT, &drm->primary_flip_ctx);
     if (ret == 0) return 0;
     int err = (ret < 0 && ret != -1) ? -ret : (errno ? errno : EIO);
     return -err;
@@ -353,17 +401,32 @@ static void refresh_drm_output_heads(struct drm_backend *drm, bool probe) {
         if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
             struct swm_output_head *h = &s->output_heads[count];
             memset(h, 0, sizeof(*h));
+            char cname[32];
             swm_drm_format_connector_name(c->connector_type, c->connector_type_id,
-                                          h->name, sizeof(h->name));
+                                          cname, sizeof(cname));
+            snprintf(h->name, sizeof(h->name), "%s", cname);
             snprintf(h->description, sizeof(h->description), "DRM %s (%ux%u)",
-                     h->name, c->modes[0].hdisplay, c->modes[0].vdisplay);
+                     cname, c->modes[0].hdisplay, c->modes[0].vdisplay);
             snprintf(h->make, sizeof(h->make), "DRM");
-            snprintf(h->model, sizeof(h->model), "%s", h->name);
+            snprintf(h->model, sizeof(h->model), "%s", cname);
             h->connector_id = c->connector_id;
             h->phys_w_mm = (int32_t)c->mmWidth;
             h->phys_h_mm = (int32_t)c->mmHeight;
-            h->enabled = (c->connector_id == drm->connector_id);
-            h->crtc_id = h->enabled ? drm->crtc_id : 0;
+            bool is_primary = (c->connector_id == drm->connector_id);
+            int extra_match = -1;
+            for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+                if (drm->extra_outs[e].active && drm->extra_outs[e].connector_id == c->connector_id) {
+                    extra_match = e;
+                    break;
+                }
+            }
+            h->enabled = is_primary || (extra_match >= 0);
+            h->crtc_id = is_primary ? drm->crtc_id
+                : (extra_match >= 0 ? drm->extra_outs[extra_match].crtc_id : 0);
+            h->active_workspace = is_primary
+                ? (s->layout.active_ws ? s->layout.active_ws->index : 0)
+                : (extra_match >= 0 ? drm->extra_outs[extra_match].active_workspace : count);
+            h->focused = (count == s->active_output_idx) && h->enabled;
             h->x = next_x;
             h->y = 0;
             double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
@@ -372,6 +435,9 @@ static void refresh_drm_output_heads(struct drm_backend *drm, bool probe) {
             h->transform = WL_OUTPUT_TRANSFORM_NORMAL;
             h->adaptive_sync = h->enabled && drm->vrr_enabled;
 
+            const drmModeModeInfo *active_mode = is_primary
+                ? &drm->mode
+                : (extra_match >= 0 ? &drm->extra_outs[extra_match].mode : NULL);
             int mcnt = 0;
             h->current_mode_idx = 0;
             for (int m = 0; m < c->count_modes && mcnt < SWM_MAX_HEAD_MODES; m++) {
@@ -379,10 +445,10 @@ static void refresh_drm_output_heads(struct drm_backend *drm, bool probe) {
                 h->modes[mcnt].height = c->modes[m].vdisplay;
                 h->modes[mcnt].refresh_mhz = (int32_t)c->modes[m].vrefresh * 1000;
                 h->modes[mcnt].preferred = (c->modes[m].type & DRM_MODE_TYPE_PREFERRED) != 0;
-                if (h->enabled &&
-                    c->modes[m].hdisplay == drm->mode.hdisplay &&
-                    c->modes[m].vdisplay == drm->mode.vdisplay &&
-                    c->modes[m].vrefresh == drm->mode.vrefresh) {
+                if (active_mode &&
+                    c->modes[m].hdisplay == active_mode->hdisplay &&
+                    c->modes[m].vdisplay == active_mode->vdisplay &&
+                    c->modes[m].vrefresh == active_mode->vrefresh) {
                     h->current_mode_idx = mcnt;
                 }
                 mcnt++;
@@ -396,6 +462,16 @@ static void refresh_drm_output_heads(struct drm_backend *drm, bool probe) {
     }
     drmModeFreeResources(res);
     s->output_head_count = count;
+    bool any_focused = false;
+    int primary_head_idx = -1;
+    for (int i = 0; i < count; i++) {
+        if (s->output_heads[i].focused) any_focused = true;
+        if (s->output_heads[i].connector_id == drm->connector_id) primary_head_idx = i;
+    }
+    if (!any_focused && primary_head_idx >= 0) {
+        s->output_heads[primary_head_idx].focused = true;
+        s->active_output_idx = primary_head_idx;
+    }
     swm_output_mgmt_notify_all(s);
 }
 
@@ -573,7 +649,7 @@ static bool try_direct_scanout(struct drm_backend *drm) {
     }
 
     int ret = drmModePageFlip(drm->drm_fd, drm->crtc_id, fb_id,
-                              DRM_MODE_PAGE_FLIP_EVENT, drm);
+                              DRM_MODE_PAGE_FLIP_EVENT, &drm->primary_flip_ctx);
     if (ret != 0) {
         int err = (ret < 0 && ret != -1) ? -ret : errno;
         if (err != EBUSY && err != EAGAIN) {
@@ -595,8 +671,14 @@ static bool try_direct_scanout(struct drm_backend *drm) {
 
 static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
                          unsigned int usec, void *data) {
-    struct drm_backend *drm = data;
+    struct drm_flip_ctx *fctx = data;
+    if (!fctx || !fctx->drm) return;
+    struct drm_backend *drm = fctx->drm;
     (void)fd; (void)frame; (void)sec; (void)usec;
+    if (fctx->extra_idx >= 0 && fctx->extra_idx < DRM_MAX_EXTRA_OUTPUTS) {
+        drm->extra_outs[fctx->extra_idx].page_flip_pending = false;
+        return;
+    }
     if (drm->flip_watchdog) {
         wl_event_source_timer_update(drm->flip_watchdog, 0);
     }
@@ -616,12 +698,15 @@ static int on_flip_watchdog(void *data) {
     struct swm_server *s = drm->base.server;
     if (!drm->page_flip_pending) return 0;
 
-    fprintf(stderr, "[drm] page flip watchdog expired (post-suspend recovery); restoring CRTC\n");
+    s->diag_flip_timeouts++;
+    swm_log(SWM_LOG_WARN, "drm",
+            "page flip watchdog expired (timeouts=%llu, post-suspend recovery); restoring CRTC",
+            (unsigned long long)s->diag_flip_timeouts);
     release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
     release_scanout_slot(drm, &drm->scanout_active, NULL);
     drm->page_flip_pending = false;
     s->host_frame_pending = false;
-    if (drm->seat_active && !drm->output_off) {
+    if (drm->seat_active && !drm->output_off && !drm->output_disconnected) {
         drm->base.present_deferred = false;
         if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0) {
             uint32_t front = 1u - drm->back_idx;
@@ -629,8 +714,10 @@ static int on_flip_watchdog(void *data) {
                 drmModeConnectorSetProperty(drm->drm_fd, drm->connector_id, drm->dpms_prop_id,
                                             DRM_MODE_DPMS_ON);
             }
-            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
-                           0, 0, &drm->connector_id, 1, &drm->mode);
+            if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                               0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "watchdog drmModeSetCrtc failed: %s", strerror(errno));
+            }
             drm_update_cursor(&drm->base);
         }
         if (drm->li) {
@@ -643,12 +730,23 @@ static int on_flip_watchdog(void *data) {
 }
 
 static int on_drm_event(int fd, uint32_t mask, void *data) {
-    (void)mask; (void)data;
+    struct drm_backend *drm = data;
+    if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
+        swm_log(SWM_LOG_ERROR, "drm", "DRM fd error/hangup (mask=0x%x); shutting down", mask);
+        if (drm && drm->base.server) {
+            drm->base.server->fatal_exit_code = 1;
+            drm->base.server->running = false;
+            wl_display_terminate(drm->base.server->display);
+        }
+        return 0;
+    }
     drmEventContext ev = {
         .version = 2,
         .page_flip_handler = on_page_flip,
     };
-    drmHandleEvent(fd, &ev);
+    if (drmHandleEvent(fd, &ev) != 0 && errno != EAGAIN && errno != EINTR) {
+        swm_log(SWM_LOG_WARN, "drm", "drmHandleEvent failed: %s", strerror(errno));
+    }
     return 0;
 }
 
@@ -1376,10 +1474,18 @@ static void on_seat_enable(struct libseat *seat, void *data) {
         /* Pick up any input devices hotplugged while VT was switched away (SS7) */
         scan_input_devices(drm, false);
     }
-    if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0) {
+    if (drm->drm_fd >= 0 && drm->scanout_fbs[0] != 0 && !drm->output_disconnected) {
+        /* Re-try atomic KMS after VT resume if hardware is atomic-capable */
+        if (drm->atomic_capable && !drm->use_atomic) {
+            drm->use_atomic = true;
+            drm->atomic_consecutive_fails = 0;
+            detect_atomic_primary_plane(drm);
+        }
         uint32_t front = 1u - drm->back_idx;
-        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
-                       0, 0, &drm->connector_id, 1, &drm->mode);
+        if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                           0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+            swm_log(SWM_LOG_WARN, "drm", "on_seat_enable drmModeSetCrtc failed: %s", strerror(errno));
+        }
         release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
         release_scanout_slot(drm, &drm->scanout_active, NULL);
         if (drm->cursor_bo && drm->hw_cursor_ok) {
@@ -1390,6 +1496,19 @@ static void on_seat_enable(struct libseat *seat, void *data) {
         }
         drm->page_flip_pending = false;
         drm->base.server->host_frame_pending = false;
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            struct drm_extra_output *eo = &drm->extra_outs[e];
+            if (eo->active && eo->scanout_fbs[0] != 0) {
+                uint32_t efront = 1u - eo->back_idx;
+                if (drmModeSetCrtc(drm->drm_fd, eo->crtc_id, eo->scanout_fbs[efront],
+                                   0, 0, &eo->connector_id, 1, &eo->mode) != 0) {
+                    swm_log(SWM_LOG_WARN, "drm",
+                            "on_seat_enable secondary drmModeSetCrtc(%s) failed: %s",
+                            eo->name, strerror(errno));
+                }
+                eo->page_flip_pending = false;
+            }
+        }
         swm_schedule_redraw(drm->base.server);
     }
 }
@@ -1440,8 +1559,17 @@ static const struct libseat_seat_listener seat_listener = {
 
 static int on_seat_event(int fd, uint32_t mask, void *data) {
     struct drm_backend *drm = data;
-    (void)fd; (void)mask;
+    (void)fd;
+    if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
+        swm_log(SWM_LOG_ERROR, "drm", "libseat fd error/hangup (mask=0x%x); shutting down", mask);
+        drm->base.server->fatal_exit_code = 1;
+        drm->base.server->running = false;
+        wl_display_terminate(drm->base.server->display);
+        return 0;
+    }
     if (libseat_dispatch(drm->seat, 0) < 0) {
+        swm_log(SWM_LOG_ERROR, "drm", "libseat_dispatch failed: %s; shutting down", strerror(errno));
+        drm->base.server->fatal_exit_code = 1;
         drm->base.server->running = false;
         wl_display_terminate(drm->base.server->display);
     }
@@ -1483,30 +1611,46 @@ static drmModeModeInfo select_connector_mode(const drmModeConnector *conn,
     return mode;
 }
 
-static uint32_t pick_crtc_for_connector(int drm_fd, const drmModeRes *res,
-                                        const drmModeConnector *conn) {
-    uint32_t crtc_id = 0;
+static uint32_t pick_crtc_for_connector_excluding(int drm_fd, const drmModeRes *res,
+                                                  const drmModeConnector *conn,
+                                                  const uint32_t *used_crtcs, int used_cnt) {
     if (conn->encoder_id) {
         drmModeEncoder *enc = drmModeGetEncoder(drm_fd, conn->encoder_id);
         if (enc) {
-            if (enc->crtc_id) crtc_id = enc->crtc_id;
+            uint32_t cand = enc->crtc_id;
             drmModeFreeEncoder(enc);
-        }
-    }
-    if (crtc_id == 0) {
-        for (int i = 0; i < conn->count_encoders && crtc_id == 0; i++) {
-            drmModeEncoder *enc = drmModeGetEncoder(drm_fd, conn->encoders[i]);
-            if (!enc) continue;
-            for (int c = 0; c < res->count_crtcs; c++) {
-                if (enc->possible_crtcs & (1u << c)) {
-                    crtc_id = res->crtcs[c];
-                    break;
+            if (cand != 0) {
+                bool busy = false;
+                for (int u = 0; u < used_cnt; u++) {
+                    if (used_crtcs[u] == cand) { busy = true; break; }
                 }
+                if (!busy) return cand;
             }
-            drmModeFreeEncoder(enc);
         }
     }
-    return crtc_id;
+    for (int i = 0; i < conn->count_encoders; i++) {
+        drmModeEncoder *enc = drmModeGetEncoder(drm_fd, conn->encoders[i]);
+        if (!enc) continue;
+        for (int c = 0; c < res->count_crtcs && c < 32; c++) {
+            if ((enc->possible_crtcs & (1u << c)) == 0) continue;
+            uint32_t cand = res->crtcs[c];
+            bool busy = false;
+            for (int u = 0; u < used_cnt; u++) {
+                if (used_crtcs[u] == cand) { busy = true; break; }
+            }
+            if (!busy) {
+                drmModeFreeEncoder(enc);
+                return cand;
+            }
+        }
+        drmModeFreeEncoder(enc);
+    }
+    return 0;
+}
+
+static uint32_t pick_crtc_for_connector(int drm_fd, const drmModeRes *res,
+                                        const drmModeConnector *conn) {
+    return pick_crtc_for_connector_excluding(drm_fd, res, conn, NULL, 0);
 }
 
 static void free_scanout_fb_set(int drm_fd, struct gbm_bo *bos[DRM_FB_COUNT],
@@ -1644,7 +1788,12 @@ static bool pick_drm_output(struct drm_backend *drm, int req_w, int req_h, int r
     int connected_count = 0;
 
     for (int i = 0; i < res->count_connectors; i++) {
-        drmModeConnector *conn = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        drmModeConnector *conn = drmModeGetConnectorCurrent(drm->drm_fd, res->connectors[i]);
+        if (conn && (conn->connection == DRM_MODE_UNKNOWNCONNECTION ||
+                     (conn->connection == DRM_MODE_CONNECTED && conn->count_modes == 0))) {
+            drmModeFreeConnector(conn);
+            conn = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        }
         if (!conn) continue;
         if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0) {
             char name[32];
@@ -1724,6 +1873,11 @@ static const char *drm_get_output_name(struct swm_backend *b) {
     return drm->output_name[0] != '\0' ? drm->output_name : NULL;
 }
 
+static bool drm_is_atomic_kms(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    return drm->use_atomic;
+}
+
 static void rebind_old_scanout_fbs(struct drm_backend *drm) {
     struct swm_server *s = drm->base.server;
     if (!s || !s->vk || !drm->scanout_bos[0] || drm->scanout_fds[0] < 0) return;
@@ -1743,8 +1897,18 @@ static void rebind_old_scanout_fbs(struct drm_backend *drm) {
     swm_vk_rebind_drm_fbs(s->vk, old_descs, DRM_FB_COUNT);
 }
 
-static bool drm_switch_output(struct swm_backend *b, const char *name) {
-    struct drm_backend *drm = (struct drm_backend *)b;
+static void destroy_extra_output(struct drm_backend *drm, struct drm_extra_output *eo);
+
+static void recompute_extra_out_count(struct drm_backend *drm) {
+    int ecnt = 0;
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (drm->extra_outs[e].active) ecnt++;
+    }
+    drm->extra_out_count = ecnt;
+}
+
+static bool drm_switch_output_internal(struct drm_backend *drm, const char *name,
+                                       bool probe, bool force_remodeset) {
     struct swm_server *s = drm->base.server;
     if (!drm->seat_active || drm->drm_fd < 0 || !drm->gbm || !s->vk) {
         return false;
@@ -1760,7 +1924,9 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     int target_idx = -1;
 
     for (int i = 0; i < res->count_connectors && count < 16; i++) {
-        drmModeConnector *c = drmModeGetConnector(drm->drm_fd, res->connectors[i]);
+        drmModeConnector *c = probe
+            ? drmModeGetConnector(drm->drm_fd, res->connectors[i])
+            : drmModeGetConnectorCurrent(drm->drm_fd, res->connectors[i]);
         if (!c) continue;
         if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
             swm_drm_format_connector_name(c->connector_type, c->connector_type_id,
@@ -1778,19 +1944,19 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     }
 
     if (count == 0) {
-        fprintf(stderr, "[drm] switch-output: no connected outputs available\n");
+        swm_log(SWM_LOG_WARN, "drm", "switch-output: no connected outputs available");
         drmModeFreeResources(res);
         return false;
     }
 
     if (name && name[0] != '\0') {
         if (target_idx < 0) {
-            fprintf(stderr, "[drm] switch-output: connector '%s' not connected\n", name);
+            swm_log(SWM_LOG_WARN, "drm", "switch-output: connector '%s' not connected", name);
             for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
             drmModeFreeResources(res);
             return false;
         }
-        if (target_idx == cur_idx) {
+        if (target_idx == cur_idx && !force_remodeset && !drm->output_disconnected) {
             for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
             drmModeFreeResources(res);
             return true;
@@ -1798,11 +1964,15 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     } else {
         if (cur_idx >= 0) {
             if (count < 2) {
-                for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
-                drmModeFreeResources(res);
-                return false;
+                if (!force_remodeset && !drm->output_disconnected) {
+                    for (int i = 0; i < count; i++) drmModeFreeConnector(conns[i]);
+                    drmModeFreeResources(res);
+                    return false;
+                }
+                target_idx = cur_idx;
+            } else {
+                target_idx = (cur_idx + 1) % count;
             }
-            target_idx = (cur_idx + 1) % count;
         } else {
             target_idx = 0;
         }
@@ -1811,7 +1981,18 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     drmModeConnector *target = conns[target_idx];
     uint32_t new_conn_id = target->connector_id;
     drmModeModeInfo new_mode = select_connector_mode(target, 0, 0, 0);
-    uint32_t new_crtc_id = pick_crtc_for_connector(drm->drm_fd, res, target);
+    /* Exclude CRTCs currently owned by OTHER active secondary outputs */
+    uint32_t busy_crtcs[DRM_MAX_EXTRA_OUTPUTS];
+    int busy_cnt = 0;
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (drm->extra_outs[e].active &&
+            drm->extra_outs[e].connector_id != new_conn_id &&
+            drm->extra_outs[e].crtc_id != 0) {
+            busy_crtcs[busy_cnt++] = drm->extra_outs[e].crtc_id;
+        }
+    }
+    uint32_t new_crtc_id = pick_crtc_for_connector_excluding(drm->drm_fd, res, target,
+                                                             busy_crtcs, busy_cnt);
     char new_name[32];
     memcpy(new_name, names[target_idx], sizeof(new_name));
     new_name[sizeof(new_name) - 1] = '\0';
@@ -1857,25 +2038,41 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
     release_scanout_slot(drm, &drm->scanout_active, NULL);
 
+    /* If promoting an active secondary output onto primary, tear down its secondary slot first */
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (drm->extra_outs[e].active &&
+            (drm->extra_outs[e].connector_id == new_conn_id ||
+             drm->extra_outs[e].crtc_id == new_crtc_id)) {
+            destroy_extra_output(drm, &drm->extra_outs[e]);
+        }
+    }
+    recompute_extra_out_count(drm);
+
     /* Turn off old CRTC if switching to a different CRTC */
     if (drm->crtc_id != 0 && new_crtc_id != drm->crtc_id) {
         if (drm->hw_cursor_ok) {
             drmModeSetCursor(drm->drm_fd, drm->crtc_id, 0, 0, 0);
         }
-        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
+        if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0) {
+            swm_log(SWM_LOG_WARN, "drm", "switch-output: failed to disable old CRTC %u: %s",
+                    drm->crtc_id, strerror(errno));
+        }
     }
 
     drmModeCrtc *new_saved_crtc = drmModeGetCrtc(drm->drm_fd, new_crtc_id);
     if (drmModeSetCrtc(drm->drm_fd, new_crtc_id, new_fbs[0],
                        0, 0, &new_conn_id, 1, &new_mode) != 0) {
-        fprintf(stderr, "[drm] switch-output: drmModeSetCrtc(%s) failed: %s\n",
+        swm_log(SWM_LOG_ERROR, "drm", "switch-output: drmModeSetCrtc(%s) failed: %s",
                 new_name, strerror(errno));
         if (new_saved_crtc) drmModeFreeCrtc(new_saved_crtc);
         /* Roll back Vulkan scanout FBs, old CRTC, and HW cursor before freeing new BOs */
         rebind_old_scanout_fbs(drm);
         if (drm->crtc_id != 0 && drm->scanout_fbs[0] != 0) {
-            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[0],
-                           0, 0, &drm->connector_id, 1, &drm->mode);
+            if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[0],
+                               0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "switch-output: rollback drmModeSetCrtc failed: %s",
+                        strerror(errno));
+            }
             if (drm->hw_cursor_ok && drm->cursor_bo) {
                 drm_update_cursor(&drm->base);
             }
@@ -1911,8 +2108,14 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     }
     drm->page_flip_pending = false;
     drm->output_off = false;
+    drm->output_disconnected = false;
     drm->base.present_deferred = false;
     s->host_frame_pending = false;
+
+    if (drm->atomic_capable && !drm->use_atomic) {
+        drm->use_atomic = true;
+        drm->atomic_consecutive_fails = 0;
+    }
 
     drm->vrr_capable = false;
     drm->vrr_prop_id = 0;
@@ -1957,10 +2160,231 @@ static bool drm_switch_output(struct swm_backend *b, const char *name) {
     swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 
-    fprintf(stderr, "[drm] switched output -> %s (%ux%u@%uHz, vrr=%s)\n",
+    swm_log(SWM_LOG_INFO, "drm", "switched output -> %s (%ux%u@%uHz, vrr=%s)",
             drm->output_name, drm->mode.hdisplay, drm->mode.vdisplay, drm->mode.vrefresh,
             drm->vrr_capable ? "capable" : "no");
     return true;
+}
+
+static bool drm_switch_output(struct swm_backend *b, const char *name) {
+    /* Non-hotplug path: use drmModeGetConnectorCurrent() to avoid blocking EDID probes */
+    return drm_switch_output_internal((struct drm_backend *)b, name, false, false);
+}
+
+static void destroy_extra_output(struct drm_backend *drm, struct drm_extra_output *eo) {
+    if (!eo || !eo->active) return;
+    if (eo->vk_target_id >= 0 && drm->base.server && drm->base.server->vk) {
+        swm_vk_remove_drm_target(drm->base.server->vk, eo->vk_target_id);
+    }
+    eo->vk_target_id = -1;
+    if (drm->drm_fd >= 0) {
+        bool crtc_is_primary = (eo->crtc_id != 0 && eo->crtc_id == drm->crtc_id);
+        if (!crtc_is_primary && eo->saved_crtc && drm->seat_active) {
+            if (drmModeSetCrtc(drm->drm_fd, eo->saved_crtc->crtc_id,
+                               eo->saved_crtc->buffer_id,
+                               eo->saved_crtc->x, eo->saved_crtc->y,
+                               &eo->connector_id, 1, &eo->saved_crtc->mode) != 0) {
+                (void)drmModeSetCrtc(drm->drm_fd, eo->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            }
+        } else if (!crtc_is_primary && drm->seat_active && eo->crtc_id != 0) {
+            (void)drmModeSetCrtc(drm->drm_fd, eo->crtc_id, 0, 0, 0, NULL, 0, NULL);
+        }
+        if (eo->saved_crtc) {
+            drmModeFreeCrtc(eo->saved_crtc);
+            eo->saved_crtc = NULL;
+        }
+        free_scanout_fb_set(drm->drm_fd, eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds);
+    }
+    eo->active = false;
+    eo->connector_id = 0;
+    eo->crtc_id = 0;
+    eo->page_flip_pending = false;
+}
+
+static bool init_extra_output(struct drm_backend *drm, int slot,
+                              const drmModeRes *res, const drmModeConnector *conn,
+                              const char *name, uint32_t crtc_id,
+                              int active_ws, double scale) {
+    struct swm_server *s = drm->base.server;
+    if (!s || !s->vk) return false;
+
+    struct drm_extra_output *eo = &drm->extra_outs[slot];
+    memset(eo, 0, sizeof(*eo));
+    eo->vk_target_id = -1;
+    for (uint32_t i = 0; i < DRM_FB_COUNT; i++) eo->scanout_fds[i] = -1;
+
+    drmModeModeInfo mode = select_connector_mode(conn, 0, 0, 0);
+    struct swm_drm_fb_desc descs[DRM_FB_COUNT];
+    bool linear = drm->force_linear_scanout || (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
+    if (!alloc_scanout_fb_set(drm, mode.hdisplay, mode.vdisplay,
+                              eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds,
+                              descs, linear)) {
+        return false;
+    }
+
+    eo->vk_target_id = swm_vk_add_drm_target(s->vk, descs, DRM_FB_COUNT);
+    if (eo->vk_target_id < 0 && !linear) {
+        free_scanout_fb_set(drm->drm_fd, eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds);
+        if (alloc_scanout_fb_set(drm, mode.hdisplay, mode.vdisplay,
+                                 eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds,
+                                 descs, true)) {
+            eo->vk_target_id = swm_vk_add_drm_target(s->vk, descs, DRM_FB_COUNT);
+        }
+    }
+    if (eo->vk_target_id < 0) {
+        free_scanout_fb_set(drm->drm_fd, eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds);
+        return false;
+    }
+
+    eo->saved_crtc = drmModeGetCrtc(drm->drm_fd, crtc_id);
+    uint32_t conn_id = conn->connector_id;
+    if (drmModeSetCrtc(drm->drm_fd, crtc_id, eo->scanout_fbs[0],
+                       0, 0, &conn_id, 1, &mode) != 0) {
+        swm_log(SWM_LOG_WARN, "drm", "multi-crtc: drmModeSetCrtc(%s) failed: %s",
+                name, strerror(errno));
+        if (eo->saved_crtc) { drmModeFreeCrtc(eo->saved_crtc); eo->saved_crtc = NULL; }
+        swm_vk_remove_drm_target(s->vk, eo->vk_target_id);
+        eo->vk_target_id = -1;
+        free_scanout_fb_set(drm->drm_fd, eo->scanout_bos, eo->scanout_fbs, eo->scanout_fds);
+        return false;
+    }
+
+    (void)res;
+    eo->active = true;
+    eo->connector_id = conn_id;
+    eo->crtc_id = crtc_id;
+    eo->mode = mode;
+    snprintf(eo->name, sizeof(eo->name), "%s", name);
+    eo->scale = scale > 0.0 ? scale : 1.0;
+    eo->active_workspace = active_ws >= 0 ? active_ws : (slot + 1);
+    eo->back_idx = 1;
+    eo->page_flip_pending = false;
+    eo->flip_ctx.drm = drm;
+    eo->flip_ctx.extra_idx = slot;
+    swm_log(SWM_LOG_INFO, "drm", "multi-crtc: enabled secondary output %s (%ux%u@%uHz, crtc=%u, ws=%d)",
+            eo->name, eo->mode.hdisplay, eo->mode.vdisplay, eo->mode.vrefresh,
+            eo->crtc_id, eo->active_workspace);
+    return true;
+}
+
+static bool drm_apply_output_layout(struct swm_backend *b) {
+    struct drm_backend *drm = (struct drm_backend *)b;
+    struct swm_server *s = drm->base.server;
+    if (!drm->seat_active || drm->drm_fd < 0 || !drm->gbm || !s) return false;
+
+    /* Determine whether primary connector remains enabled; if not, switch primary first */
+    bool primary_wanted = false;
+    const char *first_wanted = NULL;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (!s->output_heads[i].enabled) continue;
+        if (!first_wanted) first_wanted = s->output_heads[i].name;
+        if (s->output_heads[i].connector_id == drm->connector_id) {
+            primary_wanted = true;
+        }
+    }
+    if (!first_wanted) return false;
+
+    if (!primary_wanted) {
+        if (!drm_switch_output_internal(drm, first_wanted, false, false)) {
+            return false;
+        }
+    }
+
+    /* Tear down any secondary outputs that are no longer enabled */
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (!drm->extra_outs[e].active) continue;
+        bool still_enabled = false;
+        for (int i = 0; i < s->output_head_count; i++) {
+            if (s->output_heads[i].enabled &&
+                s->output_heads[i].connector_id == drm->extra_outs[e].connector_id &&
+                drm->extra_outs[e].connector_id != drm->connector_id) {
+                drm->extra_outs[e].scale = s->output_heads[i].scale > 0.0 ? s->output_heads[i].scale : 1.0;
+                drm->extra_outs[e].active_workspace = s->output_heads[i].active_workspace;
+                still_enabled = true;
+                break;
+            }
+        }
+        if (!still_enabled) {
+            destroy_extra_output(drm, &drm->extra_outs[e]);
+        }
+    }
+
+    /* Bring up newly enabled secondary heads on distinct free CRTCs */
+    drmModeRes *res = drmModeGetResources(drm->drm_fd);
+    if (!res) return false;
+
+    uint32_t used_crtcs[1 + DRM_MAX_EXTRA_OUTPUTS];
+    int used_cnt = 0;
+    if (drm->crtc_id != 0) used_crtcs[used_cnt++] = drm->crtc_id;
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (drm->extra_outs[e].active && drm->extra_outs[e].crtc_id != 0) {
+            used_crtcs[used_cnt++] = drm->extra_outs[e].crtc_id;
+        }
+    }
+
+    for (int i = 0; i < s->output_head_count; i++) {
+        struct swm_output_head *h = &s->output_heads[i];
+        if (!h->enabled || h->connector_id == drm->connector_id) continue;
+
+        bool already = false;
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            if (drm->extra_outs[e].active && drm->extra_outs[e].connector_id == h->connector_id) {
+                h->crtc_id = drm->extra_outs[e].crtc_id;
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+
+        int slot = -1;
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            if (!drm->extra_outs[e].active) { slot = e; break; }
+        }
+        if (slot < 0) {
+            h->enabled = false;
+            h->crtc_id = 0;
+            continue;
+        }
+
+        drmModeConnector *conn = drmModeGetConnectorCurrent(drm->drm_fd, h->connector_id);
+        if (!conn || conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) {
+            if (conn) drmModeFreeConnector(conn);
+            h->enabled = false;
+            h->crtc_id = 0;
+            continue;
+        }
+        uint32_t crtc_id = pick_crtc_for_connector_excluding(drm->drm_fd, res, conn,
+                                                             used_crtcs, used_cnt);
+        if (crtc_id != 0 && init_extra_output(drm, slot, res, conn, h->name, crtc_id,
+                                              h->active_workspace, h->scale)) {
+            used_crtcs[used_cnt++] = crtc_id;
+            h->crtc_id = crtc_id;
+        } else {
+            h->enabled = false;
+            h->crtc_id = 0;
+        }
+        drmModeFreeConnector(conn);
+    }
+    drmModeFreeResources(res);
+
+    int ecnt = 0;
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        if (drm->extra_outs[e].active) ecnt++;
+    }
+    drm->extra_out_count = ecnt;
+    return true;
+}
+
+static bool connector_has_mode(const drmModeConnector *conn, const drmModeModeInfo *m) {
+    if (!conn || !m) return false;
+    for (int i = 0; i < conn->count_modes; i++) {
+        if (conn->modes[i].hdisplay == m->hdisplay &&
+            conn->modes[i].vdisplay == m->vdisplay &&
+            conn->modes[i].vrefresh == m->vrefresh) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int on_uevent(int fd, uint32_t mask, void *data) {
@@ -2003,14 +2427,84 @@ static int on_uevent(int fd, uint32_t mask, void *data) {
     }
 
     if (drm_hotplug && drm->seat_active && drm->drm_fd >= 0 && drm->connector_id != 0) {
+        struct swm_server *s = drm->base.server;
+        /* Tear down any disconnected secondary CRTC outputs before refreshing head list */
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            struct drm_extra_output *eo = &drm->extra_outs[e];
+            if (!eo->active) continue;
+            drmModeConnector *ec = drmModeGetConnector(drm->drm_fd, eo->connector_id);
+            bool ec_disc = (!ec || ec->connection != DRM_MODE_CONNECTED || ec->count_modes == 0);
+            if (ec) drmModeFreeConnector(ec);
+            if (ec_disc) {
+                swm_log(SWM_LOG_WARN, "drm",
+                        "hotplug: secondary output %s disconnected; releasing CRTC %u",
+                        eo->name, eo->crtc_id);
+                destroy_extra_output(drm, eo);
+            }
+        }
+        recompute_extra_out_count(drm);
+
         drmModeConnector *cur = drmModeGetConnector(drm->drm_fd, drm->connector_id);
         bool disconnected = (!cur || cur->connection != DRM_MODE_CONNECTED || cur->count_modes == 0);
-        if (cur) drmModeFreeConnector(cur);
         if (disconnected) {
-            fprintf(stderr, "[drm] hotplug: active output %s disconnected, failing over\n",
+            if (cur) drmModeFreeConnector(cur);
+            swm_log(SWM_LOG_WARN, "drm", "hotplug: active output %s disconnected, attempting failover",
                     drm->output_name);
-            drm_switch_output(&drm->base, NULL);
+            if (!drm_switch_output_internal(drm, NULL, true, false)) {
+                drm->output_disconnected = true;
+                if (drm->flip_watchdog) {
+                    wl_event_source_timer_update(drm->flip_watchdog, 0);
+                }
+                drm->page_flip_pending = false;
+                drm->base.present_deferred = true;
+                s->host_frame_pending = false;
+                refresh_drm_output_heads(drm, false);
+                swm_log(SWM_LOG_WARN, "drm",
+                        "hotplug: all outputs disconnected; waiting for reconnect");
+            }
+        } else if (drm->output_disconnected) {
+            bool mode_valid = connector_has_mode(cur, &drm->mode);
+            drmModeFreeConnector(cur);
+            swm_log(SWM_LOG_INFO, "drm",
+                    "hotplug: output %s reconnected (mode_valid=%d); restoring CRTC",
+                    drm->output_name, mode_valid ? 1 : 0);
+            if (!mode_valid) {
+                /* Mode changed on reconnected display: perform full remodeset + FB realloc */
+                if (!drm_switch_output_internal(drm, drm->output_name, true, true)) {
+                    (void)drm_switch_output_internal(drm, NULL, true, true);
+                }
+            } else {
+                uint32_t front = 1u - drm->back_idx;
+                if (drm->dpms_prop_id != 0) {
+                    drmModeConnectorSetProperty(drm->drm_fd, drm->connector_id,
+                                                drm->dpms_prop_id, DRM_MODE_DPMS_ON);
+                }
+                if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                                   0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+                    swm_log(SWM_LOG_WARN, "drm",
+                            "hotplug reconnect drmModeSetCrtc(%s) failed (%s); forcing full remodeset",
+                            drm->output_name, strerror(errno));
+                    (void)drm_switch_output_internal(drm, drm->output_name, true, true);
+                } else {
+                    drm->output_disconnected = false;
+                    drm->output_off = false;
+                    drm->page_flip_pending = false;
+                    drm->base.present_deferred = false;
+                    s->host_frame_pending = false;
+                    if (drm->atomic_capable && !drm->use_atomic) {
+                        drm->use_atomic = true;
+                        drm->atomic_consecutive_fails = 0;
+                    }
+                    detect_vrr_properties(drm);
+                    detect_atomic_primary_plane(drm);
+                    drm_update_cursor(&drm->base);
+                    refresh_drm_output_heads(drm, true);
+                    swm_ipc_mark_dirty(s);
+                    swm_schedule_redraw(s);
+                }
+            }
         } else {
+            drmModeFreeConnector(cur);
             refresh_drm_output_heads(drm, true);
         }
     }
@@ -2046,7 +2540,18 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
 
     if (!on) {
         if (drm->dpms_prop_id == 0) {
-            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL);
+            if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "output-off drmModeSetCrtc failed: %s", strerror(errno));
+            }
+        }
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            struct drm_extra_output *eo = &drm->extra_outs[e];
+            if (!eo->active || eo->crtc_id == 0) continue;
+            if (drmModeSetCrtc(drm->drm_fd, eo->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "output-off secondary CRTC %u failed: %s",
+                        eo->crtc_id, strerror(errno));
+            }
+            eo->page_flip_pending = false;
         }
         if (drm->flip_watchdog) {
             wl_event_source_timer_update(drm->flip_watchdog, 0);
@@ -2055,10 +2560,23 @@ static void drm_set_output_power(struct swm_backend *b, bool on) {
         drm->base.present_deferred = true;
         drm->base.server->host_frame_pending = false;
     } else {
-        if (drm->dpms_prop_id == 0 && drm->scanout_fbs[0] != 0) {
+        if (drm->dpms_prop_id == 0 && drm->scanout_fbs[0] != 0 && !drm->output_disconnected) {
             uint32_t front = 1u - drm->back_idx;
-            drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
-                           0, 0, &drm->connector_id, 1, &drm->mode);
+            if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[front],
+                               0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "output-on drmModeSetCrtc failed: %s", strerror(errno));
+            }
+        }
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            struct drm_extra_output *eo = &drm->extra_outs[e];
+            if (!eo->active || eo->crtc_id == 0 || eo->scanout_fbs[0] == 0) continue;
+            uint32_t efront = 1u - eo->back_idx;
+            if (drmModeSetCrtc(drm->drm_fd, eo->crtc_id, eo->scanout_fbs[efront],
+                               0, 0, &eo->connector_id, 1, &eo->mode) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "output-on secondary CRTC %u failed: %s",
+                        eo->crtc_id, strerror(errno));
+            }
+            eo->page_flip_pending = false;
         }
         if (drm->flip_watchdog) {
             wl_event_source_timer_update(drm->flip_watchdog, 0);
@@ -2075,7 +2593,8 @@ static bool drm_present_frame(struct swm_backend *b) {
     struct drm_backend *drm = (struct drm_backend *)b;
     struct swm_server *s = drm->base.server;
 
-    if (!drm->seat_active || drm->output_off || drm->page_flip_pending || drm->drm_fd < 0) {
+    if (!drm->seat_active || drm->output_off || drm->output_disconnected ||
+        drm->page_flip_pending || drm->drm_fd < 0) {
         drm->base.present_deferred = true;
         return false;
     }
@@ -2110,8 +2629,12 @@ static bool drm_present_frame(struct swm_backend *b) {
         /* Wait for GPU render completion before synchronous CRTC mode restore */
         wait_sync_file_fd(in_fence_fd);
         if (in_fence_fd >= 0) close(in_fence_fd);
-        drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
-                       0, 0, &drm->connector_id, 1, &drm->mode);
+        if (drmModeSetCrtc(drm->drm_fd, drm->crtc_id, drm->scanout_fbs[idx],
+                           0, 0, &drm->connector_id, 1, &drm->mode) != 0) {
+            swm_log(SWM_LOG_WARN, "drm", "present fallback drmModeSetCrtc failed: %s",
+                    strerror(errno));
+            return false;
+        }
         release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
         release_scanout_slot(drm, &drm->scanout_active, NULL);
         drm_update_cursor(&drm->base);
@@ -2125,6 +2648,27 @@ static bool drm_present_frame(struct swm_backend *b) {
     s->host_frame_pending = true;
     if (drm->flip_watchdog) {
         wl_event_source_timer_update(drm->flip_watchdog, 500);
+    }
+
+    /* Render & flip any simultaneous active secondary CRTC outputs (shared single VkDevice) */
+    if (drm->extra_out_count > 0 && s->vk) {
+        for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+            struct drm_extra_output *eo = &drm->extra_outs[e];
+            if (!eo->active || eo->page_flip_pending || eo->vk_target_id < 0) continue;
+            uint32_t eidx = eo->back_idx;
+            if (swm_vk_render_drm_target(s->vk, s, eo->vk_target_id, eidx,
+                                         eo->active_workspace, eo->scale)) {
+                int eret = drmModePageFlip(drm->drm_fd, eo->crtc_id, eo->scanout_fbs[eidx],
+                                           DRM_MODE_PAGE_FLIP_EVENT, &eo->flip_ctx);
+                if (eret == 0) {
+                    eo->back_idx = (eidx + 1u) % DRM_FB_COUNT;
+                    eo->page_flip_pending = true;
+                } else if (errno != EBUSY && errno != EAGAIN) {
+                    (void)drmModeSetCrtc(drm->drm_fd, eo->crtc_id, eo->scanout_fbs[eidx],
+                                         0, 0, &eo->connector_id, 1, &eo->mode);
+                }
+            }
+        }
     }
     return true;
 }
@@ -2154,19 +2698,24 @@ static void drm_destroy(struct swm_backend *b) {
     release_scanout_slot(drm, &drm->scanout_pending, &drm->scanout_active);
     release_scanout_slot(drm, &drm->scanout_active, NULL);
 
-    if (drm->drm_ev) wl_event_source_remove(drm->drm_ev);
-    if (drm->base.server) {
-        swm_syncobj_set_drm_fd(drm->base.server, -1);
+    for (int e = 0; e < DRM_MAX_EXTRA_OUTPUTS; e++) {
+        destroy_extra_output(drm, &drm->extra_outs[e]);
     }
+    drm->extra_out_count = 0;
+
+    if (drm->drm_ev) wl_event_source_remove(drm->drm_ev);
     if (drm->drm_fd >= 0) {
         if (drm->hw_cursor_ok) {
             drmModeSetCursor(drm->drm_fd, drm->crtc_id, 0, 0, 0);
         }
         if (drm->saved_crtc && drm->seat_active) {
-            drmModeSetCrtc(drm->drm_fd, drm->saved_crtc->crtc_id,
-                           drm->saved_crtc->buffer_id,
-                           drm->saved_crtc->x, drm->saved_crtc->y,
-                           &drm->connector_id, 1, &drm->saved_crtc->mode);
+            if (drmModeSetCrtc(drm->drm_fd, drm->saved_crtc->crtc_id,
+                               drm->saved_crtc->buffer_id,
+                               drm->saved_crtc->x, drm->saved_crtc->y,
+                               &drm->connector_id, 1, &drm->saved_crtc->mode) != 0) {
+                swm_log(SWM_LOG_WARN, "drm", "destroy: failed to restore saved CRTC: %s",
+                        strerror(errno));
+            }
         }
         if (drm->saved_crtc) drmModeFreeCrtc(drm->saved_crtc);
 
@@ -2195,6 +2744,8 @@ static const struct swm_backend_ops drm_ops = {
     .set_output_power = drm_set_output_power,
     .switch_output = drm_switch_output,
     .get_output_name = drm_get_output_name,
+    .is_atomic_kms = drm_is_atomic_kms,
+    .apply_output_layout = drm_apply_output_layout,
 };
 
 struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int height, int hz) {
@@ -2204,6 +2755,8 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
     drm->base.ops = &drm_ops;
     drm->base.server = s;
     drm->base.is_drm = true;
+    drm->primary_flip_ctx.drm = drm;
+    drm->primary_flip_ctx.extra_idx = -1;
     drm->drm_fd = -1;
     drm->drm_dev_id = -1;
     drm->inotify_fd = -1;
@@ -2277,9 +2830,10 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
 
     if (getenv("WLS_WM_LEGACY_DRM") == NULL &&
         drmSetClientCap(drm->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0) {
+        drm->atomic_capable = true;
         drm->use_atomic = true;
     }
-    refresh_drm_output_heads(drm, true);
+    refresh_drm_output_heads(drm, false);
 
     struct swm_drm_fb_desc fb_descs[DRM_FB_COUNT];
     bool tried_linear = (getenv("WLS_WM_LINEAR_SCANOUT") != NULL);
@@ -2302,10 +2856,11 @@ struct swm_backend *swm_backend_drm_create(struct swm_server *s, int width, int 
         }
     }
     if (!s->vk) {
-        fprintf(stderr, "[drm] failed to initialize headless Vulkan DRM renderer\n");
+        swm_log(SWM_LOG_ERROR, "drm", "failed to initialize headless Vulkan DRM renderer");
         drm_destroy(&drm->base);
         return NULL;
     }
+    swm_vk_set_server(s->vk, s);
 
     /* Update server config refresh rate to actual selected KMS mode */
     if (drm->mode.vrefresh > 0) {

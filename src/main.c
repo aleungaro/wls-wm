@@ -1,11 +1,97 @@
 #include "server.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+/* Pre-saved IPC socket path for async-signal-safe fatal signal cleanup */
+static char g_fatal_ipc_path[108];
+static volatile sig_atomic_t g_in_fatal_signal = 0;
+
+static void write_stderr_literal(const char *msg, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(STDERR_FILENO, msg, len);
+        if (n <= 0) break;
+        msg += n;
+        len -= (size_t)n;
+    }
+}
+
+static void on_fatal_signal(int sig) {
+    if (g_in_fatal_signal) {
+        _exit(128 + sig);
+    }
+    g_in_fatal_signal = 1;
+
+    const char *msg = "[wls-wm] FATAL signal received — cleaning up IPC socket and aborting\n";
+    size_t len = sizeof("[wls-wm] FATAL signal received — cleaning up IPC socket and aborting\n") - 1;
+    switch (sig) {
+    case SIGSEGV:
+        msg = "[wls-wm] FATAL SIGSEGV — cleaning up IPC socket and aborting\n";
+        len = sizeof("[wls-wm] FATAL SIGSEGV — cleaning up IPC socket and aborting\n") - 1;
+        break;
+    case SIGABRT:
+        msg = "[wls-wm] FATAL SIGABRT — cleaning up IPC socket and aborting\n";
+        len = sizeof("[wls-wm] FATAL SIGABRT — cleaning up IPC socket and aborting\n") - 1;
+        break;
+    case SIGBUS:
+        msg = "[wls-wm] FATAL SIGBUS — cleaning up IPC socket and aborting\n";
+        len = sizeof("[wls-wm] FATAL SIGBUS — cleaning up IPC socket and aborting\n") - 1;
+        break;
+    case SIGFPE:
+        msg = "[wls-wm] FATAL SIGFPE — cleaning up IPC socket and aborting\n";
+        len = sizeof("[wls-wm] FATAL SIGFPE — cleaning up IPC socket and aborting\n") - 1;
+        break;
+    default:
+        break;
+    }
+    write_stderr_literal(msg, len);
+    if (g_fatal_ipc_path[0] != '\0') {
+        unlink(g_fatal_ipc_path);
+    }
+
+    struct sigaction sa = { 0 };
+    sa.sa_handler = SIG_DFL;
+    sa.sa_flags = 0;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+
+    raise(sig);
+    _exit(128 + sig);
+}
+
+static void install_fatal_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_fatal_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+}
+
+static bool has_systemd_user_session(void) {
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if (!xdg_rt || xdg_rt[0] == '\0') return false;
+    char path[256];
+    int n = snprintf(path, sizeof(path), "%s/systemd/private", xdg_rt);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
 
 static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg) {
     if (strcmp(act, "focus-workspace") == 0) {
@@ -75,6 +161,16 @@ static bool on_ipc_action(struct swm_server *s, const char *act, const char *arg
         if (!s->backend || !s->backend->ops || !s->backend->ops->switch_output) return false;
         return s->backend->ops->switch_output(s->backend, arg);
     }
+    if (strcmp(act, "focus-output") == 0) {
+        if (s->session_lock_active) return false;
+        swm_execute_action(s, SWM_ACT_FOCUS_OUTPUT, arg ? arg : "next");
+        return true;
+    }
+    if (strcmp(act, "move-to-output") == 0) {
+        if (s->session_lock_active) return false;
+        swm_execute_action(s, SWM_ACT_MOVE_TO_OUTPUT, arg ? arg : "next");
+        return true;
+    }
 
     /* Raw shell 'spawn' is intentionally disallowed over IPC */
     enum swm_action_type type = swm_parse_action_name(act);
@@ -106,9 +202,17 @@ static int on_edge_timer(void *data) {
 
 static int on_signal(int sig, void *data) {
     struct swm_server *s = data;
-    (void)sig;
+    swm_log(SWM_LOG_INFO, "wls-wm", "received signal %d; shutting down cleanly", sig);
     s->running = false;
     wl_display_terminate(s->display);
+    return 0;
+}
+
+static int on_sighup(int sig, void *data) {
+    struct swm_server *s = data;
+    (void)sig;
+    swm_log(SWM_LOG_INFO, "wls-wm", "received SIGHUP; reloading configuration");
+    swm_reload_config_atomic(s);
     return 0;
 }
 
@@ -171,7 +275,10 @@ static void render_and_pace(struct swm_server *s) {
             s->needs_redraw = true;
             if (!s->backend || !s->backend->present_deferred) {
                 s->host_frame_pending = false;
+                s->present_retry_ms = swm_present_backoff_next(s->present_retry_ms);
             }
+        } else {
+            s->present_retry_ms = 0;
         }
         if (s->backend && s->backend->ops->request_frame) {
             s->backend->ops->request_frame(s->backend);
@@ -183,6 +290,9 @@ static void render_and_pace(struct swm_server *s) {
             deliver_frame_done_callbacks(s, now);
             swm_screencopy_flush_pending(s);
         }
+        if (s->vk) {
+            swm_pacing_schedule_release_poll(s, swm_vk_has_pending_releases(s->vk));
+        }
     } else if (s->frame_done_pending) {
         /* Frame-callback-only commit: deliver frame_done without GPU recomposite (GP6) */
         s->frame_done_pending = false;
@@ -193,6 +303,7 @@ static void render_and_pace(struct swm_server *s) {
      * Host VBlank-aligned pacing:
      * - When DRM backend deferred presentation (inactive seat or pending page flip),
      *   do NOT 1 kHz busy-poll; on_page_flip / on_seat_enable will wake us (GP4).
+     * - On non-deferred present failure, apply exponential backoff (2->4->...->100ms).
      * - If animating & host frame callback is pending, let host VBlank wake us cleanly
      *   (plus a generous 32ms fallback only if host minimizes/occludes our nested window).
      * - If holding minimap (next_ms > 16), sleep exact hold duration (0 GPU frames!).
@@ -203,7 +314,10 @@ static void render_and_pace(struct swm_server *s) {
         s->frame_timer_armed = false;
         s->last_frame_ns = 0;
     } else if (s->needs_redraw) {
-        wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
+        int retry_ms = s->host_frame_pending
+            ? 32
+            : (s->present_retry_ms > 0 ? (int)s->present_retry_ms : 1);
+        wl_event_source_timer_update(s->frame_timer, retry_ms);
         s->frame_timer_armed = true;
     } else if (animating) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : next_ms);
@@ -226,11 +340,24 @@ static int on_frame_timer(void *data) {
     return 0;
 }
 
+static int on_release_timer(void *data) {
+    struct swm_server *s = data;
+    s->release_timer_armed = false;
+    if (!s || !s->running || !s->vk) return 0;
+    swm_vk_poll_releases(s->vk);
+    swm_vk_reclaim_idle_memory(s->vk, swm_now_ns());
+    if (swm_vk_has_pending_releases(s->vk)) {
+        swm_pacing_schedule_release_poll(s, true);
+    }
+    return 0;
+}
+
 void swm_on_host_frame_done(struct swm_server *s) {
     if (!s || !s->running) return;
     s->host_frame_pending = false;
     if (s->vk) {
         swm_vk_poll_releases(s->vk);
+        swm_pacing_schedule_release_poll(s, swm_vk_has_pending_releases(s->vk));
     }
     bool anim_pending = s->animating ||
                         s->layout.cam_y.active || s->layout.overview_zoom.active ||
@@ -252,16 +379,30 @@ void swm_schedule_frame_done_only(struct swm_server *s) {
 void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     if (!cmd || cmd[0] == '\0') return;
     pid_t pid = fork();
+    if (pid < 0) {
+        swm_log(SWM_LOG_ERROR, "wls-wm", "fork() failed for '%s': %s", cmd, strerror(errno));
+        return;
+    }
     if (pid != 0) {
         return;
     }
-    /* Detach child into its own session, unblock signals (SS1), restore defaults */
+    /* Detach child into its own session, detach stdin, unblock & reset signals (SS1) */
     setsid();
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
+    }
     sigset_t mask;
     sigemptyset(&mask);
     sigprocmask(SIG_SETMASK, &mask, NULL);
     signal(SIGPIPE, SIG_DFL);
     signal(SIGCHLD, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGSEGV, SIG_DFL);
+    signal(SIGABRT, SIG_DFL);
+    signal(SIGBUS, SIG_DFL);
+    signal(SIGFPE, SIG_DFL);
 
     if (s->socket_name) {
         setenv("WAYLAND_DISPLAY", s->socket_name, 1);
@@ -280,16 +421,72 @@ static void print_usage(void) {
     printf("Usage: wls-wm [options] [WIDTH HEIGHT]\n"
            "Options:\n"
            "  -c, --config <path>   Load configuration from <path>\n"
+           "      --check-config    Validate configuration and exit (0 = ok, 1 = error)\n"
+           "      --log <path>      Append structured logs to <path>\n"
            "      --drm             Force bare-metal DRM/KMS backend\n"
            "      --nested          Force nested Wayland window backend\n"
            "  -h, --help            Show this help message and exit\n"
            "  -v, --version         Print version and exit\n");
 }
 
+static int run_check_config(const char *config_path) {
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+
+    char resolved[560];
+    const char *target = NULL;
+    bool explicit_path = false;
+    if (config_path && config_path[0] != '\0') {
+        target = config_path;
+        explicit_path = true;
+    } else {
+        const char *env_cfg = getenv("WLS_WM_CONFIG");
+        if (!env_cfg || env_cfg[0] == '\0') env_cfg = getenv("SCROLLWM_CONFIG");
+        if (env_cfg && env_cfg[0] != '\0') {
+            target = env_cfg;
+            explicit_path = true;
+        } else if (swm_config_resolve_default_path(resolved, sizeof(resolved)) &&
+                   access(resolved, F_OK) == 0) {
+            target = resolved;
+        }
+    }
+
+    if (target) {
+        if (!swm_config_load_file(&cfg, target)) {
+            fprintf(stderr, "wls-wm: config check failed for '%s'\n", target);
+            swm_config_free(&cfg);
+            return 1;
+        }
+    } else if (explicit_path) {
+        fprintf(stderr, "wls-wm: config file not found\n");
+        swm_config_free(&cfg);
+        return 1;
+    }
+
+    if (!swm_config_validate_xkb(&cfg)) {
+        fprintf(stderr, "wls-wm: config check failed: invalid XKB config (layout='%s' variant='%s' options='%s')\n",
+                cfg.xkb_layout ? cfg.xkb_layout : "",
+                cfg.xkb_variant ? cfg.xkb_variant : "",
+                cfg.xkb_options ? cfg.xkb_options : "");
+        swm_config_free(&cfg);
+        return 1;
+    }
+
+    if (target) {
+        printf("wls-wm: config OK (%s)\n", target);
+    } else {
+        printf("wls-wm: config OK (built-in defaults)\n");
+    }
+    swm_config_free(&cfg);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int cli_w = 0;
     int cli_h = 0;
     const char *config_path = NULL;
+    const char *log_path = NULL;
+    bool check_config = false;
     int cli_backend = -1; /* -1 = config/auto, 0 = nested, 1 = drm */
 
     for (int i = 1; i < argc; i++) {
@@ -299,8 +496,20 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
             printf("wls-wm " SWM_VERSION "\n");
             return 0;
-        } else if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--check-config") == 0) {
+            check_config = true;
+        } else if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "wls-wm: %s requires a path argument\n", argv[i]);
+                return 1;
+            }
             config_path = argv[++i];
+        } else if (strcmp(argv[i], "--log") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "wls-wm: --log requires a path argument\n");
+                return 1;
+            }
+            log_path = argv[++i];
         } else if (strcmp(argv[i], "--drm") == 0) {
             cli_backend = 1;
         } else if (strcmp(argv[i], "--nested") == 0) {
@@ -309,16 +518,42 @@ int main(int argc, char **argv) {
             cli_w = atoi(argv[i]);
             cli_h = atoi(argv[i + 1]);
             i++;
+        } else {
+            fprintf(stderr, "wls-wm: unknown argument '%s' (use --help)\n", argv[i]);
+            return 1;
         }
+    }
+
+    swm_log_init(NULL, log_path);
+
+    if (check_config) {
+        int rc = run_check_config(config_path);
+        swm_log_finish();
+        return rc;
     }
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN); /* Auto-reap spawned child processes (no zombies) */
+    install_fatal_signal_handlers();
+
+    int exit_code = 1;
+    bool layout_init = false;
+    bool wl_core_init = false;
+    bool dmabuf_init = false;
+    bool ipc_init = false;
+    bool systemd_started = false;
+    struct wl_event_source *sigint = NULL;
+    struct wl_event_source *sigterm = NULL;
+    struct wl_event_source *sighup = NULL;
 
     struct swm_server server;
     memset(&server, 0, sizeof(server));
     server.running = true;
     server.overlay_dirty = true;
+    server.start_time_ns = swm_now_ns();
+    server.xkb_keymap_fd = -1;
+    server.drm_syncobj_fd = -1;
+    server.dmabuf_fmt_fd = -1;
 
     swm_config_load_auto(&server.config, config_path);
 
@@ -343,31 +578,42 @@ int main(int argc, char **argv) {
 
     server.display = wl_display_create();
     if (!server.display) {
-        fprintf(stderr, "[wls-wm] failed to create wl_display\n");
-        return 1;
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to create wl_display");
+        goto cleanup;
     }
     server.loop = wl_display_get_event_loop(server.display);
 
     swm_layout_init(&server.layout, (double)width / scale, (double)height / scale, scale);
+    layout_init = true;
     swm_layout_apply_config(&server.layout, &server.config);
 
-    if (!swm_wl_core_init(&server) ||
-        !swm_data_device_init(&server) ||
+    if (!swm_wl_core_init(&server)) {
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to initialize Wayland core globals");
+        goto cleanup;
+    }
+    wl_core_init = true;
+
+    if (!swm_data_device_init(&server) ||
         !swm_xdg_shell_init(&server) ||
         !swm_layer_shell_init(&server) ||
         !swm_protocols_ext_init(&server) ||
         !swm_text_input_init(&server) ||
-        !swm_dmabuf_init(&server) ||
-        !swm_syncobj_init(&server) ||
+        !swm_dmabuf_init(&server)) {
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to initialize Wayland protocol globals");
+        goto cleanup;
+    }
+    dmabuf_init = true;
+
+    if (!swm_syncobj_init(&server) ||
         !swm_output_mgmt_init(&server)) {
-        fprintf(stderr, "[wls-wm] failed to initialize Wayland globals\n");
-        return 1;
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to initialize syncobj/output_mgmt globals");
+        goto cleanup;
     }
 
     if (use_drm) {
         server.backend = swm_backend_drm_create(&server, width, height, server.config.output_hz);
         if (!server.backend) {
-            return 1;
+            goto cleanup;
         }
         if (server.backend->ops->get_size) {
             server.backend->ops->get_size(server.backend, &width, &height);
@@ -376,7 +622,7 @@ int main(int argc, char **argv) {
     } else {
         server.backend = swm_backend_nested_create(&server, width, height);
         if (!server.backend) {
-            return 1;
+            goto cleanup;
         }
         /* Host compositor (e.g. niri) may have configured a different window size during startup */
         if (server.backend->ops->get_size) {
@@ -389,20 +635,22 @@ int main(int argc, char **argv) {
             server.backend->ops->get_wl_surface(server.backend),
             (uint32_t)width, (uint32_t)height);
         if (!server.vk) {
-            fprintf(stderr, "[wls-wm] failed to initialize Vulkan renderer\n");
-            server.backend->ops->destroy(server.backend);
-            return 1;
+            swm_log(SWM_LOG_ERROR, "wls-wm", "failed to initialize Vulkan renderer");
+            goto cleanup;
         }
+        swm_vk_set_server(server.vk, &server);
     }
 
     server.socket_name = wl_display_add_socket_auto(server.display);
     if (!server.socket_name) {
-        fprintf(stderr, "[wls-wm] failed to bind Wayland socket\n");
-        return 1;
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to bind Wayland socket");
+        goto cleanup;
     }
 
     if (swm_ipc_init(&server, NULL, on_ipc_action)) {
+        ipc_init = true;
         setenv("WLS_WM_SOCKET", server.ipc_socket_path, 1);
+        snprintf(g_fatal_ipc_path, sizeof(g_fatal_ipc_path), "%s", server.ipc_socket_path);
     }
 
     /* Export session environment to D-Bus / systemd user activation (0 new libs) */
@@ -415,19 +663,35 @@ int main(int argc, char **argv) {
         setenv("XDG_SESSION_TYPE", "wayland", 1);
     }
     swm_spawn_cmd(&server,
+                  "command -v dbus-update-activation-environment >/dev/null 2>&1 && "
                   "dbus-update-activation-environment --systemd "
                   "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1");
 
+    if (has_systemd_user_session()) {
+        systemd_started = true;
+        swm_spawn_cmd(&server,
+                      "command -v systemctl >/dev/null 2>&1 && "
+                      "systemctl --user import-environment "
+                      "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1 && "
+                      "systemctl --user start --no-block graphical-session.target >/dev/null 2>&1");
+    }
+
     /* Launch configured startup programs (e.g. wls-topbar) once sockets are ready */
     for (int i = 0; i < server.config.autostart_count; i++) {
-        fprintf(stderr, "[wls-wm] autostart: %s\n", server.config.autostart[i]);
+        swm_log(SWM_LOG_DEBUG, "wls-wm", "autostart: %s", server.config.autostart[i]);
         swm_spawn_cmd(&server, server.config.autostart[i]);
     }
 
-    struct wl_event_source *sigint = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, &server);
-    struct wl_event_source *sigterm = wl_event_loop_add_signal(server.loop, SIGTERM, on_signal, &server);
+    sigint = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, &server);
+    sigterm = wl_event_loop_add_signal(server.loop, SIGTERM, on_signal, &server);
+    sighup = wl_event_loop_add_signal(server.loop, SIGHUP, on_sighup, &server);
     server.frame_timer = wl_event_loop_add_timer(server.loop, on_frame_timer, &server);
+    server.release_timer = wl_event_loop_add_timer(server.loop, on_release_timer, &server);
     server.edge_timer = wl_event_loop_add_timer(server.loop, on_edge_timer, &server);
+    if (!sigint || !sigterm || !sighup || !server.frame_timer || !server.release_timer || !server.edge_timer) {
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to register event loop sources");
+        goto cleanup;
+    }
 
     char mod_str[48] = { 0 };
     if (server.config.mod_mask & SWM_MOD_SUPER) strcat(mod_str, "Super+");
@@ -437,8 +701,8 @@ int main(int argc, char **argv) {
     size_t ml = strlen(mod_str);
     if (ml > 0) mod_str[ml - 1] = '\0';
 
-    fprintf(stderr,
-            "[wls-wm] running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)\n",
+    swm_log(SWM_LOG_INFO, "wls-wm",
+            "running on WAYLAND_DISPLAY=%s (Vulkan %s %dx%d@%dHz, mod=%s, ipc=%s, config=%s)",
             server.socket_name,
             use_drm ? "DRM/KMS" : "nested",
             width, height, server.config.output_hz,
@@ -448,24 +712,54 @@ int main(int argc, char **argv) {
 
     swm_schedule_redraw(&server);
     wl_display_run(server.display);
+    exit_code = server.fatal_exit_code;
 
-    swm_ipc_finish(&server);
-    wl_event_source_remove(server.edge_timer);
-    wl_event_source_remove(server.frame_timer);
-    wl_event_source_remove(sigint);
-    wl_event_source_remove(sigterm);
+cleanup:
+    if (systemd_started) {
+        swm_spawn_cmd(&server,
+                      "command -v systemctl >/dev/null 2>&1 && { "
+                      "systemctl --user stop --no-block graphical-session.target >/dev/null 2>&1; "
+                      "systemctl --user unset-environment WAYLAND_DISPLAY WLS_WM_SOCKET >/dev/null 2>&1; "
+                      "}");
+    }
+    g_fatal_ipc_path[0] = '\0';
+    if (ipc_init) {
+        swm_ipc_finish(&server);
+    }
+
+    if (server.edge_timer) wl_event_source_remove(server.edge_timer);
+    if (server.release_timer) wl_event_source_remove(server.release_timer);
+    if (server.frame_timer) wl_event_source_remove(server.frame_timer);
+    if (sigint) wl_event_source_remove(sigint);
+    if (sigterm) wl_event_source_remove(sigterm);
+    if (sighup) wl_event_source_remove(sighup);
 
     /* Destroy client resources while VkDevice and DRM backend are still alive so
      * surface/dmabuf/syncobj destructors never dereference freed Vulkan/DRM state. */
-    wl_display_destroy_clients(server.display);
-    swm_vk_destroy(server.vk);
-    server.vk = NULL;
-    server.backend->ops->destroy(server.backend);
-    server.backend = NULL;
-    swm_dmabuf_finish(&server);
-    swm_wl_core_finish(&server);
-    swm_layout_finish(&server.layout);
+    if (server.display) {
+        wl_display_destroy_clients(server.display);
+    }
+    if (server.vk) {
+        swm_vk_destroy(server.vk);
+        server.vk = NULL;
+    }
+    if (server.backend) {
+        server.backend->ops->destroy(server.backend);
+        server.backend = NULL;
+    }
+    if (dmabuf_init) {
+        swm_dmabuf_finish(&server);
+    }
+    if (wl_core_init) {
+        swm_wl_core_finish(&server);
+    }
+    if (layout_init) {
+        swm_layout_finish(&server.layout);
+    }
     swm_config_free(&server.config);
-    wl_display_destroy(server.display);
-    return 0;
+    if (server.display) {
+        wl_display_destroy(server.display);
+    }
+    swm_log_finish();
+    return exit_code;
 }

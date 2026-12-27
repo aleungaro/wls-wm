@@ -739,8 +739,37 @@ int main(void) {
     zwlr_output_configuration_head_v1_destroy(och_locked);
     zwlr_output_configuration_v1_destroy(oc_locked);
 
-    /* 8. Shared actions & edge detection sanity */
+    /* 8. Wave 2: multi-CRTC output_mgmt (2 enabled heads) + focus-output / move-to-output */
+    s.output_head_count = 2;
+    snprintf(s.output_heads[1].name, sizeof(s.output_heads[1].name), "DP-1");
+    snprintf(s.output_heads[1].description, sizeof(s.output_heads[1].description), "Mock DP-1");
+    snprintf(s.output_heads[1].make, sizeof(s.output_heads[1].make), "Test");
+    snprintf(s.output_heads[1].model, sizeof(s.output_heads[1].model), "DP-1");
+    s.output_heads[1].enabled = true;
+    s.output_heads[1].active_workspace = 1;
+    s.output_heads[1].scale = 1.0;
+    s.output_heads[1].x = 1280;
+    s.output_heads[1].y = 0;
+    s.output_heads[1].mode_count = 1;
+    s.output_heads[1].current_mode_idx = 0;
+    s.output_heads[1].modes[0] = (struct swm_output_head_mode){ 1920, 1080, 60000, true };
+    swm_output_mgmt_notify_all(&s);
+    pump(&s, &c, 6);
+
+    s.active_output_idx = 0;
+    s.output_heads[0].focused = true;
+    s.output_heads[0].active_workspace = 0;
+    swm_execute_action(&s, SWM_ACT_FOCUS_OUTPUT, "next");
+    assert(s.active_output_idx == 1);
+    assert(s.output_heads[1].focused && !s.output_heads[0].focused);
+    assert(s.layout.active_ws && s.layout.active_ws->index == 1);
+    swm_execute_action(&s, SWM_ACT_FOCUS_OUTPUT, "prev");
+    assert(s.active_output_idx == 0);
+    assert(s.layout.active_ws && s.layout.active_ws->index == 0);
+
+    /* 9. Shared actions & edge detection sanity */
     assert(swm_parse_action_name("toggle-overview") == SWM_ACT_TOGGLE_OVERVIEW);
+    assert(swm_parse_action_name("scratchpad-next") == SWM_ACT_SCRATCHPAD_NEXT);
     assert(swm_parse_action_name("spawn") == SWM_ACT_NONE);
     assert(swm_detect_edge_zone(&s.layout, 2.0, 2.0) == SWM_EDGE_TOP_LEFT);
 

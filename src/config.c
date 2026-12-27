@@ -29,6 +29,8 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   center_mode    = on-overflow | always | never\n"
     "#   widths         = 33%, 50%, 66%, 100%  (supports % and px, e.g. 960px)\n"
     "#   edge_dwell_ms  = 220                  (Enlightenment hot-edge dwell delay)\n"
+    "#   gap            = 12                   (logical gap between columns/windows: 0..64)\n"
+    "#   corner_radius  = 10                   (window corner radius in logical px: 0..32)\n"
     "#   natural_scroll = false                (libinput touchpad/wheel natural scrolling)\n"
     "#   tap_to_click   = true                 (libinput touchpad tap-to-click)\n"
     "#   accel_speed    = 0.0                  (libinput pointer speed: -1.0..1.0)\n"
@@ -38,11 +40,11 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "#   repeat_rate         = 35              (key repeat rate in Hz: 1..200)\n"
     "#   repeat_delay        = 250             (key repeat delay in ms: 50..2000)\n"
     "#   focus_follows_mouse = false           (focus hovered window without clicking)\n"
-    "#   background_color    = #111318         (canvas clear color in #RRGGBB)\n"
-    "#   focus_ring_color    = #66B3FF         (active window ring color in #RRGGBB)\n"
+    "#   background_color    = #14171E         (canvas clear color in #RRGGBB)\n"
+    "#   focus_ring_color    = #7FC8FF         (active window ring color in #RRGGBB)\n"
     "#\n"
     "# Startup commands (executed once on launch with WAYLAND_DISPLAY & WLS_WM_SOCKET):\n"
-    "#   exec = wls-topbar\n"
+    "#   exec = sh -c 'command -v wls-topbar >/dev/null && exec wls-topbar'\n"
     "#\n"
     "# Enlightenment Remember window rules:\n"
     "#   rule = app_id:mpv, floating=true, sticky=true, width=640px, height=360px\n"
@@ -82,12 +84,16 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "edge = top-left, toggle-overview\n"
     "\n"
     "# Startup applications\n"
-    "# exec = wls-topbar\n"
+    "exec = sh -c 'command -v wls-topbar >/dev/null && exec wls-topbar'\n"
     "\n"
     "# Keybindings\n"
     "bind = Mod+Return,         spawn wls-term\n"
-    "bind = Mod+b,              spawn gtk-launch $(xdg-settings get default-web-browser)\n"
+    "bind = Mod+d,              spawn sh -c 'for l in fuzzel wmenu-run rofi; do if command -v \"$l\" >/dev/null; then [ \"$l\" = rofi ] && exec rofi -show drun || exec \"$l\"; fi; done'\n"
+    "bind = Mod+b,              spawn sh -c 'b=$(xdg-settings get default-web-browser 2>/dev/null); if command -v gtk-launch >/dev/null && [ -n \"$b\" ]; then exec gtk-launch \"$b\"; else exec xdg-open https://; fi'\n"
     "bind = Mod+Tab,            toggle-overview\n"
+    "bind = Mod+grave,          focus-previous\n"
+    "bind = Mod+u,              toggle-scratchpad\n"
+    "bind = Mod+p,              switch-output\n"
     "bind = Mod+h,              focus-left\n"
     "bind = Mod+Left,           focus-left\n"
     "bind = Mod+l,              focus-right\n"
@@ -118,10 +124,16 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "bind = Mod+Shift+e,        quit\n"
     "\n"
     "# Direct workspace / column binds (0-based index):\n"
-    "# bind = Mod+1,              focus-workspace 0\n"
-    "# bind = Mod+2,              focus-workspace 1\n"
-    "# bind = Mod+Shift+1,        move-to-workspace 0\n"
-    "# bind = Mod+Shift+2,        move-to-workspace 1\n"
+    "bind = Mod+1,              focus-workspace 0\n"
+    "bind = Mod+2,              focus-workspace 1\n"
+    "bind = Mod+3,              focus-workspace 2\n"
+    "bind = Mod+4,              focus-workspace 3\n"
+    "bind = Mod+5,              focus-workspace 4\n"
+    "bind = Mod+Shift+1,        move-to-workspace 0\n"
+    "bind = Mod+Shift+2,        move-to-workspace 1\n"
+    "bind = Mod+Shift+3,        move-to-workspace 2\n"
+    "bind = Mod+Shift+4,        move-to-workspace 3\n"
+    "bind = Mod+Shift+5,        move-to-workspace 4\n"
     "# bind = Mod+Alt+1,          focus-column 0\n"
     "\n"
     "# Media & brightness keys (SIGUSR1 refreshes wls-topbar instantly):\n"
@@ -225,6 +237,8 @@ void swm_config_free(struct swm_config *cfg) {
     cfg->xkb_variant = NULL;
     free(cfg->xkb_options);
     cfg->xkb_options = NULL;
+    free(cfg->theme_path);
+    cfg->theme_path = NULL;
     free(cfg->path);
     cfg->path = NULL;
 }
@@ -253,8 +267,11 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     cfg->tap_to_click = true;
     cfg->accel_speed = 0.0;
     cfg->focus_follows_mouse = false;
-    cfg->background_color = 0x111318u;
-    cfg->focus_ring_color = 0x66B3FFu;
+    cfg->background_color = 0x14171Eu;
+    cfg->focus_ring_color = 0x7FC8FFu;
+    cfg->fg_color = 0xDCE3F0u;
+    cfg->muted_color = 0x7A8599u;
+    cfg->border_color = 0x2C3444u;
     cfg->repeat_rate = 35;
     cfg->repeat_delay = 250;
     cfg->output_w = 1280;
@@ -271,8 +288,14 @@ void swm_config_init_defaults(struct swm_config *cfg) {
 
     uint32_t m = SWM_MOD_DEFAULT;
     add_bind(cfg, m,                 XKB_KEY_Return,       SWM_ACT_SPAWN,           "wls-term");
-    add_bind(cfg, m,                 XKB_KEY_b,            SWM_ACT_SPAWN,           "gtk-launch $(xdg-settings get default-web-browser)");
+    add_bind(cfg, m,                 XKB_KEY_d,            SWM_ACT_SPAWN,
+             "sh -c 'for l in fuzzel wmenu-run rofi; do if command -v \"$l\" >/dev/null; then [ \"$l\" = rofi ] && exec rofi -show drun || exec \"$l\"; fi; done'");
+    add_bind(cfg, m,                 XKB_KEY_b,            SWM_ACT_SPAWN,
+             "sh -c 'b=$(xdg-settings get default-web-browser 2>/dev/null); if command -v gtk-launch >/dev/null && [ -n \"$b\" ]; then exec gtk-launch \"$b\"; else exec xdg-open https://; fi'");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
+    add_bind(cfg, m,                 XKB_KEY_grave,        SWM_ACT_FOCUS_PREVIOUS,  NULL);
+    add_bind(cfg, m,                 XKB_KEY_u,            SWM_ACT_TOGGLE_SCRATCHPAD, NULL);
+    add_bind(cfg, m,                 XKB_KEY_p,            SWM_ACT_SWITCH_OUTPUT,   NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
     add_bind(cfg, m,                 XKB_KEY_Left,         SWM_ACT_FOCUS_LEFT,      NULL);
     add_bind(cfg, m,                 XKB_KEY_l,            SWM_ACT_FOCUS_RIGHT,     NULL);
@@ -301,6 +324,16 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_question,     SWM_ACT_SHOW_HOTKEYS,    NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_r,            SWM_ACT_RELOAD_CONFIG,   NULL);
     add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_e,            SWM_ACT_QUIT,            NULL);
+    add_bind(cfg, m,                 XKB_KEY_1,            SWM_ACT_FOCUS_WORKSPACE, "0");
+    add_bind(cfg, m,                 XKB_KEY_2,            SWM_ACT_FOCUS_WORKSPACE, "1");
+    add_bind(cfg, m,                 XKB_KEY_3,            SWM_ACT_FOCUS_WORKSPACE, "2");
+    add_bind(cfg, m,                 XKB_KEY_4,            SWM_ACT_FOCUS_WORKSPACE, "3");
+    add_bind(cfg, m,                 XKB_KEY_5,            SWM_ACT_FOCUS_WORKSPACE, "4");
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_1,            SWM_ACT_MOVE_TO_WORKSPACE, "0");
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_2,            SWM_ACT_MOVE_TO_WORKSPACE, "1");
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_3,            SWM_ACT_MOVE_TO_WORKSPACE, "2");
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_4,            SWM_ACT_MOVE_TO_WORKSPACE, "3");
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_5,            SWM_ACT_MOVE_TO_WORKSPACE, "4");
     add_bind(cfg, 0,                 XKB_KEY_XF86AudioRaiseVolume,  SWM_ACT_SPAWN,
              "wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar");
     add_bind(cfg, 0,                 XKB_KEY_XF86AudioLowerVolume,  SWM_ACT_SPAWN,
@@ -356,11 +389,11 @@ static bool parse_resolution(const char *val, int *out_w, int *out_h, int *out_h
 }
 
 static bool parse_bool(const char *val, bool *out) {
-    if (streq_ci(val, "true") || streq_ci(val, "yes") || strcmp(val, "1") == 0) {
+    if (streq_ci(val, "true") || streq_ci(val, "on") || streq_ci(val, "yes") || strcmp(val, "1") == 0) {
         *out = true;
         return true;
     }
-    if (streq_ci(val, "false") || streq_ci(val, "no") || strcmp(val, "0") == 0) {
+    if (streq_ci(val, "false") || streq_ci(val, "off") || streq_ci(val, "no") || strcmp(val, "0") == 0) {
         *out = false;
         return true;
     }
@@ -368,7 +401,9 @@ static bool parse_bool(const char *val, bool *out) {
 }
 
 static bool parse_hex_color(const char *val, uint32_t *out) {
-    if (!val || val[0] != '#' || strlen(val) != 7) return false;
+    if (!val || val[0] != '#') return false;
+    size_t len = strlen(val);
+    if (len != 7 && len != 9) return false;
     uint32_t rgb = 0;
     for (int i = 1; i < 7; i++) {
         unsigned char c = (unsigned char)val[i];
@@ -379,7 +414,127 @@ static bool parse_hex_color(const char *val, uint32_t *out) {
         else return false;
         rgb = (rgb << 4) | nib;
     }
+    if (len == 9) {
+        /* Validate trailing alpha hex digits when shared #RRGGBBAA token is used */
+        for (int i = 7; i < 9; i++) {
+            unsigned char c = (unsigned char)val[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                return false;
+            }
+        }
+    }
     *out = rgb;
+    return true;
+}
+
+static bool expand_tilde_path(const char *in, char *out, size_t cap) {
+    if (!in || !out || cap == 0 || in[0] == '\0') return false;
+    if (in[0] == '~' && (in[1] == '/' || in[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') return false;
+        int n = snprintf(out, cap, "%s%s", home, in + 1);
+        return n > 0 && (size_t)n < cap;
+    }
+    int n = snprintf(out, cap, "%s", in);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool load_theme_file(struct swm_config *cfg, const char *raw_path) {
+    char path[560];
+    if (!expand_tilde_path(raw_path, path, sizeof(path))) {
+        swm_log(SWM_LOG_ERROR, "config", "invalid theme path '%s'", raw_path ? raw_path : "");
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) {
+        swm_log(SWM_LOG_ERROR, "config", "failed to open theme '%s': %s", path, strerror(errno));
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+        swm_log(SWM_LOG_ERROR, "config", "invalid theme file '%s' (must be regular file <= 64KiB)", path);
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return false;
+    }
+
+    char line[512];
+    int lineno = 0;
+    size_t total_read = 0;
+    bool ok = true;
+    while (fgets(line, sizeof(line), f)) {
+        lineno++;
+        size_t rlen = strlen(line);
+        total_read += rlen;
+        if (rlen == sizeof(line) - 1 && line[rlen - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {
+                total_read++;
+                if (total_read > 65536u) break;
+            }
+        }
+        if (total_read > 65536u) {
+            swm_log(SWM_LOG_ERROR, "config", "theme file '%s' exceeds 64KiB read cap", path);
+            ok = false;
+            break;
+        }
+        char *s = trim(line);
+        if (*s == '\0' || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        if (!eq) {
+            swm_log(SWM_LOG_ERROR, "config", "theme %s:%d: expected 'key = #RRGGBB'", path, lineno);
+            ok = false;
+            break;
+        }
+        *eq = '\0';
+        char *key = trim(s);
+        char *val = trim(eq + 1);
+        for (char *p = val; *p; p++) {
+            if (*p == '#' && p > val && isspace((unsigned char)p[-1])) {
+                *p = '\0';
+                val = trim(val);
+                break;
+            }
+        }
+        if (streq_ci(key, "theme")) {
+            swm_log(SWM_LOG_ERROR, "config", "theme %s:%d: nested theme includes are disallowed (depth=1)",
+                    path, lineno);
+            ok = false;
+            break;
+        }
+
+        uint32_t col = 0;
+        if (streq_ci(key, "bg")) {
+            if (!parse_hex_color(val, &col)) { ok = false; break; }
+            cfg->background_color = col;
+        } else if (streq_ci(key, "fg")) {
+            if (!parse_hex_color(val, &col)) { ok = false; break; }
+            cfg->fg_color = col;
+        } else if (streq_ci(key, "accent")) {
+            if (!parse_hex_color(val, &col)) { ok = false; break; }
+            cfg->focus_ring_color = col;
+        } else if (streq_ci(key, "muted")) {
+            if (!parse_hex_color(val, &col)) { ok = false; break; }
+            cfg->muted_color = col;
+        } else if (streq_ci(key, "border")) {
+            if (!parse_hex_color(val, &col)) { ok = false; break; }
+            cfg->border_color = col;
+        } else {
+            swm_log(SWM_LOG_WARN, "config", "theme %s:%d: ignoring unknown token '%s'", path, lineno, key);
+        }
+    }
+    fclose(f);
+    if (!ok) {
+        swm_log(SWM_LOG_ERROR, "config", "theme %s:%d: invalid theme entry", path, lineno);
+        return false;
+    }
+    free(cfg->theme_path);
+    cfg->theme_path = strdup(path);
     return true;
 }
 
@@ -574,6 +729,10 @@ enum swm_action_type swm_parse_action_name(const char *name) {
     if (streq_ci(name, "toggle-floating"))     return SWM_ACT_TOGGLE_FLOATING;
     if (streq_ci(name, "toggle-sticky"))       return SWM_ACT_TOGGLE_STICKY;
     if (streq_ci(name, "toggle-scratchpad"))   return SWM_ACT_TOGGLE_SCRATCHPAD;
+    if (streq_ci(name, "scratchpad-add") ||
+        streq_ci(name, "scratchpad-send"))     return SWM_ACT_SCRATCHPAD_ADD;
+    if (streq_ci(name, "scratchpad-next"))     return SWM_ACT_SCRATCHPAD_NEXT;
+    if (streq_ci(name, "unscratchpad"))        return SWM_ACT_UNSCRATCHPAD;
     if (streq_ci(name, "toggle-overview"))     return SWM_ACT_TOGGLE_OVERVIEW;
     if (streq_ci(name, "focus-previous"))      return SWM_ACT_FOCUS_PREVIOUS;
     if (streq_ci(name, "switch-kb-layout"))    return SWM_ACT_SWITCH_KB_LAYOUT;
@@ -647,6 +806,26 @@ static bool parse_action(char *act_str, enum swm_action_type *out_act, const cha
         *out_act = SWM_ACT_SWITCH_OUTPUT;
         *out_arg = arg;
         return true;
+    } else if (streq_ci(s, "focus-output")) {
+        if (arg) {
+            if (strlen(arg) >= 32) return false;
+            for (const char *p = arg; *p; p++) {
+                if (isspace((unsigned char)*p)) return false;
+            }
+        }
+        *out_act = SWM_ACT_FOCUS_OUTPUT;
+        *out_arg = arg ? arg : "next";
+        return true;
+    } else if (streq_ci(s, "move-to-output")) {
+        if (arg) {
+            if (strlen(arg) >= 32) return false;
+            for (const char *p = arg; *p; p++) {
+                if (isspace((unsigned char)*p)) return false;
+            }
+        }
+        *out_act = SWM_ACT_MOVE_TO_OUTPUT;
+        *out_arg = arg ? arg : "next";
+        return true;
     }
     enum swm_action_type act = swm_parse_action_name(s);
     if (act != SWM_ACT_NONE) {
@@ -662,7 +841,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         return false;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (1024 * 1024)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (1024 * 1024)) {
         close(fd);
         return false;
     }
@@ -683,8 +862,11 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.tap_to_click = true;
     next.accel_speed = 0.0;
     next.focus_follows_mouse = false;
-    next.background_color = 0x111318u;
-    next.focus_ring_color = 0x66B3FFu;
+    next.background_color = 0x14171Eu;
+    next.focus_ring_color = 0x7FC8FFu;
+    next.fg_color = 0xDCE3F0u;
+    next.muted_color = 0x7A8599u;
+    next.border_color = 0x2C3444u;
     next.repeat_rate = 35;
     next.repeat_delay = 250;
     next.output_w = 1280;
@@ -700,16 +882,34 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
 
     char line[1024];
     int lineno = 0;
+    size_t total_read = 0;
     bool ok = true;
 
     while (fgets(line, sizeof(line), f)) {
         lineno++;
+        size_t raw_len = strlen(line);
+        total_read += raw_len;
+        if (raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n') {
+            swm_log(SWM_LOG_WARN, "config",
+                    "%s:%d: line exceeds %zu bytes (truncated); discarding remainder",
+                    path, lineno, sizeof(line) - 1);
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {
+                total_read++;
+                if (total_read > (1024u * 1024u)) break;
+            }
+        }
+        if (total_read > (1024u * 1024u)) {
+            swm_log(SWM_LOG_ERROR, "config", "%s: config file exceeds 1MiB read cap", path);
+            ok = false;
+            break;
+        }
         char *s = trim(line);
         if (*s == '\0' || *s == '#') continue;
 
         char *eq = strchr(s, '=');
         if (!eq) {
-            fprintf(stderr, "[config] %s:%d: expected 'key = value'\n", path, lineno);
+            swm_log(SWM_LOG_ERROR, "config", "%s:%d: expected 'key = value'", path, lineno);
             ok = false;
             break;
         }
@@ -733,7 +933,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             else if (streq_ci(val, "nested")) next.backend_pref = SWM_BACKEND_NESTED;
             else if (streq_ci(val, "drm"))    next.backend_pref = SWM_BACKEND_DRM;
             else {
-                fprintf(stderr, "[config] %s:%d: invalid backend '%s' (use auto, nested, or drm)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid backend '%s' (use auto, nested, or drm)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -743,31 +943,31 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             next.output_name = (streq_ci(val, "auto") || *val == '\0') ? NULL : strdup(val);
         } else if (streq_ci(key, "vrr")) {
             if (streq_ci(val, "auto"))     next.vrr_mode = SWM_VRR_AUTO;
-            else if (streq_ci(val, "on") || streq_ci(val, "true") || strcmp(val, "1") == 0)
+            else if (streq_ci(val, "on") || streq_ci(val, "true") || streq_ci(val, "yes") || strcmp(val, "1") == 0)
                                            next.vrr_mode = SWM_VRR_ON;
-            else if (streq_ci(val, "off") || streq_ci(val, "false") || strcmp(val, "0") == 0)
+            else if (streq_ci(val, "off") || streq_ci(val, "false") || streq_ci(val, "no") || strcmp(val, "0") == 0)
                                            next.vrr_mode = SWM_VRR_OFF;
             else {
-                fprintf(stderr, "[config] %s:%d: invalid vrr '%s' (use auto, on, or off)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid vrr '%s' (use auto, on, or off)",
                         path, lineno, val);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "direct_scanout")) {
             if (!parse_bool(val, &next.direct_scanout)) {
-                fprintf(stderr, "[config] %s:%d: invalid direct_scanout '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid direct_scanout '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "natural_scroll")) {
             if (!parse_bool(val, &next.natural_scroll)) {
-                fprintf(stderr, "[config] %s:%d: invalid natural_scroll '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid natural_scroll '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "tap_to_click")) {
             if (!parse_bool(val, &next.tap_to_click)) {
-                fprintf(stderr, "[config] %s:%d: invalid tap_to_click '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid tap_to_click '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
@@ -775,27 +975,37 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             double spd = strtod(val, &end);
             if (end == val || *trim(end) != '\0' || !isfinite(spd) || spd < -1.0 || spd > 1.0) {
-                fprintf(stderr, "[config] %s:%d: accel_speed must be -1.0..1.0\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: accel_speed must be -1.0..1.0", path, lineno);
                 ok = false;
                 break;
             }
             next.accel_speed = spd;
         } else if (streq_ci(key, "focus_follows_mouse")) {
             if (!parse_bool(val, &next.focus_follows_mouse)) {
-                fprintf(stderr, "[config] %s:%d: invalid focus_follows_mouse '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid focus_follows_mouse '%s'", path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "theme")) {
+            if (*val == '\0') {
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: theme requires a file path", path, lineno);
+                ok = false;
+                break;
+            }
+            if (!load_theme_file(&next, val)) {
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "background_color")) {
             if (!parse_hex_color(val, &next.background_color)) {
-                fprintf(stderr, "[config] %s:%d: invalid background_color '%s' (use #RRGGBB)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid background_color '%s' (use #RRGGBB)",
                         path, lineno, val);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "focus_ring_color")) {
             if (!parse_hex_color(val, &next.focus_ring_color)) {
-                fprintf(stderr, "[config] %s:%d: invalid focus_ring_color '%s' (use #RRGGBB)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid focus_ring_color '%s' (use #RRGGBB)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -813,7 +1023,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             long rate = strtol(val, &end, 10);
             if (end == val || *end != '\0') {
-                fprintf(stderr, "[config] %s:%d: invalid repeat_rate '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid repeat_rate '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
@@ -824,7 +1034,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             long delay = strtol(val, &end, 10);
             if (end == val || *end != '\0') {
-                fprintf(stderr, "[config] %s:%d: invalid repeat_delay '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid repeat_delay '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
@@ -833,7 +1043,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             next.repeat_delay = (int)delay;
         } else if (streq_ci(key, "resolution")) {
             if (!parse_resolution(val, &next.output_w, &next.output_h, &next.output_hz)) {
-                fprintf(stderr, "[config] %s:%d: invalid resolution '%s' (use WxH or WxH@Hz)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid resolution '%s' (use WxH or WxH@Hz)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -842,7 +1052,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             double sc = strtod(val, &end);
             if (end == val || *trim(end) != '\0' || !isfinite(sc) || sc < 0.5 || sc > 4.0) {
-                fprintf(stderr, "[config] %s:%d: invalid scale '%s' (use 0.5..4.0)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid scale '%s' (use 0.5..4.0)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -850,7 +1060,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             next.output_scale = sc;
         } else if (streq_ci(key, "mod")) {
             if (!parse_mod_spec(val, &next.mod_auto, &next.mod_mask)) {
-                fprintf(stderr, "[config] %s:%d: unknown mod '%s' (use auto, alt, super, super+ctrl, ...)\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: unknown mod '%s' (use auto, alt, super, super+ctrl, ...)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -860,13 +1070,13 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             else if (streq_ci(val, "on-overflow")) next.center_mode = SWM_CENTER_ON_OVERFLOW;
             else if (streq_ci(val, "always"))      next.center_mode = SWM_CENTER_ALWAYS;
             else {
-                fprintf(stderr, "[config] %s:%d: invalid center_mode '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid center_mode '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "widths")) {
             if (!parse_widths(&next, val)) {
-                fprintf(stderr, "[config] %s:%d: invalid widths list\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid widths list", path, lineno);
                 ok = false;
                 break;
             }
@@ -874,7 +1084,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             long ms = strtol(val, &end, 10);
             if (end == val || *trim(end) != '\0' || ms < 20 || ms > 5000) {
-                fprintf(stderr, "[config] %s:%d: edge_dwell_ms must be 20..5000\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: edge_dwell_ms must be 20..5000", path, lineno);
                 ok = false;
                 break;
             }
@@ -883,7 +1093,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             double g = strtod(val, &end);
             if (end == val || *trim(end) != '\0' || !isfinite(g) || g < 0.0 || g > 64.0) {
-                fprintf(stderr, "[config] %s:%d: gap must be 0..64\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: gap must be 0..64", path, lineno);
                 ok = false;
                 break;
             }
@@ -892,14 +1102,14 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             char *end = NULL;
             double r = strtod(val, &end);
             if (end == val || *trim(end) != '\0' || !isfinite(r) || r < 0.0 || r > 32.0) {
-                fprintf(stderr, "[config] %s:%d: corner_radius must be 0..32\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: corner_radius must be 0..32", path, lineno);
                 ok = false;
                 break;
             }
             next.corner_radius = r;
         } else if (streq_ci(key, "exec") || streq_ci(key, "autostart")) {
             if (*val == '\0') {
-                fprintf(stderr, "[config] %s:%d: exec requires a command\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: exec requires a command", path, lineno);
                 ok = false;
                 break;
             }
@@ -908,14 +1118,14 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             }
         } else if (streq_ci(key, "rule")) {
             if (!parse_rule(&next, val)) {
-                fprintf(stderr, "[config] %s:%d: invalid rule syntax\n", path, lineno);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid rule syntax", path, lineno);
                 ok = false;
                 break;
             }
         } else if (streq_ci(key, "edge")) {
             char *comma = strchr(val, ',');
             if (!comma) {
-                fprintf(stderr, "[config] %s:%d: edge syntax is 'edge = <zone>, <action>'\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: edge syntax is 'edge = <zone>, <action>'",
                         path, lineno);
                 ok = false;
                 break;
@@ -925,12 +1135,12 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             enum swm_action_type act = SWM_ACT_NONE;
             const char *arg = NULL;
             if (zone == SWM_EDGE_NONE) {
-                fprintf(stderr, "[config] %s:%d: unknown edge zone '%s'\n", path, lineno, val);
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: unknown edge zone '%s'", path, lineno, val);
                 ok = false;
                 break;
             }
             if (!parse_action(comma + 1, &act, &arg)) {
-                fprintf(stderr, "[config] %s:%d: invalid edge action '%s'\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid edge action '%s'",
                         path, lineno, comma + 1);
                 ok = false;
                 break;
@@ -939,7 +1149,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
         } else if (streq_ci(key, "bind")) {
             char *comma = strchr(val, ',');
             if (!comma) {
-                fprintf(stderr, "[config] %s:%d: bind syntax is 'bind = <Combo>, <action>'\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: bind syntax is 'bind = <Combo>, <action>'",
                         path, lineno);
                 ok = false;
                 break;
@@ -954,20 +1164,20 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             const char *arg = NULL;
 
             if (!parse_combo(&next, combo_str, &mods, &sym)) {
-                fprintf(stderr, "[config] %s:%d: invalid key combo '%s'\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid key combo '%s'",
                         path, lineno, combo_str);
                 ok = false;
                 break;
             }
             if (!parse_action(act_str, &act, &arg)) {
-                fprintf(stderr, "[config] %s:%d: invalid action '%s'\n",
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid action '%s'",
                         path, lineno, act_str);
                 ok = false;
                 break;
             }
             add_bind(&next, mods, sym, act, arg);
         } else {
-            fprintf(stderr, "[config] %s:%d: unknown key '%s'\n", path, lineno, key);
+            swm_log(SWM_LOG_ERROR, "config", "%s:%d: unknown key '%s'", path, lineno, key);
             ok = false;
             break;
         }
@@ -982,7 +1192,7 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
 
     swm_config_free(cfg);
     *cfg = next;
-    fprintf(stderr, "[config] loaded %d binds, %d edges, %d rules from %s (%dx%d@%d scale=%.2f)\n",
+    swm_log(SWM_LOG_INFO, "config", "loaded %d binds, %d edges, %d rules from %s (%dx%d@%d scale=%.2f)",
             cfg->bind_count, cfg->edge_bind_count, cfg->rule_count, cfg->path,
             cfg->output_w, cfg->output_h, cfg->output_hz, cfg->output_scale);
     return true;
@@ -1006,7 +1216,7 @@ static bool mkdir_p(const char *dir) {
 
 static bool write_default_user_config(const char *dir, const char *path) {
     if (!mkdir_p(dir)) {
-        fprintf(stderr, "[config] failed to create config dir '%s': %s\n", dir, strerror(errno));
+        swm_log(SWM_LOG_WARN, "config", "failed to create config dir '%s': %s", dir, strerror(errno));
         return false;
     }
     FILE *f = fopen(path, "wx");
@@ -1023,9 +1233,57 @@ static bool write_default_user_config(const char *dir, const char *path) {
     }
     fclose(f);
     if (ok) {
-        fprintf(stderr, "[config] created default config at %s\n", path);
+        swm_log(SWM_LOG_INFO, "config", "created default config at %s", path);
     }
     return ok;
+}
+
+bool swm_config_validate_xkb(const struct swm_config *cfg) {
+    if (!cfg) return true;
+    bool has_custom = (cfg->xkb_layout && cfg->xkb_layout[0] != '\0') ||
+                      (cfg->xkb_variant && cfg->xkb_variant[0] != '\0') ||
+                      (cfg->xkb_options && cfg->xkb_options[0] != '\0');
+    if (!has_custom) return true;
+
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!ctx) return false;
+
+    struct xkb_rule_names names = { 0 };
+    names.layout  = (cfg->xkb_layout  && cfg->xkb_layout[0])  ? cfg->xkb_layout  : NULL;
+    names.variant = (cfg->xkb_variant && cfg->xkb_variant[0]) ? cfg->xkb_variant : NULL;
+    names.options = (cfg->xkb_options && cfg->xkb_options[0]) ? cfg->xkb_options : NULL;
+
+    struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    bool valid = (km != NULL);
+    if (km) xkb_keymap_unref(km);
+    xkb_context_unref(ctx);
+    return valid;
+}
+
+bool swm_config_resolve_default_path(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    const char *env_cfg = getenv("WLS_WM_CONFIG");
+    if (!env_cfg || env_cfg[0] == '\0') {
+        env_cfg = getenv("SCROLLWM_CONFIG");
+    }
+    if (env_cfg && env_cfg[0] != '\0') {
+        int n = snprintf(out, cap, "%s", env_cfg);
+        return n > 0 && (size_t)n < cap;
+    }
+
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = 0;
+    if (xdg && xdg[0] != '\0') {
+        n = snprintf(out, cap, "%s/wls-wm/config.conf", xdg);
+    } else if (home && home[0] != '\0') {
+        n = snprintf(out, cap, "%s/.config/wls-wm/config.conf", home);
+    } else {
+        return false;
+    }
+    return n > 0 && (size_t)n < cap;
 }
 
 bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
@@ -1033,7 +1291,7 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
 
     if (override_path) {
         if (!swm_config_load_file(cfg, override_path)) {
-            fprintf(stderr, "[config] failed to load '%s', keeping built-in defaults\n",
+            swm_log(SWM_LOG_WARN, "config", "failed to load '%s', keeping built-in defaults",
                     override_path);
             return false;
         }
@@ -1048,7 +1306,7 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
     }
     if (env_cfg && env_cfg[0] != '\0') {
         if (!swm_config_load_file(cfg, env_cfg)) {
-            fprintf(stderr, "[config] failed to load %s='%s', keeping built-in defaults\n",
+            swm_log(SWM_LOG_WARN, "config", "failed to load %s='%s', keeping built-in defaults",
                     env_name, env_cfg);
             return false;
         }
@@ -1078,7 +1336,7 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         }
     }
 
-    fprintf(stderr, "[config] no user config available; using built-in defaults (Mod=Alt)\n");
+    swm_log(SWM_LOG_INFO, "config", "no user config available; using built-in defaults (Mod=Alt)");
     return true;
 }
 
@@ -1091,7 +1349,7 @@ bool swm_config_reload(struct swm_config *cfg) {
     if (!saved_path) return false;
     bool ok = swm_config_load_file(cfg, saved_path);
     if (!ok) {
-        fprintf(stderr, "[config] reload failed; keeping previous active config\n");
+        swm_log(SWM_LOG_WARN, "config", "reload failed; keeping previous active config");
     }
     free(saved_path);
     return ok;

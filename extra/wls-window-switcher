@@ -1,0 +1,126 @@
+#!/bin/sh
+# wls-window-switcher — interactive window switcher using wls-wm-msg + fuzzel/wmenu/rofi
+set -eu
+
+if ! command -v wls-wm-msg >/dev/null 2>&1; then
+    printf 'wls-window-switcher: wls-wm-msg not found in PATH\n' >&2
+    exit 1
+fi
+
+pick_menu() {
+    if command -v fuzzel >/dev/null 2>&1; then
+        fuzzel --dmenu -p "Window> "
+    elif command -v wmenu >/dev/null 2>&1; then
+        wmenu -p "Window> "
+    elif command -v rofi >/dev/null 2>&1; then
+        rofi -dmenu -p "Window"
+    else
+        printf 'wls-window-switcher: no menu launcher found (install fuzzel, wmenu, or rofi)\n' >&2
+        return 1
+    fi
+}
+
+WINDOWS_JSON="$(wls-wm-msg get-windows)"
+if [ -z "$WINDOWS_JSON" ] || [ "$WINDOWS_JSON" = "[]" ]; then
+    exit 0
+fi
+
+# Format each JSON entry as "<id>\t[ws N] <app_id> — <title>" with a POSIX quote/escape-aware awk scanner
+LIST="$(printf '%s\n' "$WINDOWS_JSON" | awk '
+    function sanitize(s) {
+        gsub(/[\r\n\t]/, " ", s)
+        return s
+    }
+    function read_str(s, pos,   out, c, esc, n) {
+        out = ""
+        n = length(s)
+        pos++
+        esc = 0
+        while (pos <= n) {
+            c = substr(s, pos, 1)
+            pos++
+            if (esc) {
+                if (c == "n" || c == "r" || c == "t") out = out " "
+                else out = out c
+                esc = 0
+            } else if (c == "\\") {
+                esc = 1
+            } else if (c == "\"") {
+                break
+            } else {
+                out = out c
+            }
+        }
+        next_pos = pos
+        return out
+    }
+    {
+        s = $0
+        n = length(s)
+        p = 1
+        in_obj = 0
+        depth = 0
+        id = ""; ws = ""; app = ""; title = ""
+        while (p <= n) {
+            c = substr(s, p, 1)
+            if (c == "{") {
+                depth++
+                if (depth == 1) {
+                    in_obj = 1
+                    id = ""; ws = ""; app = ""; title = ""
+                }
+                p++
+            } else if (c == "}") {
+                if (depth == 1 && in_obj) {
+                    if (id ~ /^[0-9]+$/) {
+                        printf "%s\t[ws %s] %s — %s\n", id, (ws != "" ? ws : "0"), (app != "" ? sanitize(app) : "window"), sanitize(title)
+                    }
+                    in_obj = 0
+                }
+                if (depth > 0) depth--
+                p++
+            } else if (in_obj && depth == 1 && c == "\"") {
+                key = read_str(s, p)
+                p = next_pos
+                while (p <= n && substr(s, p, 1) ~ /[ \t\r\n]/) p++
+                if (p <= n && substr(s, p, 1) == ":") {
+                    p++
+                    while (p <= n && substr(s, p, 1) ~ /[ \t\r\n]/) p++
+                    vc = substr(s, p, 1)
+                    if (vc == "\"") {
+                        val = read_str(s, p)
+                        p = next_pos
+                        if (key == "app_id") app = val
+                        else if (key == "title") title = val
+                    } else if (vc == "{") {
+                        depth++
+                        p++
+                    } else {
+                        val = ""
+                        while (p <= n && substr(s, p, 1) !~ /[,}\]]/) {
+                            val = val substr(s, p, 1)
+                            p++
+                        }
+                        gsub(/[ \t\r\n]/, "", val)
+                        if (key == "id") id = val
+                        else if (key == "ws") ws = val
+                    }
+                }
+            } else if (c == "\"") {
+                read_str(s, p)
+                p = next_pos
+            } else {
+                p++
+            }
+        }
+    }
+')"
+
+[ -n "$LIST" ] || exit 0
+CHOICE="$(printf '%s\n' "$LIST" | pick_menu)" || exit 0
+WIN_ID="$(printf '%s' "$CHOICE" | awk -F'\t' '{print $1}')"
+case "$WIN_ID" in
+    ''|*[!0-9]*) exit 1 ;;
+esac
+
+exec wls-wm-msg action focus-window "$WIN_ID"

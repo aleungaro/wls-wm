@@ -4,7 +4,83 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <wayland-server-protocol.h>
+
+/* ---------- Multi-Output Focus & Workspace Sync Helpers ---------- */
+
+static void sync_active_output_workspace(struct swm_server *s) {
+    if (!s || !s->layout.active_ws || s->output_head_count <= 0) return;
+    int idx = s->active_output_idx;
+    if (idx < 0 || idx >= s->output_head_count || !s->output_heads[idx].enabled) {
+        idx = -1;
+        for (int i = 0; i < s->output_head_count; i++) {
+            if (s->output_heads[i].enabled) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return;
+        s->active_output_idx = idx;
+    }
+    for (int i = 0; i < s->output_head_count; i++) {
+        s->output_heads[i].focused = (i == idx);
+    }
+    s->output_heads[idx].active_workspace = s->layout.active_ws->index;
+}
+
+static int find_target_output_head(const struct swm_server *s, const char *arg) {
+    if (!s || s->output_head_count <= 0) return -1;
+    int enabled[SWM_MAX_OUTPUT_HEADS];
+    int en_cnt = 0;
+    int cur_pos = -1;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (!s->output_heads[i].enabled) continue;
+        if (i == s->active_output_idx) cur_pos = en_cnt;
+        enabled[en_cnt++] = i;
+    }
+    if (en_cnt == 0) return -1;
+    if (!arg || arg[0] == '\0' || strcasecmp(arg, "next") == 0) {
+        if (en_cnt == 1) return enabled[0];
+        return enabled[(cur_pos >= 0 ? (cur_pos + 1) : 0) % en_cnt];
+    }
+    if (strcasecmp(arg, "prev") == 0) {
+        if (en_cnt == 1) return enabled[0];
+        return enabled[(cur_pos >= 0 ? (cur_pos + en_cnt - 1) : 0) % en_cnt];
+    }
+    for (int i = 0; i < en_cnt; i++) {
+        if (strcmp(s->output_heads[enabled[i]].name, arg) == 0) {
+            return enabled[i];
+        }
+    }
+    return -1;
+}
+
+static bool focus_output_head(struct swm_server *s, int target_idx) {
+    if (!s || target_idx < 0 || target_idx >= s->output_head_count) return false;
+    if (!s->output_heads[target_idx].enabled) return false;
+
+    /* Save outgoing output's current active workspace */
+    sync_active_output_workspace(s);
+
+    s->active_output_idx = target_idx;
+    for (int i = 0; i < s->output_head_count; i++) {
+        s->output_heads[i].focused = (i == target_idx);
+    }
+
+    int target_ws = s->output_heads[target_idx].active_workspace;
+    if (target_ws < 0) target_ws = 0;
+    (void)swm_layout_focus_workspace(&s->layout, target_ws);
+    if (s->layout.active_ws) {
+        s->output_heads[target_idx].active_workspace = s->layout.active_ws->index;
+    }
+    swm_popups_dismiss_all(s);
+    swm_configure_all_views(s);
+    swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+    swm_ipc_mark_dirty(s);
+    swm_schedule_redraw(s);
+    return true;
+}
 
 /* ---------- Unified View Configure & Action Dispatcher ---------- */
 
@@ -23,6 +99,7 @@ void swm_configure_all_views(struct swm_server *s) {
     wl_list_for_each(fv, &s->layout.floating_views, link) {
         swm_view_configure(fv);
     }
+    swm_idle_sync_inhibitors(s);
 }
 
 void swm_execute_action(struct swm_server *s, enum swm_action_type action, const char *arg) {
@@ -33,7 +110,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     }
     switch (action) {
     case SWM_ACT_SPAWN:
-        fprintf(stderr, "[wls-wm] spawn: %s\n", arg ? arg : "");
+        swm_log(SWM_LOG_DEBUG, "wls-wm", "spawn: %s", arg ? arg : "");
         if (s->layout.overview_active) {
             swm_layout_set_overview(&s->layout, false);
         }
@@ -192,6 +269,24 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
         swm_schedule_redraw(s);
         break;
+    case SWM_ACT_SCRATCHPAD_ADD:
+        swm_layout_scratchpad_add(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_SCRATCHPAD_NEXT:
+        swm_layout_scratchpad_next(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
+    case SWM_ACT_UNSCRATCHPAD:
+        swm_layout_unscratchpad(&s->layout);
+        swm_configure_all_views(s);
+        swm_seat_set_keyboard_focus(s, swm_layout_focused_view(&s->layout));
+        swm_schedule_redraw(s);
+        break;
     case SWM_ACT_FOCUS_PREVIOUS: {
         struct swm_view *target = s->prev_keyboard_focus;
         if (target && target != s->keyboard_focus && target->mapped &&
@@ -233,22 +328,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
         swm_schedule_redraw(s);
         break;
     case SWM_ACT_RELOAD_CONFIG:
-        if (swm_config_reload(&s->config)) {
-            swm_config_resolve_mod(&s->config, s->backend && s->backend->is_drm);
-            swm_layout_apply_config(&s->layout, &s->config);
-            swm_seat_reload_xkb(s);
-            if (s->backend && s->backend->ops->apply_input_config) {
-                s->backend->ops->apply_input_config(s->backend);
-            }
-            swm_fractional_scale_notify_all(s);
-            swm_output_broadcast_scale(s);
-            swm_xdg_output_notify_all(s);
-            swm_cursor_on_scale_change(s);
-            swm_layer_arrange(s);
-            swm_configure_all_views(s);
-            s->overlay_dirty = true;
-            swm_schedule_redraw(s);
-        }
+        swm_reload_config_atomic(s);
         break;
     case SWM_ACT_OUTPUT_OFF:
         if (s->backend && s->backend->ops->set_output_power) {
@@ -300,6 +380,24 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
             s->backend->ops->switch_output(s->backend, arg);
         }
         break;
+    case SWM_ACT_FOCUS_OUTPUT: {
+        int tidx = find_target_output_head(s, arg);
+        if (tidx >= 0) {
+            focus_output_head(s, tidx);
+        }
+        break;
+    }
+    case SWM_ACT_MOVE_TO_OUTPUT: {
+        int tidx = find_target_output_head(s, arg);
+        if (tidx >= 0 && tidx != s->active_output_idx) {
+            int target_ws = s->output_heads[tidx].active_workspace;
+            if (target_ws < 0) target_ws = 0;
+            if (swm_layout_move_to_workspace_index(&s->layout, target_ws)) {
+                focus_output_head(s, tidx);
+            }
+        }
+        break;
+    }
     case SWM_ACT_QUIT:
         s->running = false;
         wl_display_terminate(s->display);
@@ -308,7 +406,66 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
     default:
         break;
     }
+    sync_active_output_workspace(s);
     swm_ipc_mark_dirty(s);
+}
+
+bool swm_reload_config_atomic(struct swm_server *s) {
+    if (!s) return false;
+
+    int live_hz = s->config.output_hz;
+    bool is_drm = (s->backend && s->backend->is_drm);
+
+    struct swm_config candidate;
+    memset(&candidate, 0, sizeof(candidate));
+    bool loaded = false;
+    if (s->config.path && s->config.path[0] != '\0') {
+        loaded = swm_config_load_file(&candidate, s->config.path);
+    } else {
+        loaded = swm_config_load_auto(&candidate, NULL);
+    }
+    if (!loaded) {
+        swm_config_free(&candidate);
+        swm_log(SWM_LOG_WARN, "config", "atomic reload aborted; keeping previous active config");
+        return false;
+    }
+
+    /* Validate XKB keymap BEFORE committing the new configuration */
+    if (!swm_config_validate_xkb(&candidate)) {
+        swm_log(SWM_LOG_ERROR, "config",
+                "atomic reload aborted: invalid XKB config (layout='%s' variant='%s' options='%s'); "
+                "keeping previous active config",
+                candidate.xkb_layout ? candidate.xkb_layout : "",
+                candidate.xkb_variant ? candidate.xkb_variant : "",
+                candidate.xkb_options ? candidate.xkb_options : "");
+        swm_config_free(&candidate);
+        return false;
+    }
+
+    /* Preserve live DRM/KMS mode refresh rate across config reload */
+    if (live_hz > 0 && (is_drm || live_hz != 60)) {
+        candidate.output_hz = live_hz;
+    }
+
+    swm_config_resolve_mod(&candidate, is_drm);
+    swm_config_free(&s->config);
+    s->config = candidate;
+
+    swm_layout_apply_config(&s->layout, &s->config);
+    swm_seat_reload_xkb(s);
+    if (s->backend && s->backend->ops && s->backend->ops->apply_input_config) {
+        s->backend->ops->apply_input_config(s->backend);
+    }
+    swm_fractional_scale_notify_all(s);
+    swm_output_broadcast_scale(s);
+    swm_xdg_output_notify_all(s);
+    swm_cursor_on_scale_change(s);
+    swm_layer_arrange(s);
+    swm_configure_all_views(s);
+    s->overlay_dirty = true;
+    swm_ipc_mark_dirty(s);
+    swm_schedule_redraw(s);
+    return true;
 }
 
 static bool is_modifier_sym(xkb_keysym_t sym) {

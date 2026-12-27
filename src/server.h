@@ -9,9 +9,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 #define SWM_VERSION_MAJOR 0
-#define SWM_VERSION_MINOR 20
-#define SWM_VERSION_PATCH 1
-#define SWM_VERSION "0.20.1"
+#define SWM_VERSION_MINOR 21
+#define SWM_VERSION_PATCH 0
+#define SWM_VERSION "0.21.0"
 
 /* Forward declarations */
 struct swm_server;
@@ -48,6 +48,25 @@ static inline uint32_t swm_now_ms(void) {
     return (uint32_t)(swm_now_ns() / 1000000ULL);
 }
 
+/* ---------- Structured Logging (Zero-Dep) ---------- */
+
+enum swm_log_level {
+    SWM_LOG_ERROR = 0,
+    SWM_LOG_WARN  = 1,
+    SWM_LOG_INFO  = 2,
+    SWM_LOG_DEBUG = 3,
+};
+
+void swm_log_init(const char *env_level, const char *log_path);
+void swm_log_finish(void);
+void swm_log_set_level(enum swm_log_level level);
+enum swm_log_level swm_log_get_level(void);
+bool swm_log_parse_level(const char *str, enum swm_log_level *out);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+void swm_log(enum swm_log_level level, const char *tag, const char *fmt, ...);
+
 /* ---------- Analytical Spring Physics ---------- */
 
 struct swm_spring {
@@ -71,9 +90,13 @@ bool swm_spring_step(struct swm_spring *s, double dt_sec);
 
 #define SWM_MAX_DMABUF_PLANES 4
 #define SWM_MAX_BUFFER_DIM    8192
+#define SWM_MAX_SURFACES_PER_CLIENT 256
+#define SWM_MAX_DMABUFS_PER_CLIENT  256
 
 struct swm_dmabuf {
     struct swm_server *server;
+    struct wl_client *client;
+    struct wl_list link; /* swm_server.dmabufs */
     struct wl_resource *resource;
     uint32_t width;
     uint32_t height;
@@ -250,6 +273,7 @@ struct swm_view {
     bool fullscreen;
     bool float_maximized;
     bool urgent;
+    bool in_scratchpad;
     bool scratchpad_hidden;
     double saved_float_x, saved_float_y, saved_float_w, saved_float_h;
     uint32_t last_configure_serial;
@@ -385,6 +409,10 @@ struct swm_layout {
     struct wl_list floating_views;
     struct swm_view *focused_floating;
     struct swm_view *scratchpad_view;
+#define SWM_MAX_SCRATCHPAD 16
+    struct swm_view *scratchpad_views[SWM_MAX_SCRATCHPAD];
+    int scratchpad_count;
+    int scratchpad_idx;
     struct swm_view *cached_fullscreen_view;
 
     /* Exclusive struts reserved by wlr-layer-shell shelves */
@@ -431,6 +459,9 @@ void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view);
 void swm_layout_toggle_floating(struct swm_layout *l);
 void swm_layout_toggle_sticky(struct swm_layout *l);
 void swm_layout_toggle_scratchpad(struct swm_layout *l);
+void swm_layout_scratchpad_add(struct swm_layout *l);
+void swm_layout_scratchpad_next(struct swm_layout *l);
+void swm_layout_unscratchpad(struct swm_layout *l);
 struct swm_view *swm_layout_find_view_by_id(const struct swm_layout *l, uint32_t id);
 void swm_layout_apply_view_rules(struct swm_layout *l, const struct swm_config *cfg,
                                  struct swm_view *view);
@@ -500,6 +531,8 @@ struct swm_backend_ops {
     void (*set_output_power)(struct swm_backend *backend, bool on);
     bool (*switch_output)(struct swm_backend *backend, const char *name);
     const char *(*get_output_name)(struct swm_backend *backend);
+    bool (*is_atomic_kms)(struct swm_backend *backend);
+    bool (*apply_output_layout)(struct swm_backend *backend);
 };
 
 struct swm_backend {
@@ -558,6 +591,9 @@ enum swm_action_type {
     SWM_ACT_TOGGLE_FLOATING,
     SWM_ACT_TOGGLE_STICKY,
     SWM_ACT_TOGGLE_SCRATCHPAD,
+    SWM_ACT_SCRATCHPAD_ADD,
+    SWM_ACT_SCRATCHPAD_NEXT,
+    SWM_ACT_UNSCRATCHPAD,
     SWM_ACT_TOGGLE_OVERVIEW,
     SWM_ACT_FOCUS_PREVIOUS,
     SWM_ACT_SWITCH_KB_LAYOUT,
@@ -568,6 +604,8 @@ enum swm_action_type {
     SWM_ACT_OUTPUT_ON,
     SWM_ACT_OUTPUT_SCALE,
     SWM_ACT_SWITCH_OUTPUT,
+    SWM_ACT_FOCUS_OUTPUT,
+    SWM_ACT_MOVE_TO_OUTPUT,
     SWM_ACT_QUIT,
 };
 
@@ -636,6 +674,10 @@ struct swm_config {
     /* Theme colors (0xRRGGBB) */
     uint32_t background_color;
     uint32_t focus_ring_color;
+    uint32_t fg_color;
+    uint32_t muted_color;
+    uint32_t border_color;
+    char *theme_path;
 
     /* XKB keyboard layout & repeat rate */
     char *xkb_layout;
@@ -673,6 +715,8 @@ void swm_config_resolve_mod(struct swm_config *cfg, bool is_drm);
 bool swm_config_load_file(struct swm_config *cfg, const char *path);
 bool swm_config_load_auto(struct swm_config *cfg, const char *override_path);
 bool swm_config_reload(struct swm_config *cfg);
+bool swm_config_validate_xkb(const struct swm_config *cfg);
+bool swm_config_resolve_default_path(char *out, size_t cap);
 const struct swm_keybind *swm_config_match_bind(const struct swm_config *cfg,
                                                 uint32_t mods, xkb_keysym_t sym);
 const struct swm_edge_bind *swm_config_match_edge(const struct swm_config *cfg,
@@ -734,7 +778,9 @@ struct swm_output_head {
     int32_t transform;
     double scale;
     bool enabled;
+    bool focused;
     bool adaptive_sync;
+    int active_workspace;
     struct swm_output_head_mode modes[SWM_MAX_HEAD_MODES];
     int mode_count;
     int current_mode_idx;
@@ -787,6 +833,7 @@ struct swm_server {
     /* Multi-output head table (wlr-output-management-unstable-v1 + DRM multi-CRTC) */
     struct swm_output_head output_heads[SWM_MAX_OUTPUT_HEADS];
     int output_head_count;
+    int active_output_idx;
     struct wl_list output_managers;
     uint32_t output_mgmt_serial;
 
@@ -797,6 +844,7 @@ struct swm_server {
 
     /* Active objects */
     struct wl_list surfaces;
+    struct wl_list dmabufs;
     struct wl_list popups;
     struct wl_list layer_surfaces;
     struct wl_list seat_clients;
@@ -889,13 +937,23 @@ struct swm_server {
 
     /* Frame pacing / redraw scheduling (host VBlank callback + fallback timer) */
     struct wl_event_source *frame_timer;
+    struct wl_event_source *release_timer;
     bool frame_timer_armed;
+    bool release_timer_armed;
     bool needs_redraw;
     bool frame_done_pending;
     bool animating;
     bool configure_pending;
     bool host_frame_pending;
     uint64_t last_frame_ns;
+    uint32_t present_retry_ms;
+
+    /* Diagnostics & runtime metrics */
+    uint64_t start_time_ns;
+    uint64_t diag_vk_device_lost;
+    uint64_t diag_vk_timeouts;
+    uint64_t diag_flip_timeouts;
+    int fatal_exit_code;
 
     /* Hotkey help overlay */
     bool show_hotkeys;
@@ -916,6 +974,7 @@ struct swm_server {
 /* actions.c */
 enum swm_action_type swm_parse_action_name(const char *name);
 void swm_execute_action(struct swm_server *s, enum swm_action_type action, const char *arg);
+bool swm_reload_config_atomic(struct swm_server *s);
 void swm_configure_all_views(struct swm_server *s);
 enum swm_edge_zone swm_detect_edge_zone(const struct swm_layout *l, double x, double y);
 void swm_hot_edge_update(struct swm_server *s, double x, double y);
@@ -1004,6 +1063,7 @@ void swm_fractional_scale_notify_all(struct swm_server *s);
 void swm_xdg_output_send_all(struct swm_server *s, bool send_wl_output_done);
 void swm_xdg_output_notify_all(struct swm_server *s);
 void swm_idle_notify_activity(struct swm_server *s);
+void swm_idle_sync_inhibitors(struct swm_server *s);
 int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms);
 bool swm_idle_is_inhibited(const struct swm_server *s);
 void swm_lock_surface_commit(struct swm_lock_surface *ls);
@@ -1186,6 +1246,7 @@ static inline void swm_input_uevent_parse(const char *buf, size_t len,
 struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
                                      uint32_t width, uint32_t height);
 struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
+void swm_vk_set_server(struct swm_vk *vk, struct swm_server *s);
 bool swm_vk_rebind_drm_fbs(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
 void swm_vk_destroy(struct swm_vk *vk);
 bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height);
@@ -1193,7 +1254,9 @@ void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex);
 bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res);
 bool swm_vk_defer_buffer_release_ex(struct swm_vk *vk, struct wl_resource *buf_res,
                                     struct swm_syncobj_release *syncobj_rel);
+bool swm_vk_has_pending_releases(const struct swm_vk *vk);
 void swm_vk_poll_releases(struct swm_vk *vk);
+void swm_vk_reclaim_idle_memory(struct swm_vk *vk, uint64_t now_ns);
 void swm_vk_wait_last_drm_frame(struct swm_vk *vk);
 int swm_vk_get_dmabuf_modifiers(const struct swm_vk *vk, uint32_t fourcc,
                                 uint64_t *out_mods, int max_mods);
@@ -1210,6 +1273,10 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s);
 bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx);
 bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx,
                                 int *out_fence_fd);
+int swm_vk_add_drm_target(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
+void swm_vk_remove_drm_target(struct swm_vk *vk, int target_id);
+bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int target_id,
+                              uint32_t fb_idx, int ws_index, double out_scale);
 bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h);
 bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h,
@@ -1228,10 +1295,21 @@ void swm_ipc_mark_dirty(struct swm_server *s);
 void swm_ipc_flush(struct swm_server *s);
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap);
 size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap);
+size_t swm_ipc_format_diagnostics(const struct swm_server *s, char *buf, size_t cap);
 size_t swm_drm_format_connector_name(uint32_t connector_type, uint32_t connector_type_id,
                                      char *buf, size_t cap);
 void swm_output_scale_remember(struct swm_server *s, const char *name, double scale);
 bool swm_output_scale_lookup(const struct swm_server *s, const char *name, double *out_scale);
+
+static inline uint64_t swm_syncobj_budget_remaining(uint64_t deadline_ns, uint64_t now_ns) {
+    return (deadline_ns > now_ns) ? (deadline_ns - now_ns) : 0ULL;
+}
+
+static inline uint32_t swm_present_backoff_next(uint32_t cur_ms) {
+    if (cur_ms == 0u) return 2u;
+    uint32_t next = cur_ms * 2u;
+    return next > 100u ? 100u : next;
+}
 
 /* main.c */
 static inline void swm_pacing_schedule_redraw(struct swm_server *s) {
@@ -1264,6 +1342,19 @@ static inline void swm_pacing_schedule_frame_done_only(struct swm_server *s) {
     } else if (!s->frame_timer_armed) {
         wl_event_source_timer_update(s->frame_timer, s->host_frame_pending ? 32 : 1);
         s->frame_timer_armed = true;
+    }
+}
+
+static inline void swm_pacing_schedule_release_poll(struct swm_server *s, bool has_pending) {
+    if (!s || !s->release_timer) return;
+    if (has_pending) {
+        if (!s->release_timer_armed) {
+            wl_event_source_timer_update(s->release_timer, 16);
+            s->release_timer_armed = true;
+        }
+    } else if (s->release_timer_armed) {
+        wl_event_source_timer_update(s->release_timer, 0);
+        s->release_timer_armed = false;
     }
 }
 

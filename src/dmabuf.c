@@ -20,9 +20,18 @@ static const struct wl_buffer_interface dmabuf_buffer_impl = {
     .destroy = dmabuf_buffer_destroy_req,
 };
 
+static void dmabuf_unlink(struct swm_dmabuf *dma) {
+    if (!dma) return;
+    if (dma->link.next != NULL && !wl_list_empty(&dma->link)) {
+        wl_list_remove(&dma->link);
+        wl_list_init(&dma->link);
+    }
+}
+
 static void dmabuf_buffer_resource_destroy(struct wl_resource *res) {
     struct swm_dmabuf *dma = wl_resource_get_user_data(res);
     if (!dma) return;
+    dmabuf_unlink(dma);
     if (dma->drm_fb_id != 0 && dma->drm_fd >= 0) {
         if (dma->scanout_refs == 0) {
             drmModeRmFB(dma->drm_fd, dma->drm_fb_id);
@@ -68,6 +77,7 @@ static void params_resource_destroy(struct wl_resource *res) {
     struct dmabuf_params *p = wl_resource_get_user_data(res);
     if (!p) return;
     if (p->dma) {
+        dmabuf_unlink(p->dma);
         for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
             if (p->dma->fds[i] >= 0) close(p->dma->fds[i]);
         }
@@ -128,6 +138,7 @@ static bool dmabuf_format_supported(uint32_t fmt) {
 
 static void free_pending_dma(struct dmabuf_params *p) {
     if (!p || !p->dma) return;
+    dmabuf_unlink(p->dma);
     for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
         if (p->dma->fds[i] >= 0) close(p->dma->fds[i]);
     }
@@ -235,6 +246,20 @@ static void dmabuf_destroy(struct wl_client *c, struct wl_resource *r) {
 
 static void dmabuf_create_params(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct swm_server *s = wl_resource_get_user_data(res);
+    if (s && s->dmabufs.next != NULL) {
+        int client_cnt = 0;
+        struct swm_dmabuf *it;
+        wl_list_for_each(it, &s->dmabufs, link) {
+            if (it->client == client) client_cnt++;
+        }
+        if (client_cnt >= SWM_MAX_DMABUFS_PER_CLIENT) {
+            swm_log(SWM_LOG_WARN, "dmabuf",
+                    "per-client dmabuf cap (%d) exceeded; rejecting params creation",
+                    SWM_MAX_DMABUFS_PER_CLIENT);
+            wl_client_post_no_memory(client);
+            return;
+        }
+    }
     struct wl_resource *pr = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
                                                 wl_resource_get_version(res), id);
     if (!pr) {
@@ -251,7 +276,12 @@ static void dmabuf_create_params(struct wl_client *client, struct wl_resource *r
         return;
     }
     dma->server = s;
+    dma->client = client;
     dma->drm_fd = -1;
+    wl_list_init(&dma->link);
+    if (s && s->dmabufs.next != NULL) {
+        wl_list_insert(&s->dmabufs, &dma->link);
+    }
     for (int i = 0; i < SWM_MAX_DMABUF_PLANES; i++) {
         dma->fds[i] = -1;
     }
@@ -442,6 +472,7 @@ void swm_dmabuf_finish(struct swm_server *s) {
 }
 
 bool swm_dmabuf_init(struct swm_server *s) {
+    wl_list_init(&s->dmabufs);
     s->dmabuf_fmt_fd = -1;
     s->dmabuf_fmt_size = 0;
     s->dmabuf_fmt_count = 0;

@@ -745,6 +745,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                                                       prev_syncobj_rel)) {
                 /* Defer wl_buffer.release & syncobj release until in-flight Vulkan fence signals */
                 prev_syncobj_rel = NULL;
+                swm_pacing_schedule_release_poll(s, true);
             } else {
                 wl_buffer_send_release(surf->current_buffer);
             }
@@ -966,7 +967,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         } else if (surf->has_buffer && !view->mapped) {
             view->mapped = true;
             visual_change = true;
-            fprintf(stderr, "[wls-wm] mapped view (%dx%d, app_id=%s, title=%s)\n",
+            swm_log(SWM_LOG_DEBUG, "wls-wm", "mapped view (%dx%d, app_id=%s, title=%s)",
                     surf->width, surf->height,
                     view->app_id ? view->app_id : "",
                     view->title ? view->title : "(untitled)");
@@ -1037,6 +1038,22 @@ void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms) {
 static void compositor_create_surface(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id) {
     struct swm_server *s = wl_resource_get_user_data(res);
+    if (s) {
+        int client_surfs = 0;
+        struct swm_surface *it;
+        wl_list_for_each(it, &s->surfaces, link) {
+            if (it->resource && wl_resource_get_client(it->resource) == client) {
+                client_surfs++;
+            }
+        }
+        if (client_surfs >= SWM_MAX_SURFACES_PER_CLIENT) {
+            swm_log(SWM_LOG_WARN, "wl",
+                    "per-client wl_surface cap (%d) exceeded; rejecting surface creation",
+                    SWM_MAX_SURFACES_PER_CLIENT);
+            wl_client_post_no_memory(client);
+            return;
+        }
+    }
     struct wl_resource *surf_res = wl_resource_create(client, &wl_surface_interface,
                                                       wl_resource_get_version(res), id);
     if (!surf_res) {
@@ -2014,8 +2031,9 @@ static bool compile_xkb_keymap(struct xkb_context *ctx, const struct swm_config 
 
     struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (!km && (names.layout || names.variant || names.options)) {
-        fprintf(stderr, "[wls-wm] invalid XKB config (layout='%s' variant='%s' options='%s'); "
-                "falling back to system default\n",
+        swm_log(SWM_LOG_WARN, "wls-wm",
+                "invalid XKB config (layout='%s' variant='%s' options='%s'); "
+                "falling back to system default",
                 names.layout ? names.layout : "",
                 names.variant ? names.variant : "",
                 names.options ? names.options : "");
@@ -2123,7 +2141,7 @@ bool swm_wl_core_init(struct swm_server *s) {
     swm_cursor_init(s);
 
     if (!init_xkb(s)) {
-        fprintf(stderr, "[wls-wm] failed to initialize XKB keymap\n");
+        swm_log(SWM_LOG_ERROR, "wls-wm", "failed to initialize XKB keymap");
         return false;
     }
 

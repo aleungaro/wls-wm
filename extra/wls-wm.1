@@ -1,10 +1,13 @@
-.TH WLS-WM 1 "2026-12-26" "wls-wm 0.20.1" "User Commands"
+.TH WLS-WM 1 "2026-12-27" "wls-wm 0.21.0" "User Commands"
 .SH NAME
 wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling Wayland compositor)
 .SH SYNOPSIS
 .B wls-wm
 .RB [ \-\-drm | \-\-nested ]
 .RB [ \-c | \-\-config
+.IR PATH ]
+.RB [ \-\-check\-config ]
+.RB [ \-\-log
 .IR PATH ]
 .RB [ \-h | \-\-help ]
 .RB [ \-v | \-\-version ]
@@ -40,11 +43,20 @@ Load configuration from
 .I PATH
 instead of the default lookup order.
 .TP
+.B \-\-check\-config
+Validate the configuration file (and XKB keymap compilation) and exit with status
+\fB0\fR on success or \fB1\fR on error.
+.TP
+.BI \-\-log " PATH"
+Append structured timestamped logs to
+.I PATH
+instead of standard error.
+.TP
 .BR \-h ", " \-\-help
 Print usage summary and exit.
 .TP
 .BR \-v ", " \-\-version
-Print version (\fBwls-wm 0.20.0\fR) and exit.
+Print version (\fBwls-wm 0.21.0\fR) and exit.
 .TP
 .IR WIDTH " " HEIGHT
 Override the startup output width and height in pixels (minimum 320x240).
@@ -62,11 +74,26 @@ config key).
 .B Mod+Return
 Spawn terminal (\fBwls-term\fR).
 .TP
+.B Mod+d
+Spawn application launcher (\fBfuzzel\fR, \fBwmenu-run\fR, or \fBrofi\fR).
+.TP
 .B Mod+b
-Spawn the default web browser via \fBxdg-settings\fR.
+Spawn the default web browser via \fBgtk-launch\fR with \fBxdg-open\fR fallback.
 .TP
 .B Mod+Tab
 Toggle Scale Windows Overview (also bound to the top-left hot corner).
+.TP
+.B Mod+grave
+Switch focus back to the previous window (\fBfocus-previous\fR).
+.TP
+.B Mod+u
+Toggle the floating scratchpad window (\fBtoggle-scratchpad\fR).
+.TP
+.B Mod+p
+Cycle connected bare-metal DRM outputs (\fBswitch-output\fR).
+.TP
+.B Mod+1..5 / Mod+Shift+1..5
+Focus workspace 0..4 or move the focused window to workspace 0..4.
 .TP
 .BR "Mod+h / Mod+l" " (or " "Mod+Left / Mod+Right" )
 Focus the left or right column.
@@ -108,7 +135,7 @@ Close the focused window or lock the session (\fBswaylock -f\fR).
 Toggle the built-in bitmap hotkey overlay.
 .TP
 .B Mod+Shift+r
-Hot-reload the configuration file.
+Atomically hot-reload the configuration file (also triggered by sending \fBSIGHUP\fR).
 .TP
 .B Mod+Shift+e
 Exit \fBwls-wm\fR cleanly.
@@ -157,20 +184,29 @@ Comma-separated list of column width presets in \fB%\fR or \fBpx\fR (default: \f
 .B edge_dwell_ms
 Hot-edge/hot-corner dwell delay in milliseconds (default: \fB220\fR).
 .TP
+.B gap
+Logical gap between columns and windows in pixels (\fB0\fR..\fB64\fR, default: \fB12\fR).
+.TP
+.B corner_radius
+Window corner radius in logical pixels (\fB0\fR..\fB32\fR, default: \fB10\fR).
+.TP
 .BR natural_scroll ", " tap_to_click ", " accel_speed
-libinput pointer/touchpad settings (\fBtrue\fR/\fBfalse\fR, and \fB\-1.0\fR..\fB1.0\fR).
+libinput pointer/touchpad settings (booleans accept \fBtrue\fR/\fBfalse\fR/\fBon\fR/\fBoff\fR/\fByes\fR/\fBno\fR/\fB1\fR/\fB0\fR, and \fB\-1.0\fR..\fB1.0\fR).
 .TP
 .BR xkb_layout ", " xkb_variant ", " xkb_options
-XKB keyboard layout configuration.
+XKB keyboard layout configuration (switch active group with \fBswitch-kb-layout\fR).
 .TP
 .BR repeat_rate ", " repeat_delay
 Keyboard repeat rate in Hz (\fB1\fR..\fB200\fR) and delay in ms (\fB50\fR..\fB2000\fR).
 .TP
 .B focus_follows_mouse
-Focus hovered windows without clicking: \fBtrue\fR or \fBfalse\fR (default: \fBfalse\fR).
+Focus hovered windows without clicking (default: \fBfalse\fR).
+.TP
+.B theme
+Path to a shared suite theme file (e.g. \fI~/.config/wls/theme.conf\fR, include depth 1, supports \fB~\fR expansion) defining \fBbg\fR, \fBfg\fR, \fBaccent\fR, \fBmuted\fR, and \fBborder\fR in \fB#RRGGBB\fR format. Explicit color keys placed after \fBtheme\fR override theme tokens.
 .TP
 .BR background_color ", " focus_ring_color
-Canvas clear color (default: \fB#111318\fR) and active window ring color (default: \fB#66B3FF\fR) in \fB#RRGGBB\fR hex format.
+Canvas clear color (default: \fB#14171E\fR) and active window ring color (default: \fB#7FC8FF\fR) in \fB#RRGGBB\fR hex format.
 .TP
 .B exec
 Command to execute once at compositor startup (with \fBWAYLAND_DISPLAY\fR and \fBWLS_WM_SOCKET\fR exported).
@@ -192,6 +228,9 @@ NDJSON IPC Unix domain socket.
 .TP
 .B WLS_WM_CONFIG
 Path to a configuration file used when \fB\-c\fR / \fB\-\-config\fR is not passed.
+.TP
+.B WLS_WM_LOG
+Structured log verbosity level: \fBerror\fR, \fBwarn\fR, \fBinfo\fR (default), or \fBdebug\fR.
 .TP
 .B WLS_WM_DEBUG_INPUT
 When set, logs attached libinput devices and key/modifier events on the DRM/KMS backend.
@@ -217,13 +256,26 @@ Default per-user configuration file (auto-created on first launch).
 Reference default configuration file.
 .TP
 .I /usr/share/wls-wm/config.tty.conf
-Example bare-metal TTY (DRM/KMS) configuration file.
+Example generic bare-metal TTY (DRM/KMS) configuration file.
+.TP
+.I /usr/share/wls-wm/config.macbook.conf
+Example MacBook Retina bare-metal TTY configuration file.
 .TP
 .I /usr/share/wls-wm/config.nested.conf
 Example nested Wayland configuration file.
 .TP
 .I /usr/share/wayland-sessions/wls-wm.desktop
 Wayland display manager session entry.
+.TP
+.I ~/.config/wls/theme.conf
+Optional shared theme file managed by \fBwls-theme\fR(1) and included via \fBtheme =\fR.
+.SH SIGNALS
+.TP
+.B SIGHUP
+Atomically reload the active configuration file (validating syntax and XKB keymap before applying).
+.TP
+.BR SIGINT ", " SIGTERM
+Shut down cleanly, restoring DRM CRTC/libseat state and unlinking sockets.
 .SH SEE ALSO
 .BR wls-wm-msg (1),
 .BR wls-topbar (1),

@@ -1,6 +1,7 @@
 #include "server.h"
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define SWM_OVERVIEW_ZOOM 0.48
 
@@ -108,6 +109,7 @@ static void maintain_dynamic_workspaces(struct swm_layout *l) {
 }
 
 void swm_layout_init(struct swm_layout *l, double vw, double vh, double scale) {
+    memset(l, 0, sizeof(*l));
     wl_list_init(&l->workspaces);
     wl_list_init(&l->floating_views);
     l->workspace_count = 0;
@@ -177,6 +179,10 @@ void swm_layout_finish(struct swm_layout *l) {
     l->workspace_count = 0;
     l->active_ws = NULL;
     l->cached_fullscreen_view = NULL;
+    l->scratchpad_view = NULL;
+    l->scratchpad_count = 0;
+    l->scratchpad_idx = 0;
+    memset(l->scratchpad_views, 0, sizeof(l->scratchpad_views));
 }
 
 void swm_layout_apply_config(struct swm_layout *l, const struct swm_config *cfg) {
@@ -548,15 +554,14 @@ void swm_layout_clear_parent_view(struct swm_layout *l, const struct swm_view *t
     }
 }
 
+static void scratchpad_drop_view(struct swm_layout *l, struct swm_view *view);
+
 void swm_layout_remove_view(struct swm_layout *l, struct swm_view *view) {
     if (!l || !view) return;
     swm_layout_clear_parent_view(l, view);
     view->fullscreen = false;
     view->float_maximized = false;
-    view->scratchpad_hidden = false;
-    if (l->scratchpad_view == view) {
-        l->scratchpad_view = NULL;
-    }
+    scratchpad_drop_view(l, view);
 
     if (view->floating) {
         wl_list_remove(&view->link);
@@ -665,33 +670,41 @@ void swm_layout_toggle_sticky(struct swm_layout *l) {
     }
 }
 
-void swm_layout_toggle_scratchpad(struct swm_layout *l) {
+static void scratchpad_sync_head(struct swm_layout *l) {
     if (!l) return;
-    if (l->scratchpad_view) {
-        struct swm_view *sp = l->scratchpad_view;
-        if (sp->scratchpad_hidden) {
-            sp->scratchpad_hidden = false;
-            swm_layout_focus_view(l, sp);
-        } else if (swm_layout_focused_view(l) == sp) {
-            sp->scratchpad_hidden = true;
-            if (l->focused_floating == sp) {
-                l->focused_floating = NULL;
-                struct swm_view *fv;
-                wl_list_for_each(fv, &l->floating_views, link) {
-                    if (swm_layout_is_view_visible(l, fv)) {
-                        l->focused_floating = fv;
-                        break;
-                    }
-                }
-            }
-        } else {
-            swm_layout_focus_view(l, sp);
-        }
+    if (l->scratchpad_count <= 0) {
+        l->scratchpad_count = 0;
+        l->scratchpad_idx = 0;
+        l->scratchpad_view = NULL;
         return;
     }
+    if (l->scratchpad_idx < 0 || l->scratchpad_idx >= l->scratchpad_count) {
+        l->scratchpad_idx = 0;
+    }
+    l->scratchpad_view = l->scratchpad_views[l->scratchpad_idx];
+}
 
-    struct swm_view *v = swm_layout_focused_view(l);
-    if (!v) return;
+static void scratchpad_drop_view(struct swm_layout *l, struct swm_view *view) {
+    if (!l || !view) return;
+    view->in_scratchpad = false;
+    view->scratchpad_hidden = false;
+    for (int i = 0; i < l->scratchpad_count; i++) {
+        if (l->scratchpad_views[i] == view) {
+            for (int j = i + 1; j < l->scratchpad_count; j++) {
+                l->scratchpad_views[j - 1] = l->scratchpad_views[j];
+            }
+            l->scratchpad_views[--l->scratchpad_count] = NULL;
+            if (l->scratchpad_idx >= l->scratchpad_count && l->scratchpad_count > 0) {
+                l->scratchpad_idx = l->scratchpad_count - 1;
+            }
+            break;
+        }
+    }
+    scratchpad_sync_head(l);
+}
+
+static void scratchpad_stash_view(struct swm_layout *l, struct swm_view *v, bool hide) {
+    if (!l || !v) return;
     if (v->fullscreen) {
         swm_layout_set_fullscreen(l, v, false);
     }
@@ -711,9 +724,35 @@ void swm_layout_toggle_scratchpad(struct swm_layout *l) {
         v->float_ws = NULL;
         maintain_dynamic_workspaces(l);
     }
-    l->scratchpad_view = v;
-    v->scratchpad_hidden = true;
-    if (l->focused_floating == v) {
+    int existing = -1;
+    for (int i = 0; i < l->scratchpad_count; i++) {
+        if (l->scratchpad_views[i] == v) {
+            existing = i;
+            break;
+        }
+    }
+    if (existing < 0) {
+        if (l->scratchpad_count >= SWM_MAX_SCRATCHPAD) {
+            /* Evict oldest entry from scratchpad ring so newest fits cleanly */
+            struct swm_view *oldest = l->scratchpad_views[0];
+            if (oldest) {
+                oldest->in_scratchpad = false;
+                oldest->scratchpad_hidden = false;
+            }
+            for (int j = 1; j < l->scratchpad_count; j++) {
+                l->scratchpad_views[j - 1] = l->scratchpad_views[j];
+            }
+            l->scratchpad_count--;
+        }
+        existing = l->scratchpad_count++;
+        l->scratchpad_views[existing] = v;
+    }
+    v->in_scratchpad = true;
+    v->scratchpad_hidden = hide;
+    l->scratchpad_idx = existing;
+    scratchpad_sync_head(l);
+
+    if (hide && l->focused_floating == v) {
         l->focused_floating = NULL;
         struct swm_view *fv;
         wl_list_for_each(fv, &l->floating_views, link) {
@@ -723,6 +762,83 @@ void swm_layout_toggle_scratchpad(struct swm_layout *l) {
             }
         }
     }
+}
+
+void swm_layout_toggle_scratchpad(struct swm_layout *l) {
+    if (!l) return;
+    scratchpad_sync_head(l);
+
+    struct swm_view *foc = swm_layout_focused_view(l);
+    if (foc && foc->in_scratchpad && !foc->scratchpad_hidden) {
+        /* Hide currently focused scratchpad window */
+        foc->scratchpad_hidden = true;
+        for (int i = 0; i < l->scratchpad_count; i++) {
+            if (l->scratchpad_views[i] == foc) {
+                l->scratchpad_idx = i;
+                break;
+            }
+        }
+        scratchpad_sync_head(l);
+        if (l->focused_floating == foc) {
+            l->focused_floating = NULL;
+            struct swm_view *fv;
+            wl_list_for_each(fv, &l->floating_views, link) {
+                if (swm_layout_is_view_visible(l, fv)) {
+                    l->focused_floating = fv;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    if (l->scratchpad_count > 0 && l->scratchpad_view) {
+        struct swm_view *sp = l->scratchpad_view;
+        sp->scratchpad_hidden = false;
+        swm_layout_focus_view(l, sp);
+        return;
+    }
+
+    if (foc) {
+        scratchpad_stash_view(l, foc, true);
+    }
+}
+
+void swm_layout_scratchpad_add(struct swm_layout *l) {
+    if (!l) return;
+    struct swm_view *foc = swm_layout_focused_view(l);
+    if (!foc) return;
+    scratchpad_stash_view(l, foc, true);
+}
+
+void swm_layout_scratchpad_next(struct swm_layout *l) {
+    if (!l) return;
+    scratchpad_sync_head(l);
+    if (l->scratchpad_count == 0) return;
+
+    struct swm_view *cur = l->scratchpad_view;
+    bool cur_visible = (cur && !cur->scratchpad_hidden);
+    if (cur_visible) {
+        cur->scratchpad_hidden = true;
+        if (l->scratchpad_count > 1) {
+            l->scratchpad_idx = (l->scratchpad_idx + 1) % l->scratchpad_count;
+        }
+    }
+    scratchpad_sync_head(l);
+    if (l->scratchpad_view) {
+        l->scratchpad_view->scratchpad_hidden = false;
+        swm_layout_focus_view(l, l->scratchpad_view);
+    }
+}
+
+void swm_layout_unscratchpad(struct swm_layout *l) {
+    if (!l) return;
+    scratchpad_sync_head(l);
+    struct swm_view *foc = swm_layout_focused_view(l);
+    struct swm_view *target = (foc && foc->in_scratchpad) ? foc : l->scratchpad_view;
+    if (!target) return;
+    scratchpad_drop_view(l, target);
+    swm_layout_focus_view(l, target);
 }
 
 struct swm_view *swm_layout_find_view_by_id(const struct swm_layout *l, uint32_t id) {

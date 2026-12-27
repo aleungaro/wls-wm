@@ -72,6 +72,7 @@ SPV_HDRS := \
 
 CORE_SRCS := \
 	$(SRC)/main.c \
+	$(SRC)/log.c \
 	$(SRC)/actions.c \
 	$(SRC)/config.c \
 	$(SRC)/overlay.c \
@@ -100,7 +101,7 @@ CORE_OBJS  := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(CORE_SRCS))
 VK_OBJS    := $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(VK_SRCS))
 PROTO_OBJS := $(patsubst $(BUILD)/%.c,$(BUILD)/%.o,$(PROTO_SRCS))
 
-.PHONY: all clean test soak bench check-core install uninstall
+.PHONY: all clean test test-vk soak bench check-core install uninstall
 
 all: $(BUILD)/wls-wm $(BUILD)/wls-wm-msg
 
@@ -153,6 +154,7 @@ check-core: $(CORE_OBJS) $(PROTO_OBJS) $(SPV_HDRS)
 	@echo "Core objects, protocols, and SPIR-V shaders compiled cleanly."
 
 TEST_COMMON_SRCS := \
+	$(SRC)/log.c \
 	$(SRC)/config.c \
 	$(SRC)/overlay.c \
 	$(SRC)/spring.c \
@@ -193,20 +195,36 @@ $(BUILD)/test_core: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/s
 $(BUILD)/test_wire: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
 
-test: $(BUILD)/test_core $(BUILD)/test_wire
+# Real wls-wm-msg CLI wire test (spawns ./build/wls-wm-msg against live swm_ipc socket)
+$(BUILD)/test_msg: tests/test_msg.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_msg.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+
+# Headless Vulkan / Lavapipe smoke test (validates embedded SPIR-V shaders; skips cleanly if no ICD)
+$(BUILD)/test_vk_smoke: tests/test_vk_smoke.c $(SPV_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) tests/test_vk_smoke.c -lvulkan -o $@
+
+test-vk: $(BUILD)/test_vk_smoke
+	./$(BUILD)/test_vk_smoke
+
+test: $(BUILD)/test_core $(BUILD)/test_wire $(BUILD)/test_msg $(BUILD)/wls-wm-msg
 	./$(BUILD)/test_core
 	./$(BUILD)/test_wire
+	./$(BUILD)/test_msg
 
 SOAK_SANITIZE := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 # High-iteration ASan + UBSan + LSan soak & stress test suite
+$(BUILD)/test_core_soak: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+
 $(BUILD)/test_soak: tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(BUILD)/ext-session-lock-v1-client-protocol.h $(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h | $(BUILD)
 	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
 
 $(BUILD)/test_wire_soak: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
 
-soak: $(BUILD)/test_soak $(BUILD)/test_wire_soak
+soak: $(BUILD)/test_core_soak $(BUILD)/test_soak $(BUILD)/test_wire_soak
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_core_soak
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_soak
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_wire_soak
 
@@ -220,22 +238,28 @@ bench: $(BUILD)/bench
 install: all
 	install -Dm755 $(BUILD)/wls-wm $(DESTDIR)$(PREFIX)/bin/wls-wm
 	install -Dm755 $(BUILD)/wls-wm-msg $(DESTDIR)$(PREFIX)/bin/wls-wm-msg
+	install -Dm755 extra/wls-theme $(DESTDIR)$(PREFIX)/bin/wls-theme
+	install -Dm755 extra/wls-window-switcher $(DESTDIR)$(PREFIX)/bin/wls-window-switcher
 	install -Dm644 extra/wls-wm.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1
 	install -Dm644 extra/wls-wm-msg.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1
 	install -Dm644 extra/wls-wm.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop
 	install -Dm644 config.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.conf
 	install -Dm644 config.tty.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.tty.conf
+	install -Dm644 config.macbook.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.macbook.conf
 	install -Dm644 config.nested.conf $(DESTDIR)$(PREFIX)/share/wls-wm/config.nested.conf
 	install -Dm644 LICENSE $(DESTDIR)$(PREFIX)/share/licenses/wls-wm/LICENSE
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/wls-wm \
 	      $(DESTDIR)$(PREFIX)/bin/wls-wm-msg \
+	      $(DESTDIR)$(PREFIX)/bin/wls-theme \
+	      $(DESTDIR)$(PREFIX)/bin/wls-window-switcher \
 	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1 \
 	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1 \
 	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop \
 	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.conf \
 	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.tty.conf \
+	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.macbook.conf \
 	      $(DESTDIR)$(PREFIX)/share/wls-wm/config.nested.conf \
 	      $(DESTDIR)$(PREFIX)/share/licenses/wls-wm/LICENSE
 	rmdir --ignore-fail-on-non-empty $(DESTDIR)$(PREFIX)/share/wls-wm 2>/dev/null || true

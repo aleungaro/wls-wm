@@ -534,8 +534,8 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
             }
         }
     }
-    /* Single-active-output compositor: require exactly one enabled head */
-    if (enabled_count != 1 || !primary_ch) {
+    /* Multi-CRTC compositor: require at least one enabled head */
+    if (enabled_count < 1 || !primary_ch) {
         zwlr_output_configuration_v1_send_failed(res);
         return;
     }
@@ -545,60 +545,111 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
         return;
     }
 
-    /* Snapshot requested target parameters before any backend switch mutates output_heads[] */
-    char target_name[32];
-    snprintf(target_name, sizeof(target_name), "%s", s->output_heads[primary_ch->head_idx].name);
-    bool set_pos = primary_ch->set_position;
-    int32_t req_x = primary_ch->x;
-    int32_t req_y = primary_ch->y;
-    bool set_scale = primary_ch->set_scale;
-    double req_scale = primary_ch->scale;
-    bool set_vrr = primary_ch->set_adaptive_sync;
-    bool req_vrr = (primary_ch->adaptive_sync == ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED);
+    /* Snapshot current head state for transactional rollback if backend rejects layout */
+    struct swm_output_head saved_heads[SWM_MAX_OUTPUT_HEADS];
+    int saved_head_count = s->output_head_count;
+    int saved_active_idx = s->active_output_idx;
+    enum swm_vrr_mode saved_vrr_mode = s->config.vrr_mode;
+    if (saved_head_count > SWM_MAX_OUTPUT_HEADS) saved_head_count = SWM_MAX_OUTPUT_HEADS;
+    if (saved_head_count > 0) {
+        memcpy(saved_heads, s->output_heads, (size_t)saved_head_count * sizeof(saved_heads[0]));
+    }
 
-    bool switched = false;
-    const char *cur_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
-        ? s->backend->ops->get_output_name(s->backend) : NULL;
-    if (cur_name && strcmp(cur_name, target_name) != 0) {
-        if (!s->backend->ops->switch_output ||
-            !s->backend->ops->switch_output(s->backend, target_name)) {
+    bool changed = false;
+    int first_enabled_idx = -1;
+    int next_ws_slot = 0;
+
+    wl_list_for_each(ch, &cfg->heads, link) {
+        if (ch->head_idx < 0 || ch->head_idx >= s->output_head_count) continue;
+        struct swm_output_head *h = &s->output_heads[ch->head_idx];
+        bool was_enabled = h->enabled;
+        if (h->enabled != ch->enabled) {
+            h->enabled = ch->enabled;
+            changed = true;
+        }
+        if (ch->enabled) {
+            if (first_enabled_idx < 0) first_enabled_idx = ch->head_idx;
+            if (!was_enabled) {
+                h->active_workspace = next_ws_slot;
+            }
+            next_ws_slot++;
+            if (ch->set_position && (h->x != ch->x || h->y != ch->y)) {
+                h->x = ch->x;
+                h->y = ch->y;
+                changed = true;
+            }
+            if (ch->set_scale && fabs(h->scale - ch->scale) > 0.001) {
+                h->scale = ch->scale;
+                changed = true;
+            }
+            if (ch->set_adaptive_sync) {
+                bool req_vrr = (ch->adaptive_sync == ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED);
+                if (h->adaptive_sync != req_vrr) {
+                    h->adaptive_sync = req_vrr;
+                    changed = true;
+                }
+                if (ch->head_idx == first_enabled_idx) {
+                    s->config.vrr_mode = req_vrr ? SWM_VRR_ON : SWM_VRR_OFF;
+                }
+            }
+        } else {
+            h->focused = false;
+        }
+    }
+
+    if (s->active_output_idx < 0 || s->active_output_idx >= s->output_head_count ||
+        !s->output_heads[s->active_output_idx].enabled) {
+        s->active_output_idx = first_enabled_idx >= 0 ? first_enabled_idx : 0;
+    }
+    for (int i = 0; i < s->output_head_count; i++) {
+        s->output_heads[i].focused = (i == s->active_output_idx && s->output_heads[i].enabled);
+    }
+
+    /* Apply to backend: multi-CRTC apply_output_layout if available, else single-head switch_output */
+    if (s->backend && s->backend->ops && s->backend->ops->apply_output_layout) {
+        if (!s->backend->ops->apply_output_layout(s->backend)) {
+            if (saved_head_count > 0) {
+                memcpy(s->output_heads, saved_heads,
+                       (size_t)saved_head_count * sizeof(saved_heads[0]));
+            }
+            s->active_output_idx = saved_active_idx;
+            s->config.vrr_mode = saved_vrr_mode;
             zwlr_output_configuration_v1_send_failed(res);
             return;
         }
-        switched = true;
-    }
-
-    bool changed = switched;
-    int active_idx = -1;
-    for (int i = 0; i < s->output_head_count; i++) {
-        bool want_en = (strcmp(s->output_heads[i].name, target_name) == 0);
-        if (s->output_heads[i].enabled != want_en) {
-            s->output_heads[i].enabled = want_en;
-            changed = true;
-        }
-        if (want_en) active_idx = i;
-    }
-
-    if (active_idx >= 0) {
-        struct swm_output_head *ph = &s->output_heads[active_idx];
-        if (set_pos && (ph->x != req_x || ph->y != req_y)) {
-            ph->x = req_x;
-            ph->y = req_y;
-            changed = true;
-        }
-        if (set_scale && fabs(ph->scale - req_scale) > 0.001) {
-            ph->scale = req_scale;
-            swm_output_scale_remember(s, ph->name, req_scale);
-            changed = true;
-        }
-        if (set_vrr) {
-            if (ph->adaptive_sync != req_vrr) {
-                ph->adaptive_sync = req_vrr;
-                changed = true;
+        changed = true;
+    } else if (enabled_count == 1 && first_enabled_idx >= 0) {
+        const char *target_name = s->output_heads[first_enabled_idx].name;
+        const char *cur_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+            ? s->backend->ops->get_output_name(s->backend) : NULL;
+        if (cur_name && strcmp(cur_name, target_name) != 0) {
+            if (!s->backend->ops->switch_output ||
+                !s->backend->ops->switch_output(s->backend, target_name)) {
+                if (saved_head_count > 0) {
+                    memcpy(s->output_heads, saved_heads,
+                           (size_t)saved_head_count * sizeof(saved_heads[0]));
+                }
+                s->active_output_idx = saved_active_idx;
+                s->config.vrr_mode = saved_vrr_mode;
+                zwlr_output_configuration_v1_send_failed(res);
+                return;
             }
-            s->config.vrr_mode = req_vrr ? SWM_VRR_ON : SWM_VRR_OFF;
+            changed = true;
         }
+    }
 
+    /* Persist remembered scales only after backend commit succeeds */
+    wl_list_for_each(ch, &cfg->heads, link) {
+        if (ch->enabled && ch->set_scale &&
+            ch->head_idx >= 0 && ch->head_idx < s->output_head_count &&
+            s->output_heads[ch->head_idx].enabled) {
+            swm_output_scale_remember(s, s->output_heads[ch->head_idx].name, ch->scale);
+        }
+    }
+
+    int active_idx = s->active_output_idx;
+    if (active_idx >= 0 && active_idx < s->output_head_count && s->output_heads[active_idx].enabled) {
+        struct swm_output_head *ph = &s->output_heads[active_idx];
         if (ph->scale > 0.0 && fabs(s->layout.scale - ph->scale) > 0.001) {
             double sc = ph->scale;
             int pw = (int)llround(s->layout.viewport_w * s->layout.scale);
@@ -613,7 +664,7 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
             swm_fractional_scale_notify_all(s);
             swm_output_broadcast_scale(s);
             swm_configure_all_views(s);
-        } else if (set_pos) {
+        } else if (changed) {
             swm_xdg_output_notify_all(s);
         }
         swm_ipc_mark_dirty(s);

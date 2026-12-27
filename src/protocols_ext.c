@@ -225,6 +225,7 @@ struct swm_idle_notif {
     uint32_t timeout_ms;
     uint64_t last_reset_ns;
     bool is_idled;
+    bool paused_by_inhibit;
 };
 
 static int idle_timer_ms(uint32_t timeout_ms) {
@@ -243,9 +244,11 @@ static int on_idle_timeout(void *data) {
     struct swm_idle_notif *n = data;
     if (!n || !n->resource) return 0;
     if (swm_idle_is_inhibited(n->server)) {
+        /* Pause timer completely while inhibited (0 wakeups during video playback) */
         if (n->timer) {
-            wl_event_source_timer_update(n->timer, swm_idle_inhibited_rearm_ms(n->timeout_ms));
+            wl_event_source_timer_update(n->timer, 0);
         }
+        n->paused_by_inhibit = true;
         return 0;
     }
     if (!n->is_idled) {
@@ -319,7 +322,12 @@ static void idle_notifier_get_notif(struct wl_client *client, struct wl_resource
     }
     wl_list_insert(&s->idle_notifications, &n->link);
     wl_resource_set_implementation(nr, &idle_notif_impl, n, idle_notif_resource_destroy);
-    wl_event_source_timer_update(n->timer, idle_timer_ms(timeout));
+    if (swm_idle_is_inhibited(s)) {
+        n->paused_by_inhibit = true;
+        wl_event_source_timer_update(n->timer, 0);
+    } else {
+        wl_event_source_timer_update(n->timer, idle_timer_ms(timeout));
+    }
 }
 
 static const struct ext_idle_notifier_v1_interface idle_notifier_impl = {
@@ -338,8 +346,39 @@ static void bind_idle_notifier(struct wl_client *client, void *data,
     wl_resource_set_implementation(res, &idle_notifier_impl, data, NULL);
 }
 
+void swm_idle_sync_inhibitors(struct swm_server *s) {
+    if (!s || s->idle_notifications.next == NULL || wl_list_empty(&s->idle_notifications)) {
+        return;
+    }
+    bool inhibited = swm_idle_is_inhibited(s);
+    uint64_t now = swm_now_ns();
+    struct swm_idle_notif *n;
+    wl_list_for_each(n, &s->idle_notifications, link) {
+        if (inhibited) {
+            if (!n->paused_by_inhibit) {
+                n->paused_by_inhibit = true;
+                if (n->timer) {
+                    wl_event_source_timer_update(n->timer, 0);
+                }
+            }
+            if (n->is_idled && n->resource) {
+                n->is_idled = false;
+                ext_idle_notification_v1_send_resumed(n->resource);
+                wl_client_flush(wl_resource_get_client(n->resource));
+            }
+        } else if (n->paused_by_inhibit) {
+            n->paused_by_inhibit = false;
+            n->last_reset_ns = now;
+            if (n->timer) {
+                wl_event_source_timer_update(n->timer, idle_timer_ms(n->timeout_ms));
+            }
+        }
+    }
+}
+
 void swm_idle_notify_activity(struct swm_server *s) {
-    if (!s || wl_list_empty(&s->idle_notifications)) return;
+    if (!s || s->idle_notifications.next == NULL || wl_list_empty(&s->idle_notifications)) return;
+    bool inhibited = swm_idle_is_inhibited(s);
     uint64_t now = swm_now_ns();
     struct swm_idle_notif *n;
     wl_list_for_each(n, &s->idle_notifications, link) {
@@ -348,6 +387,14 @@ void swm_idle_notify_activity(struct swm_server *s) {
             n->is_idled = false;
             ext_idle_notification_v1_send_resumed(n->resource);
         }
+        if (inhibited) {
+            n->paused_by_inhibit = true;
+            if (n->timer) {
+                wl_event_source_timer_update(n->timer, 0);
+            }
+            continue;
+        }
+        n->paused_by_inhibit = false;
         if (n->timer) {
             uint64_t min_interval_ns = 1000000000ULL;
             if (n->timeout_ms < 2000u) {
@@ -382,14 +429,17 @@ static void on_inhibitor_surface_destroy(struct wl_listener *listener, void *dat
     wl_list_remove(&inh->surface_destroy.link);
     wl_list_init(&inh->surface_destroy.link);
     inh->surface = NULL;
+    swm_idle_sync_inhibitors(inh->server);
 }
 
 static void inhibitor_resource_destroy(struct wl_resource *res) {
     struct swm_idle_inhibitor *inh = wl_resource_get_user_data(res);
     if (!inh) return;
+    struct swm_server *s = inh->server;
     wl_list_remove(&inh->surface_destroy.link);
     wl_list_remove(&inh->link);
     free(inh);
+    swm_idle_sync_inhibitors(s);
 }
 
 static void inhibitor_destroy(struct wl_client *c, struct wl_resource *r) {
@@ -438,6 +488,7 @@ static void idle_inhibit_create(struct wl_client *client, struct wl_resource *re
     wl_resource_add_destroy_listener(surface_res, &inh->surface_destroy);
     wl_list_insert(&s->idle_inhibitors, &inh->link);
     wl_resource_set_implementation(ir, &idle_inhibitor_impl, inh, inhibitor_resource_destroy);
+    swm_idle_sync_inhibitors(s);
 }
 
 static const struct zwp_idle_inhibit_manager_v1_interface idle_inhibit_mgr_impl = {

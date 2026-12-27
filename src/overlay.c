@@ -216,6 +216,9 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
     case SWM_ACT_TOGGLE_FLOATING:   snprintf(act_buf, act_sz, "toggle floating window"); break;
     case SWM_ACT_TOGGLE_STICKY:     snprintf(act_buf, act_sz, "toggle sticky PiP window"); break;
     case SWM_ACT_TOGGLE_SCRATCHPAD: snprintf(act_buf, act_sz, "toggle scratchpad window"); break;
+    case SWM_ACT_SCRATCHPAD_ADD:    snprintf(act_buf, act_sz, "add window to scratchpad"); break;
+    case SWM_ACT_SCRATCHPAD_NEXT:   snprintf(act_buf, act_sz, "cycle scratchpad window"); break;
+    case SWM_ACT_UNSCRATCHPAD:      snprintf(act_buf, act_sz, "remove from scratchpad"); break;
     case SWM_ACT_TOGGLE_OVERVIEW:   snprintf(act_buf, act_sz, "toggle Scale Windows overview"); break;
     case SWM_ACT_FOCUS_PREVIOUS:    snprintf(act_buf, act_sz, "focus previous window (MRU)"); break;
     case SWM_ACT_SWITCH_KB_LAYOUT:  snprintf(act_buf, act_sz, "switch keyboard layout"); break;
@@ -233,6 +236,12 @@ void swm_overlay_format_bind(const struct swm_keybind *b, char *key_buf, size_t 
         } else {
             snprintf(act_buf, act_sz, "cycle DRM output");
         }
+        break;
+    case SWM_ACT_FOCUS_OUTPUT:
+        snprintf(act_buf, act_sz, "focus output %s", (b->arg && b->arg[0]) ? b->arg : "next");
+        break;
+    case SWM_ACT_MOVE_TO_OUTPUT:
+        snprintf(act_buf, act_sz, "move to output %s", (b->arg && b->arg[0]) ? b->arg : "next");
         break;
     case SWM_ACT_QUIT:            snprintf(act_buf, act_sz, "quit wls-wm"); break;
     default:                      snprintf(act_buf, act_sz, "(none)"); break;
@@ -281,13 +290,20 @@ void swm_overlay_rebuild(struct swm_server *s) {
     uint32_t *pixels = malloc((size_t)w * (size_t)h * sizeof(uint32_t));
     if (!pixels) return;
 
-    const uint32_t col_bg      = bgra(22, 27, 36, 245);
-    const uint32_t col_div     = bgra(44, 56, 76, 255);
-    const uint32_t col_pill    = bgra(33, 43, 59, 255);
-    const uint32_t col_title   = bgra(240, 244, 250, 255);
-    const uint32_t col_key     = bgra(127, 200, 255, 255);
-    const uint32_t col_act     = bgra(214, 220, 230, 255);
-    const uint32_t col_muted   = bgra(128, 140, 162, 255);
+    uint32_t bgc = cfg->background_color;
+    uint32_t fgc = cfg->fg_color ? cfg->fg_color : 0xDCE3F0u;
+    uint32_t acc = cfg->focus_ring_color;
+    uint32_t mut = cfg->muted_color ? cfg->muted_color : 0x7A8599u;
+    uint32_t brd = cfg->border_color ? cfg->border_color : 0x2C3444u;
+    const uint32_t col_bg      = bgra((uint8_t)((bgc >> 16) & 0xFFu), (uint8_t)((bgc >> 8) & 0xFFu), (uint8_t)(bgc & 0xFFu), 245);
+    const uint32_t col_div     = bgra((uint8_t)((brd >> 16) & 0xFFu), (uint8_t)((brd >> 8) & 0xFFu), (uint8_t)(brd & 0xFFu), 255);
+    const uint32_t col_pill    = bgra((uint8_t)(((bgc >> 16) & 0xFFu) + 12u < 255u ? ((bgc >> 16) & 0xFFu) + 12u : 255u),
+                                      (uint8_t)(((bgc >> 8) & 0xFFu) + 16u < 255u ? ((bgc >> 8) & 0xFFu) + 16u : 255u),
+                                      (uint8_t)((bgc & 0xFFu) + 22u < 255u ? (bgc & 0xFFu) + 22u : 255u), 255);
+    const uint32_t col_title   = bgra((uint8_t)((fgc >> 16) & 0xFFu), (uint8_t)((fgc >> 8) & 0xFFu), (uint8_t)(fgc & 0xFFu), 255);
+    const uint32_t col_key     = bgra((uint8_t)((acc >> 16) & 0xFFu), (uint8_t)((acc >> 8) & 0xFFu), (uint8_t)(acc & 0xFFu), 255);
+    const uint32_t col_act     = col_title;
+    const uint32_t col_muted   = bgra((uint8_t)((mut >> 16) & 0xFFu), (uint8_t)((mut >> 8) & 0xFFu), (uint8_t)(mut & 0xFFu), 255);
 
     fill_rect(pixels, w, h, 0, 0, w, h, col_bg);
 

@@ -293,9 +293,10 @@ bool swm_syncobj_surface_wait_acquire(struct swm_surface *surf, uint64_t timeout
     int drm_fd = tl->server->drm_syncobj_fd;
     uint32_t handle = tl->handle;
     uint64_t point = ss->current_acquire_pt;
-    int64_t abs_timeout = (int64_t)(swm_now_ns() + timeout_ns);
-    int ret = drmSyncobjTimelineWait(drm_fd, &handle, &point, 1, abs_timeout,
-                                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+    /* timeout_ns == 0 performs an immediate non-blocking poll (DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT). */
+    int64_t abs_timeout = (timeout_ns == 0ULL) ? 0 : (int64_t)(swm_now_ns() + timeout_ns);
+    unsigned int flags = (timeout_ns == 0ULL) ? 0u : DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+    int ret = drmSyncobjTimelineWait(drm_fd, &handle, &point, 1, abs_timeout, flags, NULL);
     if (ret == 0) {
         ss->current_acquire_waited = true;
         return true;

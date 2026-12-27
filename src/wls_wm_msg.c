@@ -7,10 +7,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.20.1"
+#define WLS_WM_MSG_VERSION "0.21.0"
+#define WLS_WM_MSG_TIMEOUT_SEC 3
 
 static void print_usage(void) {
     fprintf(stderr,
@@ -18,6 +20,7 @@ static void print_usage(void) {
             "Commands:\n"
             "  get-state                  Print live compositor JSON state\n"
             "  get-windows                Print JSON array of mapped windows\n"
+            "  get-diagnostics            Print compositor runtime diagnostics JSON\n"
             "  subscribe                  Stream NDJSON state updates as they happen\n"
             "  action <name> [arg]        Run a WM action (e.g. maximize-column, focus-workspace 1,\n"
             "                             focus-window <id>, focus-previous, toggle-scratchpad,\n"
@@ -128,6 +131,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    bool streaming = (strcmp(argv[argi], "subscribe") == 0);
+    struct timeval tv = { .tv_sec = WLS_WM_MSG_TIMEOUT_SEC, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (!streaming) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -158,6 +168,11 @@ int main(int argc, char **argv) {
     char cmd[1024];
     size_t pos = 0;
     for (int i = argi; i < argc; i++) {
+        if (strchr(argv[i], '\n') != NULL || strchr(argv[i], '\r') != NULL) {
+            fprintf(stderr, "wls-wm-msg: arguments must not contain newline characters\n");
+            close(fd);
+            return 1;
+        }
         if (i > argi && pos + 1 < sizeof(cmd)) cmd[pos++] = ' ';
         int n = snprintf(cmd + pos, sizeof(cmd) - pos, "%s", argv[i]);
         if (n < 0 || pos + (size_t)n >= sizeof(cmd) - 2) {
@@ -187,24 +202,49 @@ int main(int argc, char **argv) {
         sent += (size_t)wn;
     }
 
-    bool streaming = (strcmp(argv[argi], "subscribe") == 0);
     char buf[4096];
+    char resp_head[256];
+    size_t resp_head_len = 0;
+    bool saw_newline = false;
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR) continue;
-            perror("read");
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                fprintf(stderr, "wls-wm-msg: timed out waiting for compositor reply\n");
+            } else {
+                perror("read");
+            }
             close(fd);
             return 1;
         }
         if (n == 0) break;
+        if (!streaming && resp_head_len + 1 < sizeof(resp_head)) {
+            size_t take = (size_t)n;
+            if (take > sizeof(resp_head) - 1 - resp_head_len) {
+                take = sizeof(resp_head) - 1 - resp_head_len;
+            }
+            memcpy(resp_head + resp_head_len, buf, take);
+            resp_head_len += take;
+            resp_head[resp_head_len] = '\0';
+        }
         if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) break;
         fflush(stdout);
         if (!streaming && memchr(buf, '\n', (size_t)n) != NULL) {
+            saw_newline = true;
             break;
         }
     }
 
     close(fd);
+    if (!streaming && !saw_newline) {
+        fprintf(stderr, "wls-wm-msg: connection closed before receiving reply\n");
+        return 1;
+    }
+    if (!streaming && resp_head_len > 0 &&
+        (strstr(resp_head, "\"ok\":false") != NULL ||
+         strstr(resp_head, "\"ok\": false") != NULL)) {
+        return 2;
+    }
     return 0;
 }

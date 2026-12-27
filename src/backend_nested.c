@@ -381,6 +381,8 @@ static int on_host_display_event(int fd, uint32_t mask, void *data) {
     (void)fd;
 
     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        swm_log(SWM_LOG_ERROR, "nested",
+                "host Wayland display hangup/error (mask=0x%x); shutting down", mask);
         nb->base.server->running = false;
         wl_display_terminate(nb->base.server->display);
         return 0;
@@ -388,6 +390,10 @@ static int on_host_display_event(int fd, uint32_t mask, void *data) {
 
     if (mask & WL_EVENT_READABLE) {
         if (wl_display_dispatch(nb->host_display) < 0) {
+            int err = wl_display_get_error(nb->host_display);
+            swm_log(SWM_LOG_ERROR, "nested",
+                    "host Wayland display disconnected (err=%d: %s); shutting down",
+                    err, strerror(err ? err : errno));
             nb->base.server->running = false;
             wl_display_terminate(nb->base.server->display);
             return 0;
@@ -485,7 +491,8 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
 
     nb->host_display = wl_display_connect(NULL);
     if (!nb->host_display) {
-        fprintf(stderr, "[wls-wm] failed to connect to host Wayland display (is WAYLAND_DISPLAY set?)\n");
+        swm_log(SWM_LOG_ERROR, "nested",
+                "failed to connect to host Wayland display (is WAYLAND_DISPLAY set?)");
         free(nb);
         return NULL;
     }
@@ -495,7 +502,7 @@ struct swm_backend *swm_backend_nested_create(struct swm_server *s, int width, i
     wl_display_roundtrip(nb->host_display);
 
     if (!nb->host_compositor || !nb->host_wm_base) {
-        fprintf(stderr, "[wls-wm] host compositor missing wl_compositor or xdg_wm_base\n");
+        swm_log(SWM_LOG_ERROR, "nested", "host compositor missing wl_compositor or xdg_wm_base");
         nested_destroy(&nb->base);
         return NULL;
     }

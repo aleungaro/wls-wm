@@ -327,11 +327,12 @@ static void test_config_parser(void) {
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
     assert(cfg.path && strcmp(cfg.path, xdg_file) == 0);
-    assert(cfg.bind_count == 36);
+    assert(cfg.bind_count == 50);
     assert(cfg.edge_bind_count == 1);
     assert(cfg.rule_count == 2);
-    /* SS5: default bootstrap config must not autostart a hardcoded user path */
-    assert(cfg.autostart_count == 0);
+    /* First-run config conditionally starts wls-topbar only if installed in PATH */
+    assert(cfg.autostart_count == 1);
+    assert(strstr(cfg.autostart[0], "command -v wls-topbar") != NULL);
     assert(cfg.binds[0].arg && strcmp(cfg.binds[0].arg, "wls-term") == 0);
 
     unlink(xdg_file);
@@ -539,13 +540,18 @@ static void test_v04_drm_config_and_mod_auto(void) {
     assert(swm_config_match_bind(&cfg, SWM_MOD_SUPER, XKB_KEY_Return) == NULL);
     unlink(p2);
 
-    /* Validate dedicated TTY and Nested configs */
+    /* Validate dedicated TTY, MacBook, and Nested configs */
     assert(swm_config_load_file(&cfg, "config.tty.conf"));
     assert(cfg.backend_pref == SWM_BACKEND_DRM);
-    assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
+    assert(cfg.mod_mask == SWM_MOD_SUPER);
     assert(cfg.autostart_count == 2);
     assert(strstr(cfg.autostart[1], "swayidle") != NULL);
     assert(strstr(cfg.autostart[1], "before-sleep") != NULL);
+    assert(swm_config_load_file(&cfg, "config.macbook.conf"));
+    assert(cfg.backend_pref == SWM_BACKEND_DRM);
+    assert(cfg.mod_mask == (SWM_MOD_SUPER | SWM_MOD_CTRL));
+    assert(fabs(cfg.output_scale - 2.0) < 1e-6);
+    assert(cfg.autostart_count == 2);
     assert(swm_config_load_file(&cfg, "config.nested.conf"));
     assert(cfg.backend_pref == SWM_BACKEND_NESTED);
     assert(cfg.mod_mask == SWM_MOD_ALT);
@@ -1511,8 +1517,8 @@ static void test_v0160_ergonomics_polish(void) {
     struct swm_config cfg;
     swm_config_init_defaults(&cfg);
     assert(cfg.focus_follows_mouse == false);
-    assert(cfg.background_color == 0x111318u);
-    assert(cfg.focus_ring_color == 0x66B3FFu);
+    assert(cfg.background_color == 0x14171Eu);
+    assert(cfg.focus_ring_color == 0x7FC8FFu);
     swm_config_free(&cfg);
 
     const char *good_path = "/tmp/wls_wm_v0160_cfg.conf";
@@ -1701,7 +1707,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.20.1") == 0);
+    assert(strcmp(SWM_VERSION, "0.21.0") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -1859,6 +1865,335 @@ static void test_v0175_phase1_hardening_and_ergonomics(void) {
     printf("[PASS] v0.17.5 Phase 1 hardening, gap/corner_radius & workspace urgent IPC\n");
 }
 
+static void test_wave1_reliability_and_contracts(void) {
+    /* 1. Unified booleans (true|false|on|off|yes|no|1|0, case-insensitive) + overlong line */
+    const char *p = "/tmp/wls_wm_wave1_cfg.conf";
+    FILE *f = fopen(p, "w");
+    assert(f != NULL);
+    fprintf(f,
+            "direct_scanout = ON\n"
+            "natural_scroll = Yes\n"
+            "tap_to_click = OFF\n"
+            "focus_follows_mouse = 1\n"
+            "vrr = YES\n");
+    /* Write a >1200-byte comment line followed by a valid key to verify clean truncation discard */
+    fputc('#', f);
+    for (int i = 0; i < 1200; i++) fputc('a', f);
+    fputc('\n', f);
+    fprintf(f, "gap = 8\n");
+    fclose(f);
+
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(swm_config_load_file(&cfg, p));
+    assert(cfg.direct_scanout == true);
+    assert(cfg.natural_scroll == true);
+    assert(cfg.tap_to_click == false);
+    assert(cfg.focus_follows_mouse == true);
+    assert(cfg.vrr_mode == SWM_VRR_ON);
+    assert(fabs(cfg.gap - 8.0) < 1e-6);
+    assert(cfg.background_color == 0x14171Eu);
+    assert(cfg.focus_ring_color == 0x7FC8FFu);
+    remove(p);
+
+    /* 2. XKB validation helper */
+    assert(swm_config_validate_xkb(&cfg)); /* NULL/default layout */
+    free(cfg.xkb_layout);
+    cfg.xkb_layout = strdup("us");
+    assert(swm_config_validate_xkb(&cfg));
+    free(cfg.xkb_layout);
+    cfg.xkb_layout = strdup("nonexistent_xkb_layout_999");
+    assert(!swm_config_validate_xkb(&cfg));
+    free(cfg.xkb_layout);
+    cfg.xkb_layout = NULL;
+    swm_config_free(&cfg);
+
+    /* 3. Exponential present retry backoff */
+    uint32_t b = 0;
+    uint32_t expected[] = { 2, 4, 8, 16, 32, 64, 100, 100 };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        b = swm_present_backoff_next(b);
+        assert(b == expected[i]);
+    }
+
+    /* 4. Structured logger levels & file output */
+    enum swm_log_level lvl = SWM_LOG_INFO;
+    assert(swm_log_parse_level("ERROR", &lvl) && lvl == SWM_LOG_ERROR);
+    assert(swm_log_parse_level("warn", &lvl) && lvl == SWM_LOG_WARN);
+    assert(swm_log_parse_level("Info", &lvl) && lvl == SWM_LOG_INFO);
+    assert(swm_log_parse_level("debug", &lvl) && lvl == SWM_LOG_DEBUG);
+    assert(!swm_log_parse_level("verbose", &lvl));
+
+    const char *logp = "/tmp/wls_wm_wave1_test.log";
+    unlink(logp);
+    swm_log_init("warn", logp);
+    assert(swm_log_get_level() == SWM_LOG_WARN);
+    swm_log(SWM_LOG_DEBUG, "test", "filtered-debug");
+    swm_log(SWM_LOG_WARN, "test", "visible-warn");
+    swm_log_finish();
+    FILE *lf = fopen(logp, "r");
+    assert(lf != NULL);
+    char lbuf[512] = { 0 };
+    size_t lread = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+    fclose(lf);
+    unlink(logp);
+    assert(lread > 0);
+    assert(strstr(lbuf, "visible-warn") != NULL);
+    assert(strstr(lbuf, "filtered-debug") == NULL);
+    swm_log_set_level(SWM_LOG_INFO);
+
+    /* 5. IPC get-state new fields + get-diagnostics + non-blocking write queue */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.display = wl_display_create();
+    assert(s.display != NULL);
+    s.loop = wl_display_get_event_loop(s.display);
+    s.start_time_ns = swm_now_ns() - 50000000ULL;
+    s.diag_vk_device_lost = 1;
+    s.diag_flip_timeouts = 2;
+    s.session_lock_active = true;
+    swm_config_init_defaults(&s.config);
+    swm_layout_init(&s.layout, 1280.0, 720.0, 1.5);
+
+    struct swm_view v = { .id = 42, .mapped = true, .app_id = "wls-term", .title = "shell" };
+    swm_layout_add_view(&s.layout, &v);
+
+    char st_buf[2048];
+    assert(swm_ipc_format_state(&s, st_buf, sizeof(st_buf)) > 0);
+    assert(strstr(st_buf, "\"locked\":true") != NULL);
+    assert(strstr(st_buf, "\"output_name\":\"nested\"") != NULL);
+    assert(strstr(st_buf, "\"scale\":1.50") != NULL);
+    assert(strstr(st_buf, "\"output\":{\"name\":\"nested\"") != NULL);
+
+    const char *sock_path = "/tmp/wls_wm_wave1_ipc.sock";
+    unlink(sock_path);
+    assert(swm_ipc_init(&s, sock_path, test_ipc_action_cb));
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(cfd >= 0);
+    assert(connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(write(cfd, "get-diagnostics\n", 16) == 16);
+    for (int i = 0; i < 4; i++) {
+        wl_event_loop_dispatch(s.loop, 10);
+    }
+    char dbuf[1024] = { 0 };
+    ssize_t dn = read(cfd, dbuf, sizeof(dbuf) - 1);
+    assert(dn > 0);
+    dbuf[dn] = '\0';
+    assert(strstr(dbuf, "\"ok\":true") != NULL);
+    assert(strstr(dbuf, "\"vulkan_device_lost\":1") != NULL);
+    assert(strstr(dbuf, "\"flip_timeouts\":2") != NULL);
+    assert(strstr(dbuf, "\"atomic_kms\":false") != NULL);
+    assert(strstr(dbuf, "\"drm_connector\":\"\"") != NULL);
+    assert(strstr(dbuf, "\"clients\":0") != NULL);
+    assert(strstr(dbuf, "\"views\":1") != NULL);
+    assert(strstr(dbuf, "\"uptime_ms\":") != NULL);
+    assert(strstr(dbuf, "\"locked\":true") != NULL);
+
+    close(cfd);
+    swm_ipc_finish(&s);
+    swm_layout_remove_view(&s.layout, &v);
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    wl_display_destroy(s.display);
+    printf("[PASS] Wave 1 contracts (unified bools, XKB check, backoff, swm_log, get-diagnostics)\n");
+}
+
+static int dummy_release_cb(void *data) {
+    int *fired = data;
+    (*fired)++;
+    return 0;
+}
+
+static void test_wave2_features(void) {
+    /* 1. Shared theme = <path> include (depth=1, ~ expansion, override precedence) */
+    char theme_path[128];
+    char nested_theme[128];
+    char cfg_path[128];
+    snprintf(theme_path, sizeof(theme_path), "/tmp/wls_wm_w2_theme_%ld.conf", (long)getpid());
+    snprintf(nested_theme, sizeof(nested_theme), "/tmp/wls_wm_w2_nested_%ld.conf", (long)getpid());
+    snprintf(cfg_path, sizeof(cfg_path), "/tmp/wls_wm_w2_cfg_%ld.conf", (long)getpid());
+
+    FILE *tf = fopen(theme_path, "w");
+    assert(tf != NULL);
+    fprintf(tf,
+            "# light theme test\n"
+            "bg     = #F4F6FA\n"
+            "fg     = #1B2230FF\n"
+            "accent = #1E6FD9\n"
+            "muted  = #5C677D\n"
+            "border = #C9D2E3\n");
+    fclose(tf);
+
+    FILE *cf = fopen(cfg_path, "w");
+    assert(cf != NULL);
+    fprintf(cf,
+            "theme = %s\n"
+            "focus_ring_color = #FF5500\n"
+            "bind = Mod+u, scratchpad-next\n"
+            "bind = Mod+Shift+u, scratchpad-add\n"
+            "bind = Mod+Ctrl+u, unscratchpad\n"
+            "bind = Mod+o, focus-output next\n"
+            "bind = Mod+Shift+o, move-to-output DP-1\n",
+            theme_path);
+    fclose(cf);
+
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(swm_config_load_file(&cfg, cfg_path));
+    assert(cfg.background_color == 0xF4F6FAu);
+    assert(cfg.fg_color == 0x1B2230u);
+    assert(cfg.focus_ring_color == 0xFF5500u); /* Explicit override beats theme accent */
+    assert(cfg.muted_color == 0x5C677Du);
+    assert(cfg.border_color == 0xC9D2E3u);
+    assert(cfg.bind_count == 5);
+    assert(cfg.binds[0].action == SWM_ACT_SCRATCHPAD_NEXT);
+    assert(cfg.binds[1].action == SWM_ACT_SCRATCHPAD_ADD);
+    assert(cfg.binds[2].action == SWM_ACT_UNSCRATCHPAD);
+    assert(cfg.binds[3].action == SWM_ACT_FOCUS_OUTPUT);
+    assert(cfg.binds[4].action == SWM_ACT_MOVE_TO_OUTPUT);
+
+    /* Nested theme include (depth > 1) must be rejected */
+    FILE *nf = fopen(nested_theme, "w");
+    assert(nf != NULL);
+    fprintf(nf, "theme = %s\n", theme_path);
+    fclose(nf);
+    cf = fopen(cfg_path, "w");
+    assert(cf != NULL);
+    fprintf(cf, "theme = %s\n", nested_theme);
+    fclose(cf);
+    assert(!swm_config_load_file(&cfg, cfg_path));
+    assert(cfg.background_color == 0xF4F6FAu); /* Transactional rollback preserved previous */
+
+    remove(theme_path);
+    remove(nested_theme);
+    remove(cfg_path);
+    swm_config_free(&cfg);
+
+    /* 2. Multi-window scratchpad cycling + unscratchpad + safe removal */
+    struct swm_layout l;
+    swm_layout_init(&l, 1280.0, 720.0, 1.0);
+    struct swm_view v1 = { .id = 1, .mapped = true, .app_id = "sp1", .title = "one" };
+    struct swm_view v2 = { .id = 2, .mapped = true, .app_id = "sp2", .title = "two" };
+    struct swm_view v3 = { .id = 3, .mapped = true, .app_id = "sp3", .title = "three" };
+    struct swm_view v4 = { .id = 4, .mapped = true, .app_id = "main", .title = "keep" };
+    swm_layout_add_view(&l, &v1);
+    swm_layout_add_view(&l, &v2);
+    swm_layout_add_view(&l, &v3);
+    swm_layout_add_view(&l, &v4);
+
+    swm_layout_focus_view(&l, &v1);
+    swm_layout_scratchpad_add(&l);
+    swm_layout_focus_view(&l, &v2);
+    swm_layout_scratchpad_add(&l);
+    swm_layout_focus_view(&l, &v3);
+    swm_layout_scratchpad_add(&l);
+    assert(l.scratchpad_count == 3);
+    assert(v1.in_scratchpad && v1.scratchpad_hidden);
+    assert(v2.in_scratchpad && v2.scratchpad_hidden);
+    assert(v3.in_scratchpad && v3.scratchpad_hidden);
+
+    /* Toggle reveals active scratchpad slot (v3), next cycles v3 -> v1 -> v2 -> v3 */
+    swm_layout_toggle_scratchpad(&l);
+    assert(!v3.scratchpad_hidden && swm_layout_focused_view(&l) == &v3);
+    swm_layout_scratchpad_next(&l);
+    assert(v3.scratchpad_hidden && !v1.scratchpad_hidden && swm_layout_focused_view(&l) == &v1);
+    swm_layout_scratchpad_next(&l);
+    assert(v1.scratchpad_hidden && !v2.scratchpad_hidden && swm_layout_focused_view(&l) == &v2);
+    swm_layout_scratchpad_next(&l);
+    assert(v2.scratchpad_hidden && !v3.scratchpad_hidden && swm_layout_focused_view(&l) == &v3);
+
+    /* Unscratchpad detaches v3 cleanly while keeping it visible */
+    swm_layout_unscratchpad(&l);
+    assert(!v3.in_scratchpad && !v3.scratchpad_hidden && l.scratchpad_count == 2);
+
+    /* Removing a scratchpad view compacts the ring with zero dangling pointers */
+    swm_layout_remove_view(&l, &v1);
+    assert(l.scratchpad_count == 1 && l.scratchpad_view == &v2);
+    swm_layout_remove_view(&l, &v2);
+    assert(l.scratchpad_count == 0 && l.scratchpad_view == NULL);
+    swm_layout_remove_view(&l, &v3);
+    swm_layout_remove_view(&l, &v4);
+    swm_layout_finish(&l);
+
+    /* 3. Per-frame syncobj budget helper & one-shot release poll timer */
+    assert(swm_syncobj_budget_remaining(1000ULL, 400ULL) == 600ULL);
+    assert(swm_syncobj_budget_remaining(1000ULL, 1000ULL) == 0ULL);
+    assert(swm_syncobj_budget_remaining(1000ULL, 1500ULL) == 0ULL);
+
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    s.display = wl_display_create();
+    assert(s.display != NULL);
+    s.loop = wl_display_get_event_loop(s.display);
+    int rel_fired = 0;
+    s.release_timer = wl_event_loop_add_timer(s.loop, dummy_release_cb, &rel_fired);
+    assert(s.release_timer != NULL);
+    swm_pacing_schedule_release_poll(&s, false);
+    assert(!s.release_timer_armed);
+    swm_pacing_schedule_release_poll(&s, true);
+    assert(s.release_timer_armed);
+    swm_pacing_schedule_release_poll(&s, false);
+    assert(!s.release_timer_armed);
+    wl_event_source_remove(s.release_timer);
+
+    /* 4. get-state additive "outputs":[...] JSON array */
+    swm_config_init_defaults(&s.config);
+    swm_layout_init(&s.layout, 1280.0, 720.0, 1.0);
+    char jbuf[4096];
+    assert(swm_ipc_format_state(&s, jbuf, sizeof(jbuf)) > 0);
+    assert(strstr(jbuf, "\"outputs\":[{\"name\":\"nested\",\"active\":true,\"active_workspace\":0") != NULL);
+
+    /* 5. Wave 3 audit: swm_log control-char / ANSI sanitization & O_NOFOLLOW log_path */
+    char log_path[128], log_link[128];
+    snprintf(log_path, sizeof(log_path), "/tmp/wls_wm_w3_log_%ld.log", (long)getpid());
+    snprintf(log_link, sizeof(log_link), "/tmp/wls_wm_w3_link_%ld.log", (long)getpid());
+    remove(log_path);
+    remove(log_link);
+
+    swm_log_init("debug", log_path);
+    swm_log(SWM_LOG_DEBUG, "audit", "title=\x1b]52;c;evil\a\nforged_line\r");
+    swm_log_finish();
+
+    FILE *lf = fopen(log_path, "r");
+    assert(lf != NULL);
+    char lbuf[512] = { 0 };
+    size_t lread = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+    fclose(lf);
+    assert(lread > 0);
+    assert(strchr(lbuf, '\x1b') == NULL);
+    assert(strchr(lbuf, '\r') == NULL);
+    /* Must be a single log line (only 1 trailing newline) */
+    char *first_nl = strchr(lbuf, '\n');
+    assert(first_nl != NULL && first_nl[1] == '\0');
+
+    /* Symlink log_path must be refused (O_NOFOLLOW) */
+    assert(symlink(log_path, log_link) == 0);
+    swm_log_init("info", log_link);
+    swm_log(SWM_LOG_INFO, "audit", "must_not_append_through_symlink");
+    swm_log_finish();
+    lf = fopen(log_path, "r");
+    assert(lf != NULL);
+    char lbuf2[512] = { 0 };
+    size_t lread2 = fread(lbuf2, 1, sizeof(lbuf2) - 1, lf);
+    fclose(lf);
+    assert(lread2 == lread);
+    assert(strstr(lbuf2, "must_not_append_through_symlink") == NULL);
+    remove(log_link);
+    remove(log_path);
+    swm_log_set_level(SWM_LOG_INFO);
+
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    wl_display_destroy(s.display);
+    printf("[PASS] Wave 2+3 features (theme include/override/depth=1, multi-scratchpad, release timer, outputs[], log sanitization)\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -1887,6 +2222,8 @@ int main(void) {
     test_v0170_gpu_and_drm_optimizations();
     test_v0172_input_hotplug_and_resume();
     test_v0175_phase1_hardening_and_ergonomics();
+    test_wave1_reliability_and_contracts();
+    test_wave2_features();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

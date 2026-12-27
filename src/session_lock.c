@@ -99,6 +99,8 @@ static void lock_release_server(struct swm_server *s, struct wl_resource *lock_r
     swm_data_control_on_lock_change(s, false);
     swm_text_input_on_lock_change(s, false);
     swm_configure_all_views(s);
+    swm_idle_sync_inhibitors(s);
+    swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 }
 
@@ -230,6 +232,8 @@ static void lock_mgr_lock(struct wl_client *client, struct wl_resource *res, uin
     swm_pointer_gesture_hold_end(s, swm_now_ms(), true);
     swm_seat_sync_lock_focus(s, true);
     swm_configure_all_views(s);
+    swm_idle_sync_inhibitors(s);
+    swm_ipc_mark_dirty(s);
     swm_schedule_redraw(s);
 
     wl_resource_set_implementation(lr, &session_lock_impl, s, lock_resource_destroy);

@@ -2,6 +2,22 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.21.0 (2026-12-27)
+- **Simultaneous Multi-CRTC DRM/KMS & Shared Single-`VkDevice` Multi-Output:**
+  - Added simultaneous multi-monitor DRM/KMS rendering (`src/backend_drm.c`, `src/output_mgmt.c`, `src/vk_render.c`) using per-output scanout targets on the single primary `VkDevice` (`swm_vk_add_drm_target`/`swm_vk_remove_drm_target`/`swm_vk_render_drm_target`, zero cross-device handle UB, dedicated per-target command buffers and fences).
+  - Added per-output workspace focus, `focus-output <next|prev|name>` and `move-to-output <next|prev|name>` actions, secondary CRTC hotplug teardown, CRTC exclusion and primary-promotion collision guards, secondary DPMS power off/on, transactional `wlr-output-management-v1` rollback (including `vrr_mode` and deferred scale persistence), and additive `"outputs":[...]` array in `get-state` JSON.
+- **Vulkan, DRM & Syncobj Resilience and Zero-Wakeup Idle Hygiene:**
+  - Replaced unbounded Vulkan waits with 2 s timeouts (`VK_ERROR_DEVICE_LOST` / `VK_ERROR_SURFACE_LOST_KHR` / `VK_TIMEOUT` diagnostics and clean CRTC/libseat shutdown unwind), added exponential present retry backoff (`2 ms -> ... -> 100 ms`), non-blocking DRM hotplug (`drmModeGetConnectorCurrent()` outside `HOTPLUG=1`), full modeset recovery on output reconnect, and atomic KMS re-try on VT resume.
+  - Added bounded 2 ms per-frame explicit-sync acquire in `barrier_dmabuf_surfaces()` with non-blocking timeline polling, one-shot 16 ms deferred `wl_buffer.release` poll timer (`0` idle wakeups when drained), idle GPU staging/readback memory reclamation (with `staging_used_in_frame` tracking to prevent active SHM thrash), and `0`-wakeup idle-notifier timer pause while idle inhibitors are active.
+- **Shared Suite Contracts, Themes, Multi-Scratchpad & Ergonomics:**
+  - Aligned default dark palette (`#14171E` / `#DCE3F0` / `#7FC8FF` / `#7A8599` / `#2C3444`), unified boolean parser (`true|false|on|off|yes|no|1|0`), `SIGHUP` atomic config reload (with XKB validation-before-commit, live `output_hz` preservation, >1023 B line warnings, and cumulative read-byte caps), `--check-config`, structured `swm_log` (`WLS_WM_LOG` + `--log <path>`), and `get-diagnostics` IPC action.
+  - Added `theme = <path>` single-depth include (`~/.config/wls/theme.conf` with post-`theme` key overrides) and POSIX `extra/wls-theme` switcher (`dark`, `light`, `<file>`, `--status`; signals `HUP`/`HUP`/`USR1`).
+  - Upgraded scratchpad to a 16-slot cycling ring (`toggle-scratchpad`, `scratchpad-add`, `scratchpad-next`, `unscratchpad`), added `extra/wls-window-switcher` (POSIX quote/escape-aware JSON `awk` scanner), split `config.tty.conf` and `config.macbook.conf`, and added non-blocking `graphical-session.target` systemd lifecycle integration.
+- **Security Hardening & Expanded Verification:**
+  - Installed async-signal-safe fatal signal handler (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGFPE`, unblocking `sig` before `raise(sig)` for core dumps) and fixed startup failure cleanup unwind.
+  - Hardened `swm_log` against control-char/ANSI/CRLF log injection + `O_NOFOLLOW`/`S_ISREG` log open, added bounded 64 KiB per-client IPC write queues, hardened `wls-wm-msg` with 3 s socket timeouts, exit `2` on `"ok":false`, newline-smuggling rejection, and premature-EOF exit `1`, and enforced per-client caps (`SWM_MAX_SURFACES_PER_CLIENT = 256`, `SWM_MAX_DMABUFS_PER_CLIENT = 256`).
+  - Added real CLI wire tests (`tests/test_msg.c`), headless Vulkan/Lavapipe SPIR-V smoke tests (`tests/test_vk_smoke.c`, `make test-vk`), and CI enforcement of `DT_NEEDED <= 8`, `test_core_soak`, `shellcheck`, and `groff`.
+
 ## v0.20.1 (2026-12-26)
 - **Security, Explicit Sync, Atomic KMS & Vulkan Hardening:**
   - Fixed shutdown teardown ordering (`wl_display_destroy_clients()` before `swm_vk_destroy()` and `backend->destroy()`) and eliminated cached closed-FD ioctls in `src/syncobj.c`.

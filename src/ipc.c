@@ -17,16 +17,21 @@
 #define SWM_MAX_IPC_CLIENTS  32
 #define SWM_IPC_BUF_CAP      4096
 #define SWM_IPC_STATE_CAP    8192
-#define SWM_IPC_MAX_FAILS    8
+#define SWM_IPC_OUT_INIT_CAP 8192
+#define SWM_IPC_OUT_CAP      65536
 
 struct swm_ipc_client {
     struct swm_ipc *ipc;
     int fd;
     struct wl_event_source *ev;
     bool subscribed;
-    int send_fails;
     char in_buf[SWM_IPC_BUF_CAP];
     size_t in_len;
+    char *out_buf;
+    size_t out_cap;
+    size_t out_head;
+    size_t out_len;
+    uint32_t ev_mask;
 };
 
 struct swm_ipc {
@@ -67,6 +72,12 @@ static void jb_append_int(struct json_buf *jb, int v) {
 static void jb_append_u32(struct json_buf *jb, uint32_t v) {
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "%u", v);
+    jb_append(jb, tmp);
+}
+
+static void jb_append_u64(struct json_buf *jb, uint64_t v) {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
     jb_append(jb, tmp);
 }
 
@@ -335,7 +346,13 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     jb_append_int(&jb, hz);
     jb_append(&jb, ",\"drm\":");
     jb_append_bool(&jb, is_drm);
-    jb_append(&jb, "},\"overview\":");
+    jb_append(&jb, "},\"output_name\":");
+    jb_append_str(&jb, out_name);
+    jb_append(&jb, ",\"scale\":");
+    jb_append_double2(&jb, sc);
+    jb_append(&jb, ",\"locked\":");
+    jb_append_bool(&jb, s->session_lock_active);
+    jb_append(&jb, ",\"overview\":");
     jb_append_bool(&jb, l->overview_active);
     jb_append(&jb, ",\"fullscreen\":");
     jb_append_bool(&jb, fs != NULL);
@@ -397,6 +414,66 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         jb_append(&jb, ",\"urgent\":");
         jb_append_bool(&jb, workspace_any_urgent(l, ws));
         jb_append(&jb, "}");
+    }
+    jb_append(&jb, "],\"outputs\":[");
+    int emitted_outputs = 0;
+    int active_out_idx = s->active_output_idx;
+    if (active_out_idx < 0 || active_out_idx >= s->output_head_count ||
+        !s->output_heads[active_out_idx].enabled) {
+        active_out_idx = -1;
+        for (int i = 0; i < s->output_head_count; i++) {
+            if (s->output_heads[i].enabled) {
+                active_out_idx = i;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < s->output_head_count; i++) {
+        const struct swm_output_head *h = &s->output_heads[i];
+        if (!h->enabled) continue;
+        if (emitted_outputs > 0) jb_append(&jb, ",");
+        int hw = out_w;
+        int hh = out_h;
+        if (h->current_mode_idx >= 0 && h->current_mode_idx < h->mode_count) {
+            hw = h->modes[h->current_mode_idx].width;
+            hh = h->modes[h->current_mode_idx].height;
+        }
+        double hsc = h->scale > 0.0 ? h->scale : sc;
+        bool is_active = (i == active_out_idx);
+        int hws = (is_active && l->active_ws) ? l->active_ws->index : h->active_workspace;
+        if (hws < 0) hws = 0;
+
+        jb_append(&jb, "{\"name\":");
+        jb_append_str(&jb, h->name);
+        jb_append(&jb, ",\"active\":");
+        jb_append_bool(&jb, is_active);
+        jb_append(&jb, ",\"active_workspace\":");
+        jb_append_int(&jb, hws);
+        jb_append(&jb, ",\"scale\":");
+        jb_append_double2(&jb, hsc);
+        jb_append(&jb, ",\"width\":");
+        jb_append_int(&jb, hw);
+        jb_append(&jb, ",\"height\":");
+        jb_append_int(&jb, hh);
+        jb_append(&jb, ",\"x\":");
+        jb_append_int(&jb, h->x);
+        jb_append(&jb, ",\"y\":");
+        jb_append_int(&jb, h->y);
+        jb_append(&jb, "}");
+        emitted_outputs++;
+    }
+    if (emitted_outputs == 0) {
+        jb_append(&jb, "{\"name\":");
+        jb_append_str(&jb, out_name);
+        jb_append(&jb, ",\"active\":true,\"active_workspace\":");
+        jb_append_int(&jb, l->active_ws ? l->active_ws->index : 0);
+        jb_append(&jb, ",\"scale\":");
+        jb_append_double2(&jb, sc);
+        jb_append(&jb, ",\"width\":");
+        jb_append_int(&jb, out_w);
+        jb_append(&jb, ",\"height\":");
+        jb_append_int(&jb, out_h);
+        jb_append(&jb, ",\"x\":0,\"y\":0}");
     }
     jb_append(&jb, "]}\n");
     return jb.len;
@@ -484,6 +561,75 @@ done:
     return jb.len;
 }
 
+size_t swm_ipc_format_diagnostics(const struct swm_server *s, char *buf, size_t cap) {
+    if (!s || !buf || cap < 4) return 0;
+    buf[0] = '\0';
+    struct json_buf jb = { .data = buf, .cap = cap - 1, .len = 0 };
+
+    int client_count = 0;
+    if (s->display) {
+        struct wl_list *clist = wl_display_get_client_list(s->display);
+        if (clist) {
+            struct wl_client *cl;
+            wl_client_for_each(cl, clist) {
+                (void)cl;
+                client_count++;
+            }
+        }
+    }
+
+    int view_count = 0;
+    const struct swm_layout *l = &s->layout;
+    if (l->workspaces.next != NULL) {
+        const struct swm_workspace *ws;
+        wl_list_for_each(ws, &l->workspaces, link) {
+            const struct swm_column *col;
+            wl_list_for_each(col, &ws->columns, link) {
+                const struct swm_view *v;
+                wl_list_for_each(v, &col->views, link) {
+                    if (v->mapped) view_count++;
+                }
+            }
+        }
+    }
+    if (l->floating_views.next != NULL) {
+        const struct swm_view *fv;
+        wl_list_for_each(fv, &l->floating_views, link) {
+            if (fv->mapped) view_count++;
+        }
+    }
+
+    bool atomic_kms = (s->backend && s->backend->ops && s->backend->ops->is_atomic_kms)
+        ? s->backend->ops->is_atomic_kms(s->backend) : false;
+    const char *drm_conn = (s->backend && s->backend->is_drm &&
+                            s->backend->ops && s->backend->ops->get_output_name)
+        ? s->backend->ops->get_output_name(s->backend) : NULL;
+    if (!drm_conn) drm_conn = "";
+
+    uint64_t now = swm_now_ns();
+    uint64_t uptime_ms = (s->start_time_ns > 0 && now >= s->start_time_ns)
+        ? ((now - s->start_time_ns) / 1000000ULL) : 0ULL;
+
+    jb_append(&jb, "{\"ok\":true,\"vulkan_device_lost\":");
+    jb_append_u64(&jb, s->diag_vk_device_lost);
+    jb_append(&jb, ",\"flip_timeouts\":");
+    jb_append_u64(&jb, s->diag_flip_timeouts);
+    jb_append(&jb, ",\"atomic_kms\":");
+    jb_append_bool(&jb, atomic_kms);
+    jb_append(&jb, ",\"drm_connector\":");
+    jb_append_str(&jb, drm_conn);
+    jb_append(&jb, ",\"clients\":");
+    jb_append_int(&jb, client_count);
+    jb_append(&jb, ",\"views\":");
+    jb_append_int(&jb, view_count);
+    jb_append(&jb, ",\"uptime_ms\":");
+    jb_append_u64(&jb, uptime_ms);
+    jb_append(&jb, ",\"locked\":");
+    jb_append_bool(&jb, s->session_lock_active);
+    jb_append(&jb, "}\n");
+    return jb.len;
+}
+
 /* ---------- Client Transport ---------- */
 
 static void ipc_close_client(struct swm_ipc_client *c) {
@@ -497,21 +643,102 @@ static void ipc_close_client(struct swm_ipc_client *c) {
     }
     if (c->ev) wl_event_source_remove(c->ev);
     if (c->fd >= 0) close(c->fd);
+    free(c->out_buf);
     free(c);
 }
 
+static void ipc_update_ev_mask(struct swm_ipc_client *c) {
+    if (!c || !c->ev) return;
+    uint32_t want = WL_EVENT_READABLE | (c->out_len > 0 ? WL_EVENT_WRITABLE : 0u);
+    if (want != c->ev_mask) {
+        c->ev_mask = want;
+        wl_event_source_fd_update(c->ev, want);
+    }
+}
+
+static bool ipc_flush_out(struct swm_ipc_client *c) {
+    if (!c || c->fd < 0) return false;
+    while (c->out_len > 0) {
+        ssize_t n = send(c->fd, c->out_buf + c->out_head, c->out_len,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            c->out_head += (size_t)n;
+            c->out_len -= (size_t)n;
+            if (c->out_len == 0) {
+                c->out_head = 0;
+            }
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return false;
+        }
+        return false;
+    }
+    ipc_update_ev_mask(c);
+    return true;
+}
+
 static bool ipc_send_raw(struct swm_ipc_client *c, const char *data, size_t len) {
-    if (!c || c->fd < 0 || len == 0) return false;
-    ssize_t n = send(c->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (n == (ssize_t)len) {
-        c->send_fails = 0;
-        return true;
+    if (!c || c->fd < 0) return false;
+    if (len == 0) return true;
+
+    const char *rem_data = data;
+    size_t rem_len = len;
+
+    /* Fast path: try immediate non-blocking write when queue is empty */
+    if (c->out_len == 0) {
+        for (;;) {
+            ssize_t n = send(c->fd, rem_data, rem_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n == (ssize_t)rem_len) {
+                return true;
+            }
+            if (n > 0) {
+                rem_data += n;
+                rem_len -= (size_t)n;
+                break; /* Queue remaining bytes */
+            }
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                return false;
+            }
+            return false;
+        }
     }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        c->send_fails++;
-        return c->send_fails < SWM_IPC_MAX_FAILS;
+
+    if (c->out_len + rem_len > SWM_IPC_OUT_CAP) {
+        swm_log(SWM_LOG_WARN, "ipc",
+                "client write buffer overflow (%zu + %zu > %d); disconnecting",
+                c->out_len, rem_len, SWM_IPC_OUT_CAP);
+        return false;
     }
-    return false;
+
+    /* Compact queued bytes to start of buffer if needed */
+    if (c->out_head > 0 && c->out_head + c->out_len + rem_len > c->out_cap) {
+        if (c->out_len > 0) {
+            memmove(c->out_buf, c->out_buf + c->out_head, c->out_len);
+        }
+        c->out_head = 0;
+    }
+
+    if (c->out_head + c->out_len + rem_len > c->out_cap) {
+        size_t new_cap = c->out_cap ? c->out_cap : SWM_IPC_OUT_INIT_CAP;
+        while (new_cap < c->out_len + rem_len) {
+            new_cap *= 2;
+        }
+        if (new_cap > SWM_IPC_OUT_CAP) new_cap = SWM_IPC_OUT_CAP;
+        char *nb = realloc(c->out_buf, new_cap);
+        if (!nb) return false;
+        c->out_buf = nb;
+        c->out_cap = new_cap;
+    }
+
+    memcpy(c->out_buf + c->out_head + c->out_len, rem_data, rem_len);
+    c->out_len += rem_len;
+    ipc_update_ev_mask(c);
+    return true;
 }
 
 static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
@@ -536,6 +763,15 @@ static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
         char wins[32768];
         size_t wlen = swm_ipc_format_windows(ipc->server, wins, sizeof(wins));
         if (!ipc_send_raw(c, wins, wlen)) {
+            ipc_close_client(c);
+        }
+        return;
+    }
+
+    if (strcmp(line, "get-diagnostics") == 0) {
+        char diag[1024];
+        size_t dlen = swm_ipc_format_diagnostics(ipc->server, diag, sizeof(diag));
+        if (!ipc_send_raw(c, diag, dlen)) {
             ipc_close_client(c);
         }
         return;
@@ -587,7 +823,17 @@ static void ipc_handle_line(struct swm_ipc_client *c, char *line) {
 
 static int on_ipc_client_event(int fd, uint32_t mask, void *data) {
     struct swm_ipc_client *c = data;
-    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+    if (mask & WL_EVENT_ERROR) {
+        ipc_close_client(c);
+        return 0;
+    }
+    if (mask & WL_EVENT_WRITABLE) {
+        if (!ipc_flush_out(c)) {
+            ipc_close_client(c);
+            return 0;
+        }
+    }
+    if ((mask & WL_EVENT_HANGUP) && !(mask & WL_EVENT_READABLE)) {
         ipc_close_client(c);
         return 0;
     }
@@ -682,6 +928,7 @@ static int on_ipc_accept(int fd, uint32_t mask, void *data) {
         }
         c->ipc = ipc;
         c->fd = cfd;
+        c->ev_mask = WL_EVENT_READABLE;
         c->ev = wl_event_loop_add_fd(ipc->server->loop, cfd, WL_EVENT_READABLE,
                                      on_ipc_client_event, c);
         if (!c->ev) {
@@ -783,7 +1030,7 @@ bool swm_ipc_init(struct swm_server *s, const char *override_path, swm_ipc_actio
     int bret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
     umask(old_umask);
     if (bret < 0) {
-        fprintf(stderr, "[ipc] bind(%s) failed: %s\n", ipc->socket_path, strerror(errno));
+        swm_log(SWM_LOG_ERROR, "ipc", "bind(%s) failed: %s", ipc->socket_path, strerror(errno));
         close(fd);
         free(ipc);
         return false;

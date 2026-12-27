@@ -19,6 +19,11 @@
 #define MAX_DESCRIPTORS       2048
 #define MAX_PENDING_UPLOADS   64
 #define INITIAL_STAGING_BYTES (1ULL * 1024ULL * 1024ULL)
+#define STAGING_SHRINK_THRESHOLD (4ULL * 1024ULL * 1024ULL)
+#define STAGING_IDLE_FRAMES   180u
+#define READBACK_IDLE_NS      (5ULL * 1000000000ULL)
+#define SWM_SYNCOBJ_FRAME_BUDGET_NS 2000000ULL /* 2ms total per-frame acquire wait budget */
+#define SWM_VK_WAIT_TIMEOUT_NS 2000000000ULL /* 2 seconds */
 
 /* Deferred DMA-BUF wl_buffer.release entry (drained after frame fence signals) */
 struct swm_vk_buf_release {
@@ -65,7 +70,26 @@ struct swm_vk_texture {
     struct swm_vk_texture *retire_next;
 };
 
+#define SWM_VK_MAX_EXTRA_TARGETS 3
+
+struct swm_vk_drm_target {
+    bool active;
+    VkExtent2D extent;
+    uint32_t fb_count;
+    VkImage images[4];
+    VkDeviceMemory mems[4];
+    VkImageView views[4];
+    VkFramebuffer framebuffers[4];
+    bool img_initialized[4];
+    VkCommandBuffer cmd_bufs[MAX_FRAMES_IN_FLIGHT];
+    VkFence in_flight[MAX_FRAMES_IN_FLIGHT];
+    uint32_t frame_idx;
+};
+
 struct swm_vk {
+    struct swm_server *server;
+    bool device_lost;
+
     VkInstance instance;
     VkPhysicalDevice phys_dev;
     VkDevice device;
@@ -125,6 +149,11 @@ struct swm_vk {
     void *staging_ptr[MAX_FRAMES_IN_FLIGHT];
     VkDeviceSize staging_cap[MAX_FRAMES_IN_FLIGHT];
     VkDeviceSize staging_used[MAX_FRAMES_IN_FLIGHT];
+    bool staging_used_in_frame[MAX_FRAMES_IN_FLIGHT];
+    uint32_t staging_idle_frames[MAX_FRAMES_IN_FLIGHT];
+
+    /* Simultaneous Multi-CRTC extra scanout targets sharing this single VkDevice */
+    struct swm_vk_drm_target extra_targets[SWM_VK_MAX_EXTRA_TARGETS];
 
     struct swm_vk_shm_upload pending_uploads[MAX_PENDING_UPLOADS];
     uint32_t pending_upload_count;
@@ -145,9 +174,45 @@ struct swm_vk {
     void *readback_ptr;
     VkDeviceSize readback_cap;
     bool readback_coherent;
+    uint64_t readback_last_used_ns;
 };
 
 /* ---------- Vulkan Helpers ---------- */
+
+static void vk_handle_error(struct swm_vk *vk, VkResult res, const char *op) {
+    if (!vk || res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) return;
+    if (res == VK_TIMEOUT) {
+        if (vk->server) vk->server->diag_vk_timeouts++;
+        swm_log(SWM_LOG_WARN, "vk", "%s timed out after 2000ms", op);
+    } else if (res == VK_ERROR_DEVICE_LOST) {
+        if (!vk->device_lost) {
+            vk->device_lost = true;
+            if (vk->server) {
+                vk->server->diag_vk_device_lost++;
+                vk->server->fatal_exit_code = 1;
+                vk->server->running = false;
+                if (vk->server->display) {
+                    wl_display_terminate(vk->server->display);
+                }
+            }
+            swm_log(SWM_LOG_ERROR, "vk",
+                    "%s returned VK_ERROR_DEVICE_LOST; requesting clean compositor shutdown", op);
+        }
+    } else if (res == VK_ERROR_SURFACE_LOST_KHR) {
+        vk->need_recreate = true;
+        swm_log(SWM_LOG_WARN, "vk",
+                "%s returned VK_ERROR_SURFACE_LOST_KHR; marking swapchain for recreate", op);
+    } else if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        vk->need_recreate = true;
+        swm_log(SWM_LOG_DEBUG, "vk", "%s returned VK_ERROR_OUT_OF_DATE_KHR", op);
+    } else {
+        swm_log(SWM_LOG_WARN, "vk", "%s failed (VkResult=%d)", op, (int)res);
+    }
+}
+
+void swm_vk_set_server(struct swm_vk *vk, struct swm_server *s) {
+    if (vk) vk->server = s;
+}
 
 static uint32_t find_mem_type(VkPhysicalDevice pd, uint32_t type_bits, VkMemoryPropertyFlags props) {
     VkPhysicalDeviceMemoryProperties mp;
@@ -184,8 +249,15 @@ static void end_oneshot_cmd(struct swm_vk *vk, VkCommandBuffer cmd) {
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd,
     };
-    vkQueueSubmit(vk->gfx_queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(vk->gfx_queue);
+    VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, VK_NULL_HANDLE);
+    if (sub != VK_SUCCESS) {
+        vk_handle_error(vk, sub, "vkQueueSubmit(oneshot)");
+    } else {
+        VkResult wi = vkQueueWaitIdle(vk->gfx_queue);
+        if (wi != VK_SUCCESS) {
+            vk_handle_error(vk, wi, "vkQueueWaitIdle(oneshot)");
+        }
+    }
     vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
 }
 
@@ -312,7 +384,7 @@ static VkDescriptorSet alloc_tex_descriptor(struct swm_vk *vk, VkImageView view)
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(vk->device, &ai, &ds) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] descriptor pool exhausted (MAX_DESCRIPTORS=%d)\n", MAX_DESCRIPTORS);
+        swm_log(SWM_LOG_WARN, "vk", "descriptor pool exhausted (MAX_DESCRIPTORS=%d)", MAX_DESCRIPTORS);
         return VK_NULL_HANDLE;
     }
     VkDescriptorImageInfo ii = {
@@ -400,6 +472,14 @@ bool swm_vk_defer_buffer_release(struct swm_vk *vk, struct wl_resource *buf_res)
     return swm_vk_defer_buffer_release_ex(vk, buf_res, NULL);
 }
 
+bool swm_vk_has_pending_releases(const struct swm_vk *vk) {
+    if (!vk || !vk->device) return false;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (vk->release_ring[i] || vk->retire_ring[i]) return true;
+    }
+    return false;
+}
+
 void swm_vk_poll_releases(struct swm_vk *vk) {
     if (!vk || !vk->device) return;
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
@@ -411,30 +491,94 @@ void swm_vk_poll_releases(struct swm_vk *vk) {
     }
 }
 
+void swm_vk_reclaim_idle_memory(struct swm_vk *vk, uint64_t now_ns) {
+    if (!vk || !vk->device || vk->device_lost) return;
+
+    /* Free oversized idle screencopy readback buffer once idle past threshold */
+    if (vk->readback_buf != VK_NULL_HANDLE &&
+        now_ns >= vk->readback_last_used_ns &&
+        (now_ns - vk->readback_last_used_ns) >= READBACK_IDLE_NS) {
+        swm_log(SWM_LOG_DEBUG, "vk", "reclaiming idle readback buffer (%llu KiB)",
+                (unsigned long long)(vk->readback_cap / 1024ULL));
+        if (vk->readback_ptr) {
+            vkUnmapMemory(vk->device, vk->readback_mem);
+            vk->readback_ptr = NULL;
+        }
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        if (vk->readback_mem) vkFreeMemory(vk->device, vk->readback_mem, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+        vk->readback_mem = VK_NULL_HANDLE;
+        vk->readback_cap = 0;
+    }
+
+    /* Shrink/free oversized idle staging ring buffers after STAGING_IDLE_FRAMES */
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (vk->staging_buf[i] == VK_NULL_HANDLE || vk->staging_cap[i] <= STAGING_SHRINK_THRESHOLD) {
+            continue;
+        }
+        if (vk->staging_used[i] > 0 || vk->staging_used_in_frame[i]) {
+            vk->staging_idle_frames[i] = 0;
+            continue;
+        }
+        if (vk->staging_idle_frames[i] >= STAGING_IDLE_FRAMES &&
+            vkGetFenceStatus(vk->device, vk->in_flight[i]) == VK_SUCCESS) {
+            swm_log(SWM_LOG_DEBUG, "vk", "reclaiming oversized idle staging[%u] (%llu KiB)",
+                    i, (unsigned long long)(vk->staging_cap[i] / 1024ULL));
+            if (vk->staging_ptr[i]) {
+                vkUnmapMemory(vk->device, vk->staging_mem[i]);
+                vk->staging_ptr[i] = NULL;
+            }
+            vkDestroyBuffer(vk->device, vk->staging_buf[i], NULL);
+            if (vk->staging_mem[i]) vkFreeMemory(vk->device, vk->staging_mem[i], NULL);
+            vk->staging_buf[i] = VK_NULL_HANDLE;
+            vk->staging_mem[i] = VK_NULL_HANDLE;
+            vk->staging_cap[i] = 0;
+            vk->staging_idle_frames[i] = 0;
+        }
+    }
+}
+
 void swm_vk_wait_last_drm_frame(struct swm_vk *vk) {
-    if (!vk || !vk->device || !vk->is_drm || !vk->has_rendered_frame) return;
+    if (!vk || !vk->device || !vk->is_drm || !vk->has_rendered_frame || vk->device_lost) return;
     uint32_t slot = vk->last_rendered_frame_idx % MAX_FRAMES_IN_FLIGHT;
-    vkWaitForFences(vk->device, 1, &vk->in_flight[slot], VK_TRUE, UINT64_MAX);
+    VkResult wr = vkWaitForFences(vk->device, 1, &vk->in_flight[slot], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+    if (wr != VK_SUCCESS) {
+        vk_handle_error(vk, wr, "vkWaitForFences(last_drm_frame)");
+        return;
+    }
     drain_retired_textures(vk, slot);
     drain_deferred_releases(vk, slot);
 }
 
-static void prepare_frame_slot(struct swm_vk *vk) {
+static bool prepare_frame_slot(struct swm_vk *vk) {
+    if (!vk || !vk->device || vk->device_lost) return false;
     uint32_t fi = vk->frame_idx;
     if (!vk->frame_fence_waited) {
-        vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+        VkResult wr = vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+        if (wr != VK_SUCCESS) {
+            vk_handle_error(vk, wr, "vkWaitForFences(frame_slot)");
+            return false;
+        }
         drain_retired_textures(vk, fi);
         drain_deferred_releases(vk, fi);
+        if (!vk->staging_used_in_frame[fi] && vk->staging_cap[fi] > STAGING_SHRINK_THRESHOLD) {
+            vk->staging_idle_frames[fi]++;
+        } else {
+            vk->staging_idle_frames[fi] = 0;
+        }
+        vk->staging_used_in_frame[fi] = false;
         vk->staging_used[fi] = 0;
         vk->frame_fence_waited = true;
     }
     swm_vk_poll_releases(vk);
+    swm_vk_reclaim_idle_memory(vk, swm_now_ns());
+    return true;
 }
 
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex) {
     if (!vk || !tex) return;
     /* Wait on this slot's 2-frame-old fence and drain prior retirements first (GP1) */
-    prepare_frame_slot(vk);
+    (void)prepare_frame_slot(vk);
     uint32_t slot = vk->frame_idx % MAX_FRAMES_IN_FLIGHT;
     tex->retire_next = vk->retire_ring[slot];
     vk->retire_ring[slot] = tex;
@@ -989,6 +1133,7 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
                    (size_t)row_bytes);
         }
     }
+    vk->staging_used_in_frame[fi] = true;
     surf->vk_tex->initialized = true;
     return true;
 }
@@ -1959,7 +2104,9 @@ bool swm_vk_resize(struct swm_vk *vk, uint32_t width, uint32_t height) {
 void swm_vk_destroy(struct swm_vk *vk) {
     if (!vk) return;
     if (vk->device) {
-        vkDeviceWaitIdle(vk->device);
+        if (!vk->device_lost) {
+            vkDeviceWaitIdle(vk->device);
+        }
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
             drain_retired_textures(vk, i);
             drain_deferred_releases(vk, i);
@@ -1978,6 +2125,9 @@ void swm_vk_destroy(struct swm_vk *vk) {
             if (vk->render_done[i]) vkDestroySemaphore(vk->device, vk->render_done[i], NULL);
             if (vk->drm_sync_sem[i]) vkDestroySemaphore(vk->device, vk->drm_sync_sem[i], NULL);
             if (vk->in_flight[i]) vkDestroyFence(vk->device, vk->in_flight[i], NULL);
+        }
+        for (int i = 0; i < SWM_VK_MAX_EXTRA_TARGETS; i++) {
+            swm_vk_remove_drm_target(vk, i);
         }
         destroy_swapchain(vk);
         if (vk->pipeline_opaque) vkDestroyPipeline(vk->device, vk->pipeline_opaque, NULL);
@@ -2223,12 +2373,24 @@ static bool surface_needs_dmabuf_barrier(const struct swm_server *s,
 static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
                                     struct swm_server *s, bool acquire) {
     if (acquire) {
-        /* Wait on explicit-sync acquire points for visible DMA-BUF surfaces before sampling */
+        /* Non-blocking + bounded per-frame budget for explicit-sync acquire points so a slow
+         * client can never stall compositor pacing for 16ms * N. */
+        uint64_t deadline = swm_now_ns() + SWM_SYNCOBJ_FRAME_BUDGET_NS;
+        bool any_unready = false;
         struct swm_surface *surf;
         wl_list_for_each(surf, &s->surfaces, link) {
             if (!surf->vk_tex || !surf->vk_tex->is_dmabuf || !surf->syncobj) continue;
             if (!surface_needs_dmabuf_barrier(s, surf)) continue;
-            (void)swm_syncobj_surface_wait_acquire(surf, 16000000ULL);
+            if (swm_syncobj_surface_wait_acquire(surf, 0ULL)) {
+                continue;
+            }
+            uint64_t rem = swm_syncobj_budget_remaining(deadline, swm_now_ns());
+            if (rem == 0ULL || !swm_syncobj_surface_wait_acquire(surf, rem)) {
+                any_unready = true;
+            }
+        }
+        if (any_unready) {
+            swm_schedule_redraw(s);
         }
     }
     if (vk->has_foreign_queue_ext) {
@@ -2320,7 +2482,7 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
 
 static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
                               struct swm_server *s, VkFramebuffer fb) {
-    /* Configurable canvas background color (default #111318) */
+    /* Configurable canvas background color (default #14171E) */
     uint32_t bg = s->config.background_color;
     VkClearValue clear = { .color = { {
         (float)((bg >> 16) & 0xFFu) / 255.0f,
@@ -2699,10 +2861,15 @@ static void sync_viewport_before_pass(struct swm_vk *vk, struct swm_server *s) {
 }
 
 bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
-    if (!vk || !vk->device || vk->is_drm) return false;
+    if (!vk || !vk->device || vk->is_drm || vk->device_lost) return false;
+    if (!vk->server && s) vk->server = s;
 
     if (vk->need_recreate) {
-        vkDeviceWaitIdle(vk->device);
+        VkResult wi = vkDeviceWaitIdle(vk->device);
+        if (wi == VK_ERROR_DEVICE_LOST) {
+            vk_handle_error(vk, wi, "vkDeviceWaitIdle(recreate)");
+            return false;
+        }
         destroy_swapchain(vk);
         if (!create_swapchain(vk, vk->target_w, vk->target_h)) {
             return false;
@@ -2713,15 +2880,15 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     sync_viewport_before_pass(vk, s);
 
     uint32_t fi = vk->frame_idx;
-    prepare_frame_slot(vk);
+    if (!prepare_frame_slot(vk)) {
+        return false;
+    }
 
     uint32_t img_idx = 0;
-    VkResult acq = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX,
+    VkResult acq = vkAcquireNextImageKHR(vk->device, vk->swapchain, SWM_VK_WAIT_TIMEOUT_NS,
                                          vk->img_avail[fi], VK_NULL_HANDLE, &img_idx);
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-            vk->need_recreate = true;
-        }
+        vk_handle_error(vk, acq, "vkAcquireNextImageKHR");
         return false;
     }
 
@@ -2751,15 +2918,19 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &vk->render_done[fi],
     };
-    if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
-        VkFenceCreateInfo fci = {
-            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            .flags = VK_FENCE_CREATE_SIGNALED_BIT,
-        };
-        VkFence fresh = VK_NULL_HANDLE;
-        if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
-            vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
-            vk->in_flight[fi] = fresh;
+    VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]);
+    if (sub != VK_SUCCESS) {
+        vk_handle_error(vk, sub, "vkQueueSubmit");
+        if (!vk->device_lost) {
+            VkFenceCreateInfo fci = {
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+            };
+            VkFence fresh = VK_NULL_HANDLE;
+            if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
+                vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
+                vk->in_flight[fi] = fresh;
+            }
         }
         return false;
     }
@@ -2778,6 +2949,11 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     VkResult pres = vkQueuePresentKHR(vk->gfx_queue, &pi);
     if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
         vk->need_recreate = true;
+    } else if (pres != VK_SUCCESS) {
+        vk_handle_error(vk, pres, "vkQueuePresentKHR");
+        if (pres == VK_ERROR_DEVICE_LOST || pres == VK_ERROR_SURFACE_LOST_KHR) {
+            return false;
+        }
     }
 
     vk->frame_idx = (fi + 1) % MAX_FRAMES_IN_FLIGHT;
@@ -2787,14 +2963,17 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
 bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx,
                                 int *out_fence_fd) {
     if (out_fence_fd) *out_fence_fd = -1;
-    if (!vk || !vk->device || !vk->is_drm || fb_idx >= vk->swap_img_count) {
+    if (!vk || !vk->device || !vk->is_drm || vk->device_lost || fb_idx >= vk->swap_img_count) {
         return false;
     }
+    if (!vk->server && s) vk->server = s;
 
     sync_viewport_before_pass(vk, s);
 
     uint32_t fi = vk->frame_idx;
-    prepare_frame_slot(vk);
+    if (!prepare_frame_slot(vk)) {
+        return false;
+    }
 
     bool need_sw_cursor = s->backend &&
         (!s->backend->ops->has_hw_cursor || !s->backend->ops->has_hw_cursor(s->backend));
@@ -2865,15 +3044,19 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
         .signalSemaphoreCount = export_sync ? 1u : 0u,
         .pSignalSemaphores = export_sync ? &vk->drm_sync_sem[fi] : NULL,
     };
-    if (vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
-        VkFenceCreateInfo fci = {
-            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            .flags = VK_FENCE_CREATE_SIGNALED_BIT,
-        };
-        VkFence fresh = VK_NULL_HANDLE;
-        if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
-            vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
-            vk->in_flight[fi] = fresh;
+    VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, vk->in_flight[fi]);
+    if (sub != VK_SUCCESS) {
+        vk_handle_error(vk, sub, "vkQueueSubmit(drm)");
+        if (!vk->device_lost) {
+            VkFenceCreateInfo fci = {
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+            };
+            VkFence fresh = VK_NULL_HANDLE;
+            if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
+                vkDestroyFence(vk->device, vk->in_flight[fi], NULL);
+                vk->in_flight[fi] = fresh;
+            }
         }
         return false;
     }
@@ -2891,7 +3074,11 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
             *out_fence_fd = sfd;
         } else {
             /* Wait on GPU work and recreate semaphore so it is never reused in a signaled state */
-            vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+            VkResult wr = vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+            if (wr != VK_SUCCESS) {
+                vk_handle_error(vk, wr, "vkWaitForFences(drm_sync_export)");
+                return false;
+            }
             vkDestroySemaphore(vk->device, vk->drm_sync_sem[fi], NULL);
             vk->drm_sync_sem[fi] = VK_NULL_HANDLE;
             VkExportSemaphoreCreateInfo esci = {
@@ -2909,7 +3096,11 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
     }
     if (vk->drm_sync_submit && (!out_fence_fd || *out_fence_fd < 0)) {
         /* Fallback synchronous wait when atomic IN_FENCE_FD sync_file export is unavailable */
-        vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+        VkResult wr = vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+        if (wr != VK_SUCCESS) {
+            vk_handle_error(vk, wr, "vkWaitForFences(drm_sync_submit)");
+            return false;
+        }
         drain_retired_textures(vk, fi);
         vk->staging_used[fi] = 0;
     }
@@ -2924,6 +3115,323 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
 
 bool swm_vk_render_drm_frame(struct swm_vk *vk, struct swm_server *s, uint32_t fb_idx) {
     return swm_vk_render_drm_frame_ex(vk, s, fb_idx, NULL);
+}
+
+void swm_vk_remove_drm_target(struct swm_vk *vk, int target_id) {
+    if (!vk || !vk->device || target_id < 0 || target_id >= SWM_VK_MAX_EXTRA_TARGETS) {
+        return;
+    }
+    struct swm_vk_drm_target *t = &vk->extra_targets[target_id];
+    if (!t->active && t->fb_count == 0 && !t->cmd_bufs[0] && !t->in_flight[0]) {
+        return;
+    }
+    if (!vk->device_lost) {
+        vkDeviceWaitIdle(vk->device);
+    }
+    for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (t->in_flight[i]) {
+            vkDestroyFence(vk->device, t->in_flight[i], NULL);
+            t->in_flight[i] = VK_NULL_HANDLE;
+        }
+        if (t->cmd_bufs[i] && vk->cmd_pool) {
+            vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &t->cmd_bufs[i]);
+            t->cmd_bufs[i] = VK_NULL_HANDLE;
+        }
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        if (t->framebuffers[i]) vkDestroyFramebuffer(vk->device, t->framebuffers[i], NULL);
+        if (t->views[i]) vkDestroyImageView(vk->device, t->views[i], NULL);
+        if (t->images[i]) vkDestroyImage(vk->device, t->images[i], NULL);
+        if (t->mems[i]) vkFreeMemory(vk->device, t->mems[i], NULL);
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+int swm_vk_add_drm_target(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count) {
+    if (!vk || !vk->is_drm || !vk->device || vk->device_lost ||
+        !fbs || fb_count == 0 || fb_count > 4 ||
+        fbs[0].width == 0 || fbs[0].height == 0) {
+        return -1;
+    }
+    int slot = -1;
+    for (int i = 0; i < SWM_VK_MAX_EXTRA_TARGETS; i++) {
+        if (!vk->extra_targets[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return -1;
+
+    struct swm_vk_drm_target *t = &vk->extra_targets[slot];
+    memset(t, 0, sizeof(*t));
+    t->fb_count = fb_count;
+    t->extent.width = fbs[0].width;
+    t->extent.height = fbs[0].height;
+
+    for (uint32_t i = 0; i < fb_count; i++) {
+        if (!swm_drm_scanout_modifier_supported(fbs[i].modifier, vk->has_drm_mod_ext)) {
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+        int dup_fd = fcntl(fbs[i].dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+        VkExternalMemoryImageCreateInfo ext_info = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkSubresourceLayout plane_layout = {
+            .offset = fbs[i].offset,
+            .rowPitch = fbs[i].stride,
+        };
+        VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .pNext = &ext_info,
+            .drmFormatModifier = fbs[i].modifier,
+            .drmFormatModifierPlaneCount = 1,
+            .pPlaneLayouts = &plane_layout,
+        };
+        bool use_mod = vk->has_drm_mod_ext && (fbs[i].modifier != DRM_FORMAT_MOD_INVALID);
+        VkImageCreateInfo img_ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = use_mod ? (const void *)&mod_info : (const void *)&ext_info,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = vk->swap_format,
+            .extent = { fbs[i].width, fbs[i].height, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = use_mod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        if (vkCreateImage(vk->device, &img_ci, NULL, &t->images[i]) != VK_SUCCESS) {
+            close(dup_fd);
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(vk->device, t->images[i], &mr);
+        uint32_t valid_bits = mr.memoryTypeBits;
+        if (vk->get_mem_fd_props) {
+            VkMemoryFdPropertiesKHR fdp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+            if (vk->get_mem_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                     dup_fd, &fdp) == VK_SUCCESS) {
+                valid_bits &= fdp.memoryTypeBits;
+            }
+        }
+        uint32_t mtype = find_mem_type(vk->phys_dev, valid_bits, 0);
+        if (mtype == UINT32_MAX) {
+            close(dup_fd);
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+        VkImportMemoryFdInfoKHR imp = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            .fd = dup_fd,
+        };
+        VkMemoryDedicatedAllocateInfo ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = &imp,
+            .image = t->images[i],
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &ded,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = mtype,
+        };
+        if (vkAllocateMemory(vk->device, &mai, NULL, &t->mems[i]) != VK_SUCCESS) {
+            close(dup_fd);
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+        vkBindImageMemory(vk->device, t->images[i], t->mems[i], 0);
+
+        VkImageViewCreateInfo ivci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = t->images[i],
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = vk->swap_format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        if (vkCreateImageView(vk->device, &ivci, NULL, &t->views[i]) != VK_SUCCESS) {
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+        VkFramebufferCreateInfo fbci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = vk->render_pass,
+            .attachmentCount = 1,
+            .pAttachments = &t->views[i],
+            .width = fbs[i].width,
+            .height = fbs[i].height,
+            .layers = 1,
+        };
+        if (vkCreateFramebuffer(vk->device, &fbci, NULL, &t->framebuffers[i]) != VK_SUCCESS) {
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+    }
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = MAX_FRAMES_IN_FLIGHT,
+    };
+    if (vkAllocateCommandBuffers(vk->device, &cbai, t->cmd_bufs) != VK_SUCCESS) {
+        swm_vk_remove_drm_target(vk, slot);
+        return -1;
+    }
+    VkFenceCreateInfo fci = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+    for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (vkCreateFence(vk->device, &fci, NULL, &t->in_flight[i]) != VK_SUCCESS) {
+            swm_vk_remove_drm_target(vk, slot);
+            return -1;
+        }
+    }
+
+    t->active = true;
+    return slot;
+}
+
+bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int target_id,
+                              uint32_t fb_idx, int ws_index, double out_scale) {
+    if (!vk || !s || !vk->device || !vk->is_drm || vk->device_lost ||
+        target_id < 0 || target_id >= SWM_VK_MAX_EXTRA_TARGETS) {
+        return false;
+    }
+    struct swm_vk_drm_target *t = &vk->extra_targets[target_id];
+    if (!t->active || fb_idx >= t->fb_count) return false;
+
+    uint32_t tfi = t->frame_idx;
+    VkResult wr = vkWaitForFences(vk->device, 1, &t->in_flight[tfi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+    if (wr != VK_SUCCESS) {
+        vk_handle_error(vk, wr, "vkWaitForFences(drm_target)");
+        return false;
+    }
+    vkResetFences(vk->device, 1, &t->in_flight[tfi]);
+    VkCommandBuffer cmd = t->cmd_bufs[tfi];
+    vkResetCommandBuffer(cmd, 0);
+
+    /* Save primary extent & layout view state; never call sync_viewport_before_pass or clear cursor_dirty */
+    VkExtent2D saved_ext = vk->swap_extent;
+    struct swm_workspace *saved_ws = s->layout.active_ws;
+    double saved_cam_y = s->layout.cam_y.pos;
+    double saved_scale = s->layout.scale;
+    double saved_vw = s->layout.viewport_w;
+    double saved_vh = s->layout.viewport_h;
+
+    vk->swap_extent = t->extent;
+    double sc = out_scale > 0.0 ? out_scale : (saved_scale > 0.0 ? saved_scale : 1.0);
+    s->layout.scale = sc;
+    s->layout.viewport_w = (double)t->extent.width / sc;
+    s->layout.viewport_h = (double)t->extent.height / sc;
+
+    struct swm_workspace *target_ws = NULL;
+    struct swm_workspace *ws;
+    wl_list_for_each(ws, &s->layout.workspaces, link) {
+        if (ws->index == ws_index) {
+            target_ws = ws;
+            break;
+        }
+    }
+    if (target_ws) {
+        s->layout.active_ws = target_ws;
+        s->layout.cam_y.pos = (double)target_ws->index * s->layout.viewport_h;
+    }
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(cmd, &bi);
+
+    barrier_dmabuf_surfaces(cmd, vk, s, true);
+    if (vk->has_foreign_queue_ext && fb_idx < 4 && t->img_initialized[fb_idx]) {
+        VkImageMemoryBarrier scanout_acq = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .dstQueueFamilyIndex = vk->gfx_family,
+            .image = t->images[fb_idx],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, NULL, 0, NULL, 1, &scanout_acq);
+    }
+    record_scene_pass(cmd, vk, s, t->framebuffers[fb_idx]);
+    barrier_dmabuf_surfaces(cmd, vk, s, false);
+
+    VkImageMemoryBarrier scanout_rel = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = 0,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = vk->has_foreign_queue_ext ? vk->gfx_family : VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = vk->has_foreign_queue_ext ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
+        .image = t->images[fb_idx],
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 0, NULL, 0, NULL, 1, &scanout_rel);
+    vkEndCommandBuffer(cmd);
+
+    /* Restore primary state immediately after command recording */
+    vk->swap_extent = saved_ext;
+    s->layout.active_ws = saved_ws;
+    s->layout.cam_y.pos = saved_cam_y;
+    s->layout.scale = saved_scale;
+    s->layout.viewport_w = saved_vw;
+    s->layout.viewport_h = saved_vh;
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+    };
+    VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, t->in_flight[tfi]);
+    if (sub != VK_SUCCESS) {
+        vk_handle_error(vk, sub, "vkQueueSubmit(drm_target)");
+        if (!vk->device_lost) {
+            VkFenceCreateInfo fci = {
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+            };
+            VkFence fresh = VK_NULL_HANDLE;
+            if (vkCreateFence(vk->device, &fci, NULL, &fresh) == VK_SUCCESS) {
+                vkDestroyFence(vk->device, t->in_flight[tfi], NULL);
+                t->in_flight[tfi] = fresh;
+            }
+        }
+        return false;
+    }
+    if (fb_idx < 4) {
+        t->img_initialized[fb_idx] = true;
+    }
+    if (vk->drm_sync_submit) {
+        VkResult swr = vkWaitForFences(vk->device, 1, &t->in_flight[tfi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+        if (swr != VK_SUCCESS) {
+            vk_handle_error(vk, swr, "vkWaitForFences(drm_target_sync)");
+            return false;
+        }
+    }
+    t->frame_idx = (tfi + 1) % MAX_FRAMES_IN_FLIGHT;
+    return true;
 }
 
 bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h) {
@@ -3022,10 +3530,16 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
 
     VkDeviceSize byte_size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
     if (!ensure_readback_buf(vk, byte_size)) return false;
+    vk->readback_last_used_ns = swm_now_ns();
 
     /* Ensure the last rendered frame has completed before copying from its scanout image */
-    vkWaitForFences(vk->device, 1, &vk->in_flight[vk->last_rendered_frame_idx],
-                    VK_TRUE, UINT64_MAX);
+    if (vk->device_lost) return false;
+    VkResult wr = vkWaitForFences(vk->device, 1, &vk->in_flight[vk->last_rendered_frame_idx],
+                                  VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
+    if (wr != VK_SUCCESS) {
+        vk_handle_error(vk, wr, "vkWaitForFences(readback)");
+        return false;
+    }
 
     VkImage src_img = vk->swap_images[vk->last_rendered_img_idx];
     VkImageLayout orig_layout = vk->is_drm
@@ -3108,6 +3622,20 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                 memcpy(drow + col * 4u, &px, sizeof(px));
             }
         }
+    }
+    vk->readback_last_used_ns = swm_now_ns();
+    if (vk->readback_cap > (8ULL * 1024ULL * 1024ULL) &&
+        vk->server && wl_list_empty(&vk->server->screencopy_pending)) {
+        /* Immediately reclaim large one-shot 4K readback allocations (~33 MiB) */
+        if (vk->readback_ptr) {
+            vkUnmapMemory(vk->device, vk->readback_mem);
+            vk->readback_ptr = NULL;
+        }
+        vkDestroyBuffer(vk->device, vk->readback_buf, NULL);
+        if (vk->readback_mem) vkFreeMemory(vk->device, vk->readback_mem, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+        vk->readback_mem = VK_NULL_HANDLE;
+        vk->readback_cap = 0;
     }
     return true;
 }
