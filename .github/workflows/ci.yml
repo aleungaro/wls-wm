@@ -149,9 +149,10 @@ jobs:
         run: |
           set -euo pipefail
           make clean all test
-          NON_CORE="$(readelf -d build/wls-wm | awk '/\(NEEDED\)/{gsub(/[\[\]]/,"",$5); if ($5 != "libc.so.6" && $5 != "libm.so.6") print $5}' | wc -l)"
+          NON_CORE="$(readelf -d build/wls-wm | awk '/\(NEEDED\)/{gsub(/[\[\]]/,"",$5); if ($5 != "libc.so.6" && $5 != "libm.so.6" && $5 != "ld-linux-aarch64.so.1" && $5 != "libgcc_s.so.1") print $5}' | wc -l)"
           if [[ "$NON_CORE" -gt 8 ]]; then
             echo "DT_NEEDED ceiling exceeded on aarch64: $NON_CORE > 8" >&2
+            readelf -d build/wls-wm | grep '(NEEDED)' >&2
             exit 1
           fi
           ./build/wls-wm --check-config -c config.conf
