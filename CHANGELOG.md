@@ -2,6 +2,14 @@
 
 Notable highlights for each release of **wls-wm** (formerly `scrollwm`).
 
+## v0.21.1 (2026-12-28)
+- **Vulkan Texture Retirement & Pending SHM Upload UAF Fix:**
+  - Fixed a GPU use-after-free in `swm_vk_retire_texture()` (`src/vk_render.c`) that could cause `VK_ERROR_DEVICE_LOST` (and compositor exit) when a `wl_shm` client (such as `wls-term -e btop` exiting on `q`) committed a final frame and immediately closed before the next VBlank render.
+  - Purged queued `vk->pending_uploads[]` entries targeting a retired `VkImage` before freeing, and tracked per-texture `retire_fence_mask` across all unsignaled primary frame fences (preferring `last_rendered_frame_idx`) plus multi-CRTC secondary targets before destroying textures.
+  - Cleared `text_input` focus in `detach_view_from_server()` (`src/xdg_shell.c`) when closing the last mapped view, and added `test_vk_retire_slot_and_fence_mask()` regression coverage (`tests/test_core.c`).
+- **CI Portability:**
+  - Used portable `xdg_positioner` enum bounds for `wayland-scanner < 1.23` (`src/xdg_shell.c`) and excluded `ld-linux-aarch64.so.1` / `libgcc_s.so.1` from the aarch64 non-core `DT_NEEDED` count.
+
 ## v0.21.0 (2026-12-27)
 - **Simultaneous Multi-CRTC DRM/KMS & Shared Single-`VkDevice` Multi-Output:**
   - Added simultaneous multi-monitor DRM/KMS rendering (`src/backend_drm.c`, `src/output_mgmt.c`, `src/vk_render.c`) using per-output scanout targets on the single primary `VkDevice` (`swm_vk_add_drm_target`/`swm_vk_remove_drm_target`/`swm_vk_render_drm_target`, zero cross-device handle UB, dedicated per-target command buffers and fences).

@@ -768,6 +768,8 @@ static void detach_view_from_server(struct swm_view *view) {
         struct swm_view *next_foc = swm_layout_focused_view(&s->layout);
         if (next_foc && s->keyboard_focus != next_foc) {
             swm_seat_set_keyboard_focus(s, next_foc);
+        } else if (!next_foc && !s->layer_kb_focus) {
+            swm_text_input_set_focus(s, NULL);
         }
     }
 }

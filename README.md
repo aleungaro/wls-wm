@@ -1,6 +1,6 @@
 # wls-wm — Wayland Simple Window Manager
 
-**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.21.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.21.1`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
@@ -78,7 +78,7 @@ Uses `mod = alt` (Left Option) so shortcuts never conflict with the host composi
 ./build/wls-wm --check-config     # Validate config & XKB keymap, then exit 0/1
 ./build/wls-wm --log /tmp/wm.log  # Append structured logs to a file
 ./build/wls-wm --help             # Show CLI usage
-./build/wls-wm --version          # Print version (wls-wm 0.21.0)
+./build/wls-wm --version          # Print version (wls-wm 0.21.1)
 ./build/wls-wm 1920 1080          # Override startup resolution
 ```
 

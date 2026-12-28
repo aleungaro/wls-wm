@@ -11,7 +11,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.21.0"
+#define WLS_WM_MSG_VERSION "0.21.1"
 #define WLS_WM_MSG_TIMEOUT_SEC 3
 
 static void print_usage(void) {

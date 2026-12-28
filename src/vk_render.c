@@ -67,6 +67,7 @@ struct swm_vk_texture {
     bool is_dmabuf;
     bool initialized;
     bool needs_initial_layout;
+    uint32_t retire_fence_mask;
     struct swm_vk_texture *retire_next;
 };
 
@@ -424,6 +425,62 @@ static void drain_retired_textures(struct swm_vk *vk, uint32_t slot) {
     }
 }
 
+static bool extra_targets_all_idle(const struct swm_vk *vk) {
+    if (!vk || !vk->device) return true;
+    for (int i = 0; i < SWM_VK_MAX_EXTRA_TARGETS; i++) {
+        const struct swm_vk_drm_target *t = &vk->extra_targets[i];
+        if (!t->active) continue;
+        for (int f = 0; f < MAX_FRAMES_IN_FLIGHT; f++) {
+            if (t->in_flight[f] != VK_NULL_HANDLE &&
+                vkGetFenceStatus(vk->device, t->in_flight[f]) != VK_SUCCESS) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void drain_retired_textures_checked(struct swm_vk *vk, uint32_t slot,
+                                           uint32_t signaled_mask, bool extra_idle) {
+    struct swm_vk_texture *cur = vk->retire_ring[slot];
+    vk->retire_ring[slot] = NULL;
+    struct swm_vk_texture *keep_head = NULL;
+    struct swm_vk_texture *keep_tail = NULL;
+    while (cur) {
+        struct swm_vk_texture *next = cur->retire_next;
+        cur->retire_next = NULL;
+        if (swm_vk_retire_should_destroy(&cur->retire_fence_mask, signaled_mask, extra_idle)) {
+            destroy_texture_now(vk, cur);
+        } else {
+            if (keep_tail) {
+                keep_tail->retire_next = cur;
+            } else {
+                keep_head = cur;
+            }
+            keep_tail = cur;
+        }
+        cur = next;
+    }
+    vk->retire_ring[slot] = keep_head;
+}
+
+static void purge_pending_uploads_for_image(struct swm_vk *vk, VkImage image) {
+    if (!vk || image == VK_NULL_HANDLE || vk->pending_upload_count == 0) return;
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < vk->pending_upload_count; i++) {
+        if (vk->pending_uploads[i].dst_image != image) {
+            if (dst != i) {
+                vk->pending_uploads[dst] = vk->pending_uploads[i];
+            }
+            dst++;
+        }
+    }
+    vk->pending_upload_count = dst;
+    if (dst == 0) {
+        vk->staging_used[vk->frame_idx % MAX_FRAMES_IN_FLIGHT] = 0;
+    }
+}
+
 static void on_deferred_buf_destroy(struct wl_listener *listener, void *data) {
     struct swm_vk_buf_release *entry = wl_container_of(listener, entry, destroy_listener);
     (void)data;
@@ -482,10 +539,19 @@ bool swm_vk_has_pending_releases(const struct swm_vk *vk) {
 
 void swm_vk_poll_releases(struct swm_vk *vk) {
     if (!vk || !vk->device) return;
+    bool extra_idle = extra_targets_all_idle(vk);
+    uint32_t signaled_mask = 0u;
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        if (!vk->release_ring[i] && !vk->retire_ring[i]) continue;
-        if (vkGetFenceStatus(vk->device, vk->in_flight[i]) == VK_SUCCESS) {
-            drain_retired_textures(vk, i);
+        if (vk->in_flight[i] != VK_NULL_HANDLE &&
+            vkGetFenceStatus(vk->device, vk->in_flight[i]) == VK_SUCCESS) {
+            signaled_mask |= (1u << i);
+        }
+    }
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (vk->retire_ring[i]) {
+            drain_retired_textures_checked(vk, i, signaled_mask, extra_idle);
+        }
+        if (vk->release_ring[i] && extra_idle && ((signaled_mask & (1u << i)) != 0u)) {
             drain_deferred_releases(vk, i);
         }
     }
@@ -546,8 +612,7 @@ void swm_vk_wait_last_drm_frame(struct swm_vk *vk) {
         vk_handle_error(vk, wr, "vkWaitForFences(last_drm_frame)");
         return;
     }
-    drain_retired_textures(vk, slot);
-    drain_deferred_releases(vk, slot);
+    swm_vk_poll_releases(vk);
 }
 
 static bool prepare_frame_slot(struct swm_vk *vk) {
@@ -559,8 +624,6 @@ static bool prepare_frame_slot(struct swm_vk *vk) {
             vk_handle_error(vk, wr, "vkWaitForFences(frame_slot)");
             return false;
         }
-        drain_retired_textures(vk, fi);
-        drain_deferred_releases(vk, fi);
         if (!vk->staging_used_in_frame[fi] && vk->staging_cap[fi] > STAGING_SHRINK_THRESHOLD) {
             vk->staging_idle_frames[fi]++;
         } else {
@@ -577,11 +640,38 @@ static bool prepare_frame_slot(struct swm_vk *vk) {
 
 void swm_vk_retire_texture(struct swm_vk *vk, struct swm_vk_texture *tex) {
     if (!vk || !tex) return;
-    /* Wait on this slot's 2-frame-old fence and drain prior retirements first (GP1) */
-    (void)prepare_frame_slot(vk);
-    uint32_t slot = vk->frame_idx % MAX_FRAMES_IN_FLIGHT;
+    /* Drop any queued SHM staging copies targeting this image before it can ever be freed */
+    purge_pending_uploads_for_image(vk, tex->image);
+    if (!vk->device) {
+        free(tex);
+        return;
+    }
+
+    bool extra_idle = extra_targets_all_idle(vk);
+    uint32_t busy_mask = 0u;
+    if (vk->has_rendered_frame) {
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            if (vk->in_flight[i] != VK_NULL_HANDLE &&
+                vkGetFenceStatus(vk->device, vk->in_flight[i]) != VK_SUCCESS) {
+                busy_mask |= (1u << i);
+            }
+        }
+    }
+
+    if (busy_mask == 0u && extra_idle) {
+        destroy_texture_now(vk, tex);
+        return;
+    }
+
+    /* Defer destruction until every unsignaled frame fence that may sample tex completes */
+    uint32_t last_idx = vk->has_rendered_frame ? vk->last_rendered_frame_idx : vk->frame_idx;
+    uint32_t slot = swm_vk_retire_pick_slot(busy_mask, last_idx, MAX_FRAMES_IN_FLIGHT);
+    tex->retire_fence_mask = busy_mask;
     tex->retire_next = vk->retire_ring[slot];
     vk->retire_ring[slot] = tex;
+    if (vk->server) {
+        swm_pacing_schedule_release_poll(vk->server, true);
+    }
 }
 
 /* ---------- Swapchain Management ---------- */
@@ -3101,7 +3191,7 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
             vk_handle_error(vk, wr, "vkWaitForFences(drm_sync_submit)");
             return false;
         }
-        drain_retired_textures(vk, fi);
+        swm_vk_poll_releases(vk);
         vk->staging_used[fi] = 0;
     }
 

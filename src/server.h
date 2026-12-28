@@ -10,8 +10,8 @@
 
 #define SWM_VERSION_MAJOR 0
 #define SWM_VERSION_MINOR 21
-#define SWM_VERSION_PATCH 0
-#define SWM_VERSION "0.21.0"
+#define SWM_VERSION_PATCH 1
+#define SWM_VERSION "0.21.1"
 
 /* Forward declarations */
 struct swm_server;
@@ -1309,6 +1309,26 @@ static inline uint32_t swm_present_backoff_next(uint32_t cur_ms) {
     if (cur_ms == 0u) return 2u;
     uint32_t next = cur_ms * 2u;
     return next > 100u ? 100u : next;
+}
+
+static inline uint32_t swm_vk_retire_pick_slot(uint32_t busy_mask,
+                                               uint32_t last_rendered_frame_idx,
+                                               uint32_t max_frames) {
+    if (max_frames == 0u) return 0u;
+    uint32_t last = last_rendered_frame_idx % max_frames;
+    if ((busy_mask & (1u << last)) != 0u) return last;
+    for (uint32_t i = 0u; i < max_frames; i++) {
+        if ((busy_mask & (1u << i)) != 0u) return i;
+    }
+    return last;
+}
+
+static inline bool swm_vk_retire_should_destroy(uint32_t *fence_mask,
+                                                uint32_t signaled_mask,
+                                                bool extra_targets_idle) {
+    if (!fence_mask) return extra_targets_idle;
+    *fence_mask &= ~signaled_mask;
+    return (*fence_mask == 0u) && extra_targets_idle;
 }
 
 /* main.c */

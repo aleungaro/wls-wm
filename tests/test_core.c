@@ -1707,7 +1707,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.21.0") == 0);
+    assert(strcmp(SWM_VERSION, "0.21.1") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -2194,6 +2194,38 @@ static void test_wave2_features(void) {
     printf("[PASS] Wave 2+3 features (theme include/override/depth=1, multi-scratchpad, release timer, outputs[], log sanitization)\n");
 }
 
+static void test_vk_retire_slot_and_fence_mask(void) {
+    /* Frame 0 is still in flight (busy_mask=0x1), frame 1 is next unsubmitted slot (signaled).
+     * Retirement MUST bind to slot 0 (last_rendered_frame_idx=0), never slot 1. */
+    assert(swm_vk_retire_pick_slot(0x1u, 0u, 2u) == 0u);
+    assert(swm_vk_retire_pick_slot(0x2u, 1u, 2u) == 1u);
+    /* If last_rendered_frame_idx=0 already signaled but older slot 1 is still unsignaled,
+     * bind to slot 1 rather than an already-signaled slot. */
+    assert(swm_vk_retire_pick_slot(0x2u, 0u, 2u) == 1u);
+    /* Both slots in flight: prefer last_rendered_frame_idx */
+    assert(swm_vk_retire_pick_slot(0x3u, 1u, 2u) == 1u);
+    assert(swm_vk_retire_pick_slot(0x3u, 0u, 2u) == 0u);
+
+    /* Polling with only the OTHER (already-signaled) fence must NOT destroy the texture */
+    uint32_t mask = 0x1u;
+    assert(!swm_vk_retire_should_destroy(&mask, 0x2u, true));
+    assert(mask == 0x1u);
+    /* Once frame 0 signals, but a secondary CRTC target is still busy, still defer */
+    assert(!swm_vk_retire_should_destroy(&mask, 0x1u, false));
+    assert(mask == 0x0u);
+    /* Once secondary CRTC target is also idle, destroy safely */
+    assert(swm_vk_retire_should_destroy(&mask, 0x0u, true));
+
+    /* Out-of-order completion when both frame fences were busy at retirement time */
+    mask = 0x3u;
+    assert(!swm_vk_retire_should_destroy(&mask, 0x2u, true));
+    assert(mask == 0x1u);
+    assert(swm_vk_retire_should_destroy(&mask, 0x1u, true));
+    assert(mask == 0x0u);
+
+    printf("[PASS] Vulkan texture retirement fence-mask & slot selection regression\n");
+}
+
 int main(void) {
     test_spring_critically_damped();
     test_spring_velocity_handoff();
@@ -2224,6 +2256,7 @@ int main(void) {
     test_v0175_phase1_hardening_and_ergonomics();
     test_wave1_reliability_and_contracts();
     test_wave2_features();
+    test_vk_retire_slot_and_fence_mask();
     printf("All wls-wm tests passed!\n");
     return 0;
 }
