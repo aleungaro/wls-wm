@@ -1,4 +1,4 @@
-.TH WLS-WM-MSG 1 "2026-12-28" "wls-wm 0.21.1" "User Commands"
+.TH WLS-WM-MSG 1 "2026-12-29" "wls-wm 0.22.0" "User Commands"
 .SH NAME
 wls-wm-msg \- IPC command-line client for wls-wm
 .SH SYNOPSIS
@@ -6,7 +6,7 @@ wls-wm-msg \- IPC command-line client for wls-wm
 .RB [ \-s | \-\-socket
 .IR PATH ]
 .RB [ \-h | \-\-help ]
-.RB [ \-v | \-\-version ]
+.RB [ \-v | \-V | \-\-version ]
 .I COMMAND
 .RI [ ARGS ...]
 .SH DESCRIPTION
@@ -29,17 +29,18 @@ or auto-discovering a socket owned by the current UID in
 .BR \-h ", " \-\-help
 Display usage information and exit.
 .TP
-.BR \-v ", " \-\-version
-Print version (\fBwls-wm-msg 0.21.1\fR) and exit.
+.BR \-v ", " \-V ", " \-\-version
+Print version (\fBwls-wm-msg 0.22.0\fR) and exit.
 .SH COMMANDS
 .TP
 .B get-state
 Print a single JSON object describing the live compositor state (workspaces,
-columns, active window, overview/fullscreen/locked flags, output geometry, and scale).
+columns, active window, \fBscratchpad_count\fR, overview/fullscreen/locked flags,
+output geometry, multi-output array, and scale).
 .TP
 .B get-windows
 Print a JSON array of all currently mapped windows with their IDs, titles,
-app_ids, workspace/column indices, and geometry.
+app_ids, workspace/column indices, \fBsticky\fR/\fBscratchpad\fR/\fBfloating\fR/\fBurgent\fR flags, and geometry.
 .TP
 .B get-diagnostics
 Print a JSON object with compositor runtime diagnostics (\fBvulkan_device_lost\fR,

@@ -86,6 +86,7 @@ jobs:
             libinput-dev \
             glslc \
             xxd \
+            mesa-vulkan-drivers \
             groff \
             shellcheck
 
@@ -98,7 +99,8 @@ jobs:
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
           sh -n extra/wls-theme
           sh -n extra/wls-window-switcher
-          shellcheck -s sh extra/wls-theme extra/wls-window-switcher
+          sh -n extra/wls-doctor
+          shellcheck -s sh extra/wls-theme extra/wls-window-switcher extra/wls-doctor
 
           for page in extra/wls-wm.1 extra/wls-wm-msg.1; do
             GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z "$page" 2>&1)"
@@ -115,10 +117,11 @@ jobs:
           grep -qx 'Type=Application' extra/wls-wm.desktop
           grep -qx 'DesktopNames=wls-wm' extra/wls-wm.desktop
 
-      - name: Build, run unit/IPC/soak tests & enforce DT_NEEDED ceiling
+      - name: Build, run unit/IPC/Vulkan/soak tests & enforce DT_NEEDED ceiling
         run: |
           set -euo pipefail
           make clean all test
+          make test-vk
           NON_CORE="$(readelf -d build/wls-wm | awk '/\(NEEDED\)/{gsub(/[\[\]]/,"",$5); if ($5 != "libc.so.6" && $5 != "libm.so.6") print $5}' | wc -l)"
           if [[ "$NON_CORE" -gt 8 ]]; then
             echo "DT_NEEDED ceiling exceeded: $NON_CORE > 8" >&2
@@ -156,6 +159,7 @@ jobs:
           test -x "${STAGE_DIR}/usr/bin/wls-wm-msg"
           test -x "${STAGE_DIR}/usr/bin/wls-theme"
           test -x "${STAGE_DIR}/usr/bin/wls-window-switcher"
+          test -x "${STAGE_DIR}/usr/bin/wls-doctor"
           test -f "${STAGE_DIR}/usr/share/man/man1/wls-wm.1"
           test -f "${STAGE_DIR}/usr/share/man/man1/wls-wm-msg.1"
           test -f "${STAGE_DIR}/usr/share/wayland-sessions/wls-wm.desktop"

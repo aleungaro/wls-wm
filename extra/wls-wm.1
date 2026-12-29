@@ -1,4 +1,4 @@
-.TH WLS-WM 1 "2026-12-28" "wls-wm 0.21.1" "User Commands"
+.TH WLS-WM 1 "2026-12-29" "wls-wm 0.22.0" "User Commands"
 .SH NAME
 wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling Wayland compositor)
 .SH SYNOPSIS
@@ -10,7 +10,7 @@ wls-wm \- Wayland Simple Window Manager (minimal C11 + Vulkan scrollable-tiling 
 .RB [ \-\-log
 .IR PATH ]
 .RB [ \-h | \-\-help ]
-.RB [ \-v | \-\-version ]
+.RB [ \-v | \-V | \-\-version ]
 .RI [ WIDTH " " HEIGHT ]
 .SH DESCRIPTION
 .B wls-wm
@@ -55,8 +55,8 @@ instead of standard error.
 .BR \-h ", " \-\-help
 Print usage summary and exit.
 .TP
-.BR \-v ", " \-\-version
-Print version (\fBwls-wm 0.21.1\fR) and exit.
+.BR \-v ", " \-V ", " \-\-version
+Print version (\fBwls-wm 0.22.0\fR) and exit.
 .TP
 .IR WIDTH " " HEIGHT
 Override the startup output width and height in pixels (minimum 320x240).
@@ -86,8 +86,11 @@ Toggle Scale Windows Overview (also bound to the top-left hot corner).
 .B Mod+grave
 Switch focus back to the previous window (\fBfocus-previous\fR).
 .TP
-.B Mod+u
-Toggle the floating scratchpad window (\fBtoggle-scratchpad\fR).
+.B Mod+w
+Open the interactive window switcher (\fBwls-window-switcher\fR).
+.TP
+.B Mod+u / Mod+Shift+u / Mod+Ctrl+u
+Toggle, add to, or cycle the floating scratchpad ring (\fBtoggle-scratchpad\fR, \fBscratchpad-add\fR, \fBscratchpad-next\fR).
 .TP
 .B Mod+p
 Cycle connected bare-metal DRM outputs (\fBswitch-output\fR).
@@ -140,6 +143,12 @@ Atomically hot-reload the configuration file (also triggered by sending \fBSIGHU
 .B Mod+Shift+e
 Exit \fBwls-wm\fR cleanly.
 .TP
+.B Print / Shift+Print
+Capture a full-screen or region screenshot to \fI~/Pictures\fR using \fBgrim\fR and \fBslurp\fR.
+.TP
+.B XF86Audio* / XF86MonBrightness*
+Adjust speaker volume, sink/microphone mute (\fBwpctl\fR), and backlight brightness (\fBbrightnessctl\fR), signaling \fBwls-topbar\fR to refresh.
+.TP
 .B Ctrl+Alt+F1..F12
 Switch Linux virtual terminals on the bare-metal DRM/KMS backend.
 .SH CONFIGURATION
@@ -161,10 +170,13 @@ Supported keys:
 \fBauto\fR or a DRM connector name such as \fBDP-1\fR or \fBHDMI-A-1\fR.
 .TP
 .B resolution
-Output mode such as \fB1280x720\fR, \fB2560x1440@144\fR, or \fB3840x2160@120\fR.
+Output mode: \fBauto\fR (default; picks the monitor's preferred DRM mode on TTY or \fB1280x720\fR nested), or an explicit mode such as \fB1920x1080\fR, \fB2560x1440@144\fR, or \fB3840x2160@120\fR.
 .TP
 .B scale
 Output scale factor, including fractional HiDPI values (\fB0.5\fR..\fB4.0\fR, default: \fB1.0\fR).
+.TP
+.B output_rule
+Per-connector DRM configuration rule, e.g. \fBoutput_rule = DP-1, mode=2560x1440@144, scale=1.25, enabled=true\fR (up to 8 rules).
 .TP
 .B vrr
 Adaptive Sync mode on DRM: \fBauto\fR, \fBon\fR, or \fBoff\fR.
@@ -203,7 +215,7 @@ Keyboard repeat rate in Hz (\fB1\fR..\fB200\fR) and delay in ms (\fB50\fR..\fB20
 Focus hovered windows without clicking (default: \fBfalse\fR).
 .TP
 .B theme
-Path to a shared suite theme file (e.g. \fI~/.config/wls/theme.conf\fR, include depth 1, supports \fB~\fR expansion) defining \fBbg\fR, \fBfg\fR, \fBaccent\fR, \fBmuted\fR, and \fBborder\fR in \fB#RRGGBB\fR format. Explicit color keys placed after \fBtheme\fR override theme tokens.
+Path to a shared suite theme file (e.g. \fI~/.config/wls/theme.conf\fR, include depth 1, supports \fB~\fR expansion) defining \fBbg\fR, \fBfg\fR, \fBaccent\fR, \fBmuted\fR, and \fBborder\fR in \fB#RRGGBB\fR format. If \fI~/.config/wls/theme.conf\fR exists, it is also auto-loaded before user config colors. Explicit color keys placed after \fBtheme\fR override theme tokens.
 .TP
 .BR background_color ", " focus_ring_color
 Canvas clear color (default: \fB#14171E\fR) and active window ring color (default: \fB#7FC8FF\fR) in \fB#RRGGBB\fR hex format.
@@ -238,6 +250,21 @@ When set, logs attached libinput devices and key/modifier events on the DRM/KMS 
 .B WLS_WM_VK_VALIDATION
 When set, enables Vulkan validation layers.
 .TP
+.B WLS_WM_VK_PREFER_DGPU
+When set, prefers discrete Vulkan GPUs over integrated GPUs during device selection (alias: \fBSWM_VK_PREFER_DGPU\fR).
+.TP
+.B WLS_WM_LINEAR_SCANOUT
+When set, forces linear GBM scanout buffers instead of single-plane tiled scanout buffers on DRM/KMS.
+.TP
+.B WLS_WM_SYNC_SUBMIT
+Set to \fB1\fR to force synchronous Vulkan fence waits before DRM page flips, or \fB0\fR to disable them when supported.
+.TP
+.B WLS_WM_LEGACY_DRM
+When set, disables atomic KMS and forces legacy \fBdrmModePageFlip\fR commits.
+.TP
+.B WLS_WM_NO_AUTO_MULTI_OUTPUT
+When set, disables automatic activation of connected secondary DRM outputs at startup.
+.TP
 .B WAYLAND_DISPLAY
 Used in \fBbackend = auto\fR mode to detect nested Wayland execution; exported
 with the compositor's own socket name to spawned clients.
@@ -268,7 +295,8 @@ Example nested Wayland configuration file.
 Wayland display manager session entry.
 .TP
 .I ~/.config/wls/theme.conf
-Optional shared theme file managed by \fBwls-theme\fR(1) and included via \fBtheme =\fR.
+Optional shared theme file managed by \fBwls-theme\fR and auto-loaded on startup (or explicitly included via \fBtheme =\fR).
+Companion helper scripts installed alongside \fBwls-wm\fR include \fBwls-theme\fR, \fBwls-window-switcher\fR, and \fBwls-doctor\fR.
 .SH SIGNALS
 .TP
 .B SIGHUP

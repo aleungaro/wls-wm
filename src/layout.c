@@ -45,30 +45,32 @@ static void reindex_workspaces(struct swm_layout *l) {
     }
 }
 
-static void update_fullscreen_cache(struct swm_layout *l) {
-    if (!l) return;
-    struct swm_view *found = NULL;
+struct swm_view *swm_layout_fullscreen_view_for_ws(const struct swm_layout *l,
+                                                   const struct swm_workspace *ws) {
+    if (!l) return NULL;
     struct swm_view *fv;
     wl_list_for_each(fv, &l->floating_views, link) {
-        if (fv->fullscreen && (fv->sticky || fv->float_ws == l->active_ws)) {
-            found = fv;
-            break;
+        if (fv->fullscreen && (fv->sticky || fv->float_ws == ws)) {
+            return fv;
         }
     }
-    if (!found && l->active_ws) {
+    if (ws) {
         struct swm_column *col;
-        wl_list_for_each(col, &l->active_ws->columns, link) {
+        wl_list_for_each(col, &ws->columns, link) {
             struct swm_view *v;
             wl_list_for_each(v, &col->views, link) {
                 if (v->fullscreen) {
-                    found = v;
-                    break;
+                    return v;
                 }
             }
-            if (found) break;
         }
     }
-    l->cached_fullscreen_view = found;
+    return NULL;
+}
+
+static void update_fullscreen_cache(struct swm_layout *l) {
+    if (!l) return;
+    l->cached_fullscreen_view = swm_layout_fullscreen_view_for_ws(l, l->active_ws);
 }
 
 static void maintain_dynamic_workspaces(struct swm_layout *l) {
@@ -1343,15 +1345,15 @@ void swm_layout_scroll_delta(struct swm_layout *l, double dx) {
 
 bool swm_layout_is_view_visible(const struct swm_layout *l, const struct swm_view *v) {
     if (!l || !v || v->scratchpad_hidden) return false;
-    /* When a mapped fullscreen view covers the screen, occluded views behind it are not visible */
+    /* When a mapped fullscreen view covers the active workspace, occluded views behind it are not visible */
     if (!l->overview_active && l->overview_zoom.pos > 0.98) {
-        struct swm_view *fs = swm_layout_fullscreen_view(l);
+        struct swm_view *fs = swm_layout_fullscreen_view_for_ws(l, l->active_ws);
         if (fs && fs->mapped) {
             return v == fs;
         }
     }
     if (v->floating) {
-        return v->sticky || (v->float_ws == l->active_ws);
+        return v->sticky || (l->active_ws != NULL && v->float_ws == l->active_ws);
     }
     return v->column && swm_layout_is_column_visible(l, v->column);
 }

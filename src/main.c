@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern char **environ;
+
 /* Pre-saved IPC socket path for async-signal-safe fatal signal cleanup */
 static char g_fatal_ipc_path[108];
 static volatile sig_atomic_t g_in_fatal_signal = 0;
@@ -378,15 +380,61 @@ void swm_schedule_frame_done_only(struct swm_server *s) {
 
 void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     if (!cmd || cmd[0] == '\0') return;
+
+    /* Build child envp strictly pre-fork so the child only executes async-signal-safe calls
+     * (never setenv/unsetenv/fprintf after fork while Vulkan ICD threads are live). */
+    size_t env_cnt = 0;
+    if (environ) {
+        while (environ[env_cnt] != NULL) env_cnt++;
+    }
+    char **child_envp = malloc((env_cnt + 4u) * sizeof(char *));
+    if (!child_envp) {
+        swm_log(SWM_LOG_ERROR, "wls-wm", "malloc() failed for spawn envp");
+        return;
+    }
+
+    char wl_env[160];
+    char ipc_env[256];
+    bool has_wl_env = false;
+    bool has_ipc_env = false;
+    if (s && s->socket_name && s->socket_name[0] != '\0') {
+        int n = snprintf(wl_env, sizeof(wl_env), "WAYLAND_DISPLAY=%s", s->socket_name);
+        has_wl_env = (n > 0 && (size_t)n < sizeof(wl_env));
+    }
+    if (s && s->ipc_socket_path && s->ipc_socket_path[0] != '\0') {
+        int n = snprintf(ipc_env, sizeof(ipc_env), "WLS_WM_SOCKET=%s", s->ipc_socket_path);
+        has_ipc_env = (n > 0 && (size_t)n < sizeof(ipc_env));
+    }
+
+    size_t out_cnt = 0;
+    if (environ) {
+        for (size_t i = 0; i < env_cnt; i++) {
+            const char *e = environ[i];
+            if (strncmp(e, "DISPLAY=", 8) == 0) continue;
+            if (has_wl_env && strncmp(e, "WAYLAND_DISPLAY=", 16) == 0) continue;
+            if (has_ipc_env && strncmp(e, "WLS_WM_SOCKET=", 14) == 0) continue;
+            child_envp[out_cnt++] = (char *)e;
+        }
+    }
+    if (has_wl_env) child_envp[out_cnt++] = wl_env;
+    if (has_ipc_env) child_envp[out_cnt++] = ipc_env;
+    child_envp[out_cnt] = NULL;
+
+    char *argv_sh[4] = { "sh", "-c", (char *)cmd, NULL };
+
     pid_t pid = fork();
     if (pid < 0) {
-        swm_log(SWM_LOG_ERROR, "wls-wm", "fork() failed for '%s': %s", cmd, strerror(errno));
+        int saved_errno = errno;
+        free(child_envp);
+        swm_log(SWM_LOG_ERROR, "wls-wm", "fork() failed for '%s': %s", cmd, strerror(saved_errno));
         return;
     }
     if (pid != 0) {
+        free(child_envp);
         return;
     }
-    /* Detach child into its own session, detach stdin, unblock & reset signals (SS1) */
+
+    /* Child: async-signal-safe operations ONLY (setsid, open, dup2, close, sig*, execve, write, _exit) */
     setsid();
     int devnull = open("/dev/null", O_RDONLY);
     if (devnull >= 0) {
@@ -396,24 +444,21 @@ void swm_spawn_cmd(struct swm_server *s, const char *cmd) {
     sigset_t mask;
     sigemptyset(&mask);
     sigprocmask(SIG_SETMASK, &mask, NULL);
-    signal(SIGPIPE, SIG_DFL);
-    signal(SIGCHLD, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
-    signal(SIGSEGV, SIG_DFL);
-    signal(SIGABRT, SIG_DFL);
-    signal(SIGBUS, SIG_DFL);
-    signal(SIGFPE, SIG_DFL);
+    struct sigaction sa_dfl;
+    memset(&sa_dfl, 0, sizeof(sa_dfl));
+    sa_dfl.sa_handler = SIG_DFL;
+    sigemptyset(&sa_dfl.sa_mask);
+    sigaction(SIGPIPE, &sa_dfl, NULL);
+    sigaction(SIGCHLD, &sa_dfl, NULL);
+    sigaction(SIGHUP, &sa_dfl, NULL);
+    sigaction(SIGSEGV, &sa_dfl, NULL);
+    sigaction(SIGABRT, &sa_dfl, NULL);
+    sigaction(SIGBUS, &sa_dfl, NULL);
+    sigaction(SIGFPE, &sa_dfl, NULL);
 
-    if (s->socket_name) {
-        setenv("WAYLAND_DISPLAY", s->socket_name, 1);
-    }
-    if (s->ipc_socket_path) {
-        setenv("WLS_WM_SOCKET", s->ipc_socket_path, 1);
-    }
-    unsetenv("DISPLAY");
-
-    execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-    fprintf(stderr, "[wls-wm] failed to exec '%s'\n", cmd);
+    execve("/bin/sh", argv_sh, child_envp);
+    static const char fail_msg[] = "[wls-wm] execve(/bin/sh) failed\n";
+    write_stderr_literal(fail_msg, sizeof(fail_msg) - 1);
     _exit(127);
 }
 
@@ -426,7 +471,7 @@ static void print_usage(void) {
            "      --drm             Force bare-metal DRM/KMS backend\n"
            "      --nested          Force nested Wayland window backend\n"
            "  -h, --help            Show this help message and exit\n"
-           "  -v, --version         Print version and exit\n");
+           "  -v, -V, --version     Print version and exit\n");
 }
 
 static int run_check_config(const char *config_path) {
@@ -493,7 +538,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage();
             return 0;
-        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-V") == 0 ||
+                   strcmp(argv[i], "--version") == 0) {
             printf("wls-wm " SWM_VERSION "\n");
             return 0;
         } else if (strcmp(argv[i], "--check-config") == 0) {
@@ -611,13 +657,17 @@ int main(int argc, char **argv) {
     }
 
     if (use_drm) {
-        server.backend = swm_backend_drm_create(&server, width, height, server.config.output_hz);
+        int drm_req_w = (cli_w > 0 || !server.config.output_res_auto) ? width : 0;
+        int drm_req_h = (cli_h > 0 || !server.config.output_res_auto) ? height : 0;
+        int drm_req_hz = (cli_w > 0 || !server.config.output_res_auto) ? server.config.output_hz : 0;
+        server.backend = swm_backend_drm_create(&server, drm_req_w, drm_req_h, drm_req_hz);
         if (!server.backend) {
             goto cleanup;
         }
         if (server.backend->ops->get_size) {
             server.backend->ops->get_size(server.backend, &width, &height);
         }
+        scale = server.config.output_scale > 0.0 ? server.config.output_scale : 1.0;
         swm_layout_resize_viewport(&server.layout, (double)width / scale, (double)height / scale, scale);
     } else {
         server.backend = swm_backend_nested_create(&server, width, height);
@@ -653,27 +703,30 @@ int main(int argc, char **argv) {
         snprintf(g_fatal_ipc_path, sizeof(g_fatal_ipc_path), "%s", server.ipc_socket_path);
     }
 
-    /* Export session environment to D-Bus / systemd user activation (0 new libs) */
-    const char *cur_desktop = getenv("XDG_CURRENT_DESKTOP");
-    if (!cur_desktop || cur_desktop[0] == '\0') {
-        setenv("XDG_CURRENT_DESKTOP", "wls-wm", 1);
-    }
-    const char *sess_type = getenv("XDG_SESSION_TYPE");
-    if (!sess_type || sess_type[0] == '\0') {
-        setenv("XDG_SESSION_TYPE", "wayland", 1);
-    }
-    swm_spawn_cmd(&server,
-                  "command -v dbus-update-activation-environment >/dev/null 2>&1 && "
-                  "dbus-update-activation-environment --systemd "
-                  "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1");
-
-    if (has_systemd_user_session()) {
-        systemd_started = true;
+    /* Export session environment to D-Bus / systemd user activation strictly on bare-metal DRM
+     * so nested sessions never overwrite the host compositor's WAYLAND_DISPLAY or stop its portals. */
+    if (use_drm) {
+        const char *cur_desktop = getenv("XDG_CURRENT_DESKTOP");
+        if (!cur_desktop || cur_desktop[0] == '\0') {
+            setenv("XDG_CURRENT_DESKTOP", "wls-wm", 1);
+        }
+        const char *sess_type = getenv("XDG_SESSION_TYPE");
+        if (!sess_type || sess_type[0] == '\0') {
+            setenv("XDG_SESSION_TYPE", "wayland", 1);
+        }
         swm_spawn_cmd(&server,
-                      "command -v systemctl >/dev/null 2>&1 && "
-                      "systemctl --user import-environment "
-                      "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1 && "
-                      "systemctl --user start --no-block graphical-session.target >/dev/null 2>&1");
+                      "command -v dbus-update-activation-environment >/dev/null 2>&1 && "
+                      "dbus-update-activation-environment --systemd "
+                      "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1");
+
+        if (has_systemd_user_session()) {
+            systemd_started = true;
+            swm_spawn_cmd(&server,
+                          "command -v systemctl >/dev/null 2>&1 && "
+                          "systemctl --user import-environment "
+                          "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WLS_WM_SOCKET >/dev/null 2>&1 && "
+                          "systemctl --user start --no-block graphical-session.target >/dev/null 2>&1");
+        }
     }
 
     /* Launch configured startup programs (e.g. wls-topbar) once sockets are ready */
@@ -715,7 +768,7 @@ int main(int argc, char **argv) {
     exit_code = server.fatal_exit_code;
 
 cleanup:
-    if (systemd_started) {
+    if (use_drm && systemd_started) {
         swm_spawn_cmd(&server,
                       "command -v systemctl >/dev/null 2>&1 && { "
                       "systemctl --user stop --no-block graphical-session.target >/dev/null 2>&1; "

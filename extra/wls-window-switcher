@@ -25,10 +25,12 @@ if [ -z "$WINDOWS_JSON" ] || [ "$WINDOWS_JSON" = "[]" ]; then
     exit 0
 fi
 
-# Format each JSON entry as "<id>\t[ws N] <app_id> — <title>" with a POSIX quote/escape-aware awk scanner
-LIST="$(printf '%s\n' "$WINDOWS_JSON" | awk '
+# Build an internal "<id>\t<clean label>" map with a POSIX quote/escape-aware awk scanner.
+# Menu displays only the clean label (1-based [ws N] / [sticky] / [scratch]) without raw ID clutter.
+MAP="$(printf '%s\n' "$WINDOWS_JSON" | awk '
     function sanitize(s) {
         gsub(/[\r\n\t]/, " ", s)
+        gsub(/^ +| +$/, "", s)
         return s
     }
     function read_str(s, pos,   out, c, esc, n) {
@@ -60,20 +62,40 @@ LIST="$(printf '%s\n' "$WINDOWS_JSON" | awk '
         p = 1
         in_obj = 0
         depth = 0
-        id = ""; ws = ""; app = ""; title = ""
+        id = ""; ws = ""; app = ""; title = ""; sticky = ""; scratch = ""
         while (p <= n) {
             c = substr(s, p, 1)
             if (c == "{") {
                 depth++
                 if (depth == 1) {
                     in_obj = 1
-                    id = ""; ws = ""; app = ""; title = ""
+                    id = ""; ws = ""; app = ""; title = ""; sticky = ""; scratch = ""
                 }
                 p++
             } else if (c == "}") {
                 if (depth == 1 && in_obj) {
                     if (id ~ /^[0-9]+$/) {
-                        printf "%s\t[ws %s] %s — %s\n", id, (ws != "" ? ws : "0"), (app != "" ? sanitize(app) : "window"), sanitize(title)
+                        if (scratch == "true") {
+                            tag = "[scratch]"
+                        } else if (sticky == "true") {
+                            tag = "[sticky]"
+                        } else {
+                            ws_num = (ws ~ /^-?[0-9]+$/) ? (ws + 1) : 1
+                            tag = sprintf("[ws %d]", ws_num)
+                        }
+                        a = sanitize(app)
+                        t = sanitize(title)
+                        if (a == "") a = "window"
+                        if (t != "" && t != a) {
+                            label = sprintf("%s %s — %s", tag, a, t)
+                        } else {
+                            label = sprintf("%s %s", tag, a)
+                        }
+                        seen[label]++
+                        if (seen[label] > 1) {
+                            label = sprintf("%s (%d)", label, seen[label])
+                        }
+                        printf "%s\t%s\n", id, label
                     }
                     in_obj = 0
                 }
@@ -104,6 +126,8 @@ LIST="$(printf '%s\n' "$WINDOWS_JSON" | awk '
                         gsub(/[ \t\r\n]/, "", val)
                         if (key == "id") id = val
                         else if (key == "ws") ws = val
+                        else if (key == "sticky") sticky = val
+                        else if (key == "scratchpad") scratch = val
                     }
                 }
             } else if (c == "\"") {
@@ -116,9 +140,10 @@ LIST="$(printf '%s\n' "$WINDOWS_JSON" | awk '
     }
 ')"
 
-[ -n "$LIST" ] || exit 0
-CHOICE="$(printf '%s\n' "$LIST" | pick_menu)" || exit 0
-WIN_ID="$(printf '%s' "$CHOICE" | awk -F'\t' '{print $1}')"
+[ -n "$MAP" ] || exit 0
+CHOICE="$(printf '%s\n' "$MAP" | awk -F'\t' '{print $2}' | pick_menu)" || exit 0
+[ -n "$CHOICE" ] || exit 0
+WIN_ID="$(printf '%s\n' "$MAP" | awk -F'\t' -v c="$CHOICE" '$2 == c { print $1; exit }')"
 case "$WIN_ID" in
     ''|*[!0-9]*) exit 1 ;;
 esac

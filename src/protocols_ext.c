@@ -1094,21 +1094,34 @@ static void xdg_output_send_info(struct swm_server *s, struct swm_xdg_output *xo
     int32_t lx = 0, ly = 0;
     int32_t lw = s->layout.viewport_w > 0.0 ? (int32_t)llround(s->layout.viewport_w) : 1280;
     int32_t lh = s->layout.viewport_h > 0.0 ? (int32_t)llround(s->layout.viewport_h) : 720;
-    const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
-        ? s->backend->ops->get_output_name(s->backend) : NULL;
-    for (int i = 0; i < s->output_head_count; i++) {
-        if (s->output_heads[i].enabled &&
-            (!oname || strcmp(s->output_heads[i].name, oname) == 0)) {
-            lx = s->output_heads[i].x;
-            ly = s->output_heads[i].y;
-            break;
+    const char *oname = swm_output_resource_name(xo->output_res);
+    if (!oname || oname[0] == '\0') {
+        oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+            ? s->backend->ops->get_output_name(s->backend) : NULL;
+    }
+    const char *odesc = swm_output_resource_is_primary(xo->output_res)
+        ? "wls-wm primary output" : "wls-wm secondary output";
+    int hidx = swm_output_resource_head_idx(s, xo->output_res);
+    if (hidx >= 0 && hidx < s->output_head_count) {
+        const struct swm_output_head *h = &s->output_heads[hidx];
+        lx = h->x;
+        ly = h->y;
+        if (h->name[0] != '\0') oname = h->name;
+        if (h->description[0] != '\0') odesc = h->description;
+        if (!swm_output_resource_is_primary(xo->output_res) &&
+            h->current_mode_idx >= 0 && h->current_mode_idx < h->mode_count) {
+            double hsc = h->scale > 0.0 ? h->scale : 1.0;
+            lw = (int32_t)llround((double)h->modes[h->current_mode_idx].width / hsc);
+            lh = (int32_t)llround((double)h->modes[h->current_mode_idx].height / hsc);
+            if (lw < 1) lw = 1;
+            if (lh < 1) lh = 1;
         }
     }
     zxdg_output_v1_send_logical_position(res, lx, ly);
     zxdg_output_v1_send_logical_size(res, lw, lh);
     if (initial && ver >= 2) {
         zxdg_output_v1_send_name(res, (oname && oname[0] != '\0') ? oname : "wls-wm-0");
-        zxdg_output_v1_send_description(res, "wls-wm primary output");
+        zxdg_output_v1_send_description(res, odesc);
     }
     if (ver < 3) {
         zxdg_output_v1_send_done(res);

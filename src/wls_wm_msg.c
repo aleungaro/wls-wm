@@ -11,12 +11,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define WLS_WM_MSG_VERSION "0.21.1"
+#define WLS_WM_MSG_VERSION "0.22.0"
 #define WLS_WM_MSG_TIMEOUT_SEC 3
 
-static void print_usage(void) {
-    fprintf(stderr,
-            "Usage: wls-wm-msg [-s <socket>] [-h|--help] [-v|--version] <command> [args...]\n"
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage: wls-wm-msg [-s <socket>] [-h|--help] [-v|-V|--version] <command> [args...]\n"
             "Commands:\n"
             "  get-state                  Print live compositor JSON state\n"
             "  get-windows                Print JSON array of mapped windows\n"
@@ -97,14 +97,18 @@ int main(int argc, char **argv) {
     int argi = 1;
 
     while (argi < argc) {
-        if ((strcmp(argv[argi], "-s") == 0 || strcmp(argv[argi], "--socket") == 0) &&
-            argi + 1 < argc) {
+        if (strcmp(argv[argi], "-s") == 0 || strcmp(argv[argi], "--socket") == 0) {
+            if (argi + 1 >= argc) {
+                fprintf(stderr, "wls-wm-msg: %s requires a socket path argument\n", argv[argi]);
+                return 1;
+            }
             sock_override = argv[argi + 1];
             argi += 2;
         } else if (strcmp(argv[argi], "-h") == 0 || strcmp(argv[argi], "--help") == 0) {
-            print_usage();
+            print_usage(stdout);
             return 0;
-        } else if (strcmp(argv[argi], "-v") == 0 || strcmp(argv[argi], "--version") == 0) {
+        } else if (strcmp(argv[argi], "-v") == 0 || strcmp(argv[argi], "-V") == 0 ||
+                   strcmp(argv[argi], "--version") == 0) {
             printf("wls-wm-msg " WLS_WM_MSG_VERSION "\n");
             return 0;
         } else {
@@ -113,7 +117,7 @@ int main(int argc, char **argv) {
     }
 
     if (argi >= argc) {
-        print_usage();
+        print_usage(stderr);
         return 1;
     }
 

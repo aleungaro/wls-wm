@@ -21,8 +21,9 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "# Output, backend & input options:\n"
     "#   backend        = auto | nested | drm  (auto picks DRM on TTY, nested under Wayland)\n"
     "#   output         = auto                 (or DRM connector name, e.g. DP-1, HDMI-A-1)\n"
-    "#   resolution     = 1280x720             (or 2560x1440@144, 3840x2160@120; CLI overrides)\n"
+    "#   resolution     = auto                 (DRM preferred mode; nested 1280x720; or WxH@Hz)\n"
     "#   scale          = 1.0                  (fractional HiDPI supported, e.g. 1.25, 1.5)\n"
+    "#   output_rule    = DP-1, mode=2560x1440@144, scale=1.25  (per-output mode/scale/enabled)\n"
     "#   vrr            = auto | on | off      (Adaptive Sync on VRR-capable DRM monitors)\n"
     "#   direct_scanout = true | false         (zero-copy fullscreen DRM scanout bypass)\n"
     "#   mod            = auto | alt | super   (auto = Alt nested, Super on bare-metal TTY)\n"
@@ -64,7 +65,7 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "\n"
     "backend        = auto\n"
     "output         = auto\n"
-    "resolution     = 1280x720\n"
+    "resolution     = auto\n"
     "scale          = 1.0\n"
     "vrr            = auto\n"
     "direct_scanout = true\n"
@@ -91,8 +92,11 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "bind = Mod+d,              spawn sh -c 'for l in fuzzel wmenu-run rofi; do if command -v \"$l\" >/dev/null; then [ \"$l\" = rofi ] && exec rofi -show drun || exec \"$l\"; fi; done'\n"
     "bind = Mod+b,              spawn sh -c 'b=$(xdg-settings get default-web-browser 2>/dev/null); if command -v gtk-launch >/dev/null && [ -n \"$b\" ]; then exec gtk-launch \"$b\"; else exec xdg-open https://; fi'\n"
     "bind = Mod+Tab,            toggle-overview\n"
+    "bind = Mod+w,              spawn wls-window-switcher\n"
     "bind = Mod+grave,          focus-previous\n"
     "bind = Mod+u,              toggle-scratchpad\n"
+    "bind = Mod+Shift+u,        scratchpad-add\n"
+    "bind = Mod+Ctrl+u,         scratchpad-next\n"
     "bind = Mod+p,              switch-output\n"
     "bind = Mod+h,              focus-left\n"
     "bind = Mod+Left,           focus-left\n"
@@ -140,8 +144,11 @@ static const char *const DEFAULT_CONFIG_PARTS[] = {
     "bind = XF86AudioRaiseVolume,  spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -USR1 wls-topbar\n"
     "bind = XF86AudioLowerVolume,  spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar\n"
     "bind = XF86AudioMute,         spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar\n"
+    "bind = XF86AudioMicMute,      spawn wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -USR1 wls-topbar\n"
     "bind = XF86MonBrightnessUp,   spawn brightnessctl -c backlight set 5%+ && pkill -USR1 wls-topbar\n"
     "bind = XF86MonBrightnessDown, spawn brightnessctl -c backlight set 5%- && pkill -USR1 wls-topbar\n"
+    "bind = Print,                 spawn sh -c 'mkdir -p \"${XDG_PICTURES_DIR:-$HOME/Pictures}\" && grim \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"'\n"
+    "bind = Shift+Print,           spawn sh -c 'mkdir -p \"${XDG_PICTURES_DIR:-$HOME/Pictures}\" && grim -g \"$(slurp)\" \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"'\n"
 };
 
 static char *trim(char *s) {
@@ -272,8 +279,12 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     cfg->fg_color = 0xDCE3F0u;
     cfg->muted_color = 0x7A8599u;
     cfg->border_color = 0x2C3444u;
+    cfg->has_fg_color = true;
+    cfg->has_muted_color = true;
+    cfg->has_border_color = true;
     cfg->repeat_rate = 35;
     cfg->repeat_delay = 250;
+    cfg->output_res_auto = true;
     cfg->output_w = 1280;
     cfg->output_h = 720;
     cfg->output_hz = 60;
@@ -293,8 +304,11 @@ void swm_config_init_defaults(struct swm_config *cfg) {
     add_bind(cfg, m,                 XKB_KEY_b,            SWM_ACT_SPAWN,
              "sh -c 'b=$(xdg-settings get default-web-browser 2>/dev/null); if command -v gtk-launch >/dev/null && [ -n \"$b\" ]; then exec gtk-launch \"$b\"; else exec xdg-open https://; fi'");
     add_bind(cfg, m,                 XKB_KEY_Tab,          SWM_ACT_TOGGLE_OVERVIEW, NULL);
+    add_bind(cfg, m,                 XKB_KEY_w,            SWM_ACT_SPAWN,           "wls-window-switcher");
     add_bind(cfg, m,                 XKB_KEY_grave,        SWM_ACT_FOCUS_PREVIOUS,  NULL);
     add_bind(cfg, m,                 XKB_KEY_u,            SWM_ACT_TOGGLE_SCRATCHPAD, NULL);
+    add_bind(cfg, m | SWM_MOD_SHIFT, XKB_KEY_u,            SWM_ACT_SCRATCHPAD_ADD,  NULL);
+    add_bind(cfg, m | SWM_MOD_CTRL,  XKB_KEY_u,            SWM_ACT_SCRATCHPAD_NEXT, NULL);
     add_bind(cfg, m,                 XKB_KEY_p,            SWM_ACT_SWITCH_OUTPUT,   NULL);
     add_bind(cfg, m,                 XKB_KEY_h,            SWM_ACT_FOCUS_LEFT,      NULL);
     add_bind(cfg, m,                 XKB_KEY_Left,         SWM_ACT_FOCUS_LEFT,      NULL);
@@ -340,10 +354,16 @@ void swm_config_init_defaults(struct swm_config *cfg) {
              "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -USR1 wls-topbar");
     add_bind(cfg, 0,                 XKB_KEY_XF86AudioMute,         SWM_ACT_SPAWN,
              "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_XF86AudioMicMute,      SWM_ACT_SPAWN,
+             "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -USR1 wls-topbar");
     add_bind(cfg, 0,                 XKB_KEY_XF86MonBrightnessUp,   SWM_ACT_SPAWN,
              "brightnessctl -c backlight set 5%+ && pkill -USR1 wls-topbar");
     add_bind(cfg, 0,                 XKB_KEY_XF86MonBrightnessDown, SWM_ACT_SPAWN,
              "brightnessctl -c backlight set 5%- && pkill -USR1 wls-topbar");
+    add_bind(cfg, 0,                 XKB_KEY_Print,                 SWM_ACT_SPAWN,
+             "sh -c 'mkdir -p \"${XDG_PICTURES_DIR:-$HOME/Pictures}\" && grim \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"'");
+    add_bind(cfg, SWM_MOD_SHIFT,     XKB_KEY_Print,                 SWM_ACT_SPAWN,
+             "sh -c 'mkdir -p \"${XDG_PICTURES_DIR:-$HOME/Pictures}\" && grim -g \"$(slurp)\" \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"'");
 }
 
 static bool parse_dimension_spec(const char *str, struct swm_width_preset *out) {
@@ -370,7 +390,15 @@ static bool parse_dimension_spec(const char *str, struct swm_width_preset *out) 
     return false;
 }
 
-static bool parse_resolution(const char *val, int *out_w, int *out_h, int *out_hz) {
+static bool parse_resolution(const char *val, bool *out_auto,
+                             int *out_w, int *out_h, int *out_hz) {
+    if (streq_ci(val, "auto")) {
+        if (out_auto) *out_auto = true;
+        *out_w = 1280;
+        *out_h = 720;
+        *out_hz = 60;
+        return true;
+    }
     int w = 0, h = 0, hz = 60;
     char extra = '\0';
     int n = sscanf(val, "%dx%d@%d%c", &w, &h, &hz, &extra);
@@ -382,6 +410,7 @@ static bool parse_resolution(const char *val, int *out_w, int *out_h, int *out_h
     if (w < 320 || w > 7680 || h < 240 || h > 4320 || hz < 24 || hz > 500) {
         return false;
     }
+    if (out_auto) *out_auto = false;
     *out_w = w;
     *out_h = h;
     *out_hz = hz;
@@ -515,15 +544,18 @@ static bool load_theme_file(struct swm_config *cfg, const char *raw_path) {
         } else if (streq_ci(key, "fg")) {
             if (!parse_hex_color(val, &col)) { ok = false; break; }
             cfg->fg_color = col;
+            cfg->has_fg_color = true;
         } else if (streq_ci(key, "accent")) {
             if (!parse_hex_color(val, &col)) { ok = false; break; }
             cfg->focus_ring_color = col;
         } else if (streq_ci(key, "muted")) {
             if (!parse_hex_color(val, &col)) { ok = false; break; }
             cfg->muted_color = col;
+            cfg->has_muted_color = true;
         } else if (streq_ci(key, "border")) {
             if (!parse_hex_color(val, &col)) { ok = false; break; }
             cfg->border_color = col;
+            cfg->has_border_color = true;
         } else {
             swm_log(SWM_LOG_WARN, "config", "theme %s:%d: ignoring unknown token '%s'", path, lineno, key);
         }
@@ -535,6 +567,80 @@ static bool load_theme_file(struct swm_config *cfg, const char *raw_path) {
     }
     free(cfg->theme_path);
     cfg->theme_path = strdup(path);
+    return true;
+}
+
+static void load_default_theme_if_present(struct swm_config *cfg) {
+    if (!cfg) return;
+    char path[560];
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = 0;
+    if (xdg && xdg[0] != '\0') {
+        n = snprintf(path, sizeof(path), "%s/wls/theme.conf", xdg);
+    } else if (home && home[0] != '\0') {
+        n = snprintf(path, sizeof(path), "%s/.config/wls/theme.conf", home);
+    } else {
+        return;
+    }
+    if (n <= 0 || (size_t)n >= sizeof(path)) return;
+    if (access(path, R_OK) != 0) return;
+    if (!load_theme_file(cfg, path)) {
+        swm_log(SWM_LOG_WARN, "config", "ignoring malformed shared theme '%s'", path);
+    }
+}
+
+static bool parse_output_rule(struct swm_config *cfg, char *val) {
+    if (cfg->output_rule_count >= SWM_MAX_OUTPUT_RULES) return true;
+    struct swm_output_rule r;
+    memset(&r, 0, sizeof(r));
+
+    char *tok = val;
+    bool got_name = false;
+    while (tok && *tok) {
+        char *comma = strchr(tok, ',');
+        if (comma) *comma = '\0';
+        char *item = trim(tok);
+        tok = comma ? (comma + 1) : NULL;
+        if (*item == '\0') continue;
+
+        if (!got_name) {
+            if (strlen(item) >= sizeof(r.name)) return false;
+            for (const char *p = item; *p; p++) {
+                if (isspace((unsigned char)*p) || *p == '=') return false;
+            }
+            snprintf(r.name, sizeof(r.name), "%s", item);
+            got_name = true;
+            continue;
+        }
+        char *eq = strchr(item, '=');
+        if (!eq) return false;
+        *eq = '\0';
+        char *k = trim(item);
+        char *v = trim(eq + 1);
+        if (streq_ci(k, "mode") || streq_ci(k, "resolution")) {
+            bool is_auto = false;
+            if (!parse_resolution(v, &is_auto, &r.width, &r.height, &r.hz) || is_auto) {
+                return false;
+            }
+            r.has_mode = true;
+        } else if (streq_ci(k, "scale")) {
+            char *end = NULL;
+            double sc = strtod(v, &end);
+            if (end == v || *trim(end) != '\0' || !isfinite(sc) || sc < 0.5 || sc > 4.0) {
+                return false;
+            }
+            r.scale = sc;
+            r.has_scale = true;
+        } else if (streq_ci(k, "enabled")) {
+            if (!parse_bool(v, &r.enabled)) return false;
+            r.has_enabled = true;
+        } else {
+            return false;
+        }
+    }
+    if (!got_name || (!r.has_mode && !r.has_scale && !r.has_enabled)) return false;
+    cfg->output_rules[cfg->output_rule_count++] = r;
     return true;
 }
 
@@ -867,8 +973,12 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.fg_color = 0xDCE3F0u;
     next.muted_color = 0x7A8599u;
     next.border_color = 0x2C3444u;
+    next.has_fg_color = true;
+    next.has_muted_color = true;
+    next.has_border_color = true;
     next.repeat_rate = 35;
     next.repeat_delay = 250;
+    next.output_res_auto = true;
     next.output_w = 1280;
     next.output_h = 720;
     next.output_hz = 60;
@@ -879,6 +989,9 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
     next.corner_radius = 10.0;
     set_default_widths(&next);
     next.path = strdup(path);
+    /* Auto-load optional shared suite theme (~/.config/wls/theme.conf) before user keys
+     * so `wls-theme` works out of the box while explicit config colors still take precedence. */
+    load_default_theme_if_present(&next);
 
     char line[1024];
     int lineno = 0;
@@ -1042,8 +1155,16 @@ bool swm_config_load_file(struct swm_config *cfg, const char *path) {
             if (delay > 2000) delay = 2000;
             next.repeat_delay = (int)delay;
         } else if (streq_ci(key, "resolution")) {
-            if (!parse_resolution(val, &next.output_w, &next.output_h, &next.output_hz)) {
-                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid resolution '%s' (use WxH or WxH@Hz)",
+            if (!parse_resolution(val, &next.output_res_auto,
+                                  &next.output_w, &next.output_h, &next.output_hz)) {
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid resolution '%s' (use auto, WxH, or WxH@Hz)",
+                        path, lineno, val);
+                ok = false;
+                break;
+            }
+        } else if (streq_ci(key, "output_rule")) {
+            if (!parse_output_rule(&next, val)) {
+                swm_log(SWM_LOG_ERROR, "config", "%s:%d: invalid output_rule '%s' (use <NAME>, mode=WxH@Hz, scale=S)",
                         path, lineno, val);
                 ok = false;
                 break;
@@ -1336,6 +1457,7 @@ bool swm_config_load_auto(struct swm_config *cfg, const char *override_path) {
         }
     }
 
+    load_default_theme_if_present(cfg);
     swm_log(SWM_LOG_INFO, "config", "no user config available; using built-in defaults (Mod=Alt)");
     return true;
 }
@@ -1389,6 +1511,17 @@ const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg
         if (r->match_app_id && !contains_ci(app_id, r->match_app_id)) ok = false;
         if (r->match_title  && !contains_ci(title, r->match_title))   ok = false;
         if (ok) return r;
+    }
+    return NULL;
+}
+
+const struct swm_output_rule *swm_config_match_output_rule(const struct swm_config *cfg,
+                                                           const char *name) {
+    if (!cfg || !name || name[0] == '\0') return NULL;
+    for (int i = 0; i < cfg->output_rule_count; i++) {
+        if (strcmp(cfg->output_rules[i].name, name) == 0) {
+            return &cfg->output_rules[i];
+        }
     }
     return NULL;
 }

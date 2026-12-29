@@ -1,0 +1,194 @@
+#!/bin/sh
+# wls-doctor — diagnostic environment, GPU/Vulkan, seat, config & helper check for wls-wm
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: wls-doctor [-h | --help]
+
+Inspects the local environment for running wls-wm (DRM/KMS + Vulkan):
+  - Installed wls-* binaries
+  - Active wls-wm config validation (--check-config) and shared theme.conf
+  - DRM devices, Vulkan ICD manifests, and NVIDIA KMS modeset status
+  - libseat / seatd / logind availability and user device groups
+  - Wayland & toolkit environment variables
+  - Optional ecosystem helpers (launcher, locker, screenshots, audio, brightness)
+EOF
+}
+
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 1
+elif [ "$#" -eq 1 ]; then
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'wls-doctor: unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+fi
+
+OK_COUNT=0
+WARN_COUNT=0
+
+ok() {
+    OK_COUNT=$((OK_COUNT + 1))
+    printf '  [OK]   %s\n' "$1"
+}
+
+warn() {
+    WARN_COUNT=$((WARN_COUNT + 1))
+    printf '  [WARN] %s\n' "$1"
+}
+
+info() {
+    printf '  [INFO] %s\n' "$1"
+}
+
+section() {
+    printf '\n== %s ==\n' "$1"
+}
+
+CONFIG_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}"
+WM_CFG="${WLS_WM_CONFIG:-$CONFIG_ROOT/wls-wm/config.conf}"
+THEME_CFG="$CONFIG_ROOT/wls/theme.conf"
+
+printf 'wls-doctor — Wayland Simple (wls) environment check\n'
+
+section "Suite Binaries"
+for bin in wls-wm wls-wm-msg wls-theme wls-window-switcher; do
+    if p="$(command -v "$bin" 2>/dev/null)"; then
+        ok "$bin -> $p"
+    else
+        warn "$bin not found in PATH"
+    fi
+done
+for bin in wls-topbar wls-term; do
+    if p="$(command -v "$bin" 2>/dev/null)"; then
+        ok "$bin -> $p"
+    else
+        info "$bin not installed (optional suite companion)"
+    fi
+done
+
+section "Config & Shared Theme"
+if [ -r "$WM_CFG" ]; then
+    ok "config present: $WM_CFG"
+    if command -v wls-wm >/dev/null 2>&1; then
+        if wls-wm --check-config -c "$WM_CFG" >/dev/null 2>&1; then
+            ok "wls-wm --check-config passed"
+        else
+            warn "wls-wm --check-config reported errors for $WM_CFG"
+        fi
+    fi
+else
+    info "config not yet created: $WM_CFG (auto-generated on first wls-wm launch)"
+fi
+
+if [ -r "$THEME_CFG" ]; then
+    ok "shared theme present: $THEME_CFG"
+else
+    info "shared theme not set: $THEME_CFG (built-in dark defaults active; run 'wls-theme dark|light')"
+fi
+
+section "DRM & Vulkan"
+CARD_FOUND=0
+for dev in /dev/dri/card*; do
+    if [ -e "$dev" ]; then
+        CARD_FOUND=1
+        if [ -r "$dev" ] && [ -w "$dev" ]; then
+            ok "DRM node readable/writable: $dev"
+        else
+            info "DRM node present (managed via seatd/logind): $dev"
+        fi
+    fi
+done
+if [ "$CARD_FOUND" -eq 0 ]; then
+    warn "no /dev/dri/card* device found (bare-metal DRM/KMS unavailable)"
+fi
+
+ICD_COUNT=0
+for dir in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d; do
+    if [ -d "$dir" ]; then
+        for f in "$dir"/*.json; do
+            if [ -f "$f" ]; then
+                ICD_COUNT=$((ICD_COUNT + 1))
+                info "Vulkan ICD: $f"
+            fi
+        done
+    fi
+done
+if [ "$ICD_COUNT" -gt 0 ]; then
+    ok "found $ICD_COUNT Vulkan ICD manifest(s)"
+else
+    warn "no Vulkan ICD JSON manifests found (install vulkan-intel / vulkan-radeon / nvidia-utils / mesa-vulkan-drivers)"
+fi
+
+if [ -r /sys/module/nvidia_drm/parameters/modeset ]; then
+    NV_MS="$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null || true)"
+    if [ "$NV_MS" = "Y" ] || [ "$NV_MS" = "1" ]; then
+        ok "nvidia_drm.modeset=$NV_MS"
+    else
+        warn "nvidia_drm.modeset=$NV_MS (enable nvidia_drm.modeset=1 kernel parameter for Wayland DRM/KMS)"
+    fi
+fi
+
+section "Seat & Permissions"
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR}" ]; then
+    ok "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+else
+    warn "XDG_RUNTIME_DIR is unset or missing (required for Wayland and IPC sockets)"
+fi
+
+if [ -S /run/seatd.sock ]; then
+    ok "seatd socket active: /run/seatd.sock"
+elif [ -d /run/systemd/seats ]; then
+    ok "systemd-logind seat backend available"
+else
+    warn "neither /run/seatd.sock nor systemd-logind detected (start seatd or logind for bare-metal TTY)"
+fi
+
+USER_GROUPS="$(id -Gn 2>/dev/null || true)"
+info "user groups: ${USER_GROUPS:-unknown}"
+
+section "Wayland & Toolkit Environment"
+info "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-(unset)}"
+info "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-(unset)}"
+info "WLS_WM_SOCKET=${WLS_WM_SOCKET:-(unset)}"
+for var in MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM ELECTRON_OZONE_PLATFORM_HINT SDL_VIDEODRIVER; do
+    eval "val=\${$var:-}"
+    if [ -n "$val" ]; then
+        ok "$var=$val"
+    else
+        info "$var=(unset)"
+    fi
+done
+
+section "Optional Ecosystem Helpers"
+LAUNCHER_FOUND=0
+for bin in fuzzel wmenu wmenu-run rofi; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        LAUNCHER_FOUND=1
+        ok "launcher/menu: $bin"
+        break
+    fi
+done
+if [ "$LAUNCHER_FOUND" -eq 0 ]; then
+    info "no menu launcher found (install fuzzel, wmenu, or rofi for Mod+d / Mod+w)"
+fi
+
+for bin in swaylock swayidle grim slurp wl-copy wpctl brightnessctl pkill mako swaybg wlr-randr kanshi xwayland-satellite; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        ok "helper: $bin"
+    else
+        info "helper not installed: $bin"
+    fi
+done
+
+printf '\nSummary: %d ok, %d warning(s)\n' "$OK_COUNT" "$WARN_COUNT"
+exit 0

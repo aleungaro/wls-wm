@@ -318,7 +318,15 @@ static bool any_mapped_view_urgent(const struct swm_layout *l) {
 size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     if (!s || !buf || cap < 4) return 0;
     buf[0] = '\0';
-    struct json_buf jb = { .data = buf, .cap = cap - 1, .len = 0 };
+    /* Reserve space for closing tokens ("]}\n\0" and ",\"outputs\":[]}\n\0") so state JSON
+     * never truncates mid-object even with many workspaces/outputs or small buffers. */
+    const size_t out_tail_res = 4u;    /* "]}\n\0" */
+    const size_t ws_tail_res  = 18u;   /* "],\"outputs\":[]}\n\0" */
+    struct json_buf jb = {
+        .data = buf,
+        .cap = cap > ws_tail_res ? (cap - ws_tail_res + 1u) : (cap - 1u),
+        .len = 0
+    };
 
     const struct swm_layout *l = &s->layout;
     double sc = l->scale > 0.0 ? l->scale : 1.0;
@@ -360,6 +368,8 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     jb_append_int(&jb, l->active_ws ? l->active_ws->index : 0);
     jb_append(&jb, ",\"workspace_count\":");
     jb_append_int(&jb, l->workspace_count);
+    jb_append(&jb, ",\"scratchpad_count\":");
+    jb_append_int(&jb, l->scratchpad_count);
     char kb_layout[32];
     format_short_kb_layout(s, kb_layout, sizeof(kb_layout));
     jb_append(&jb, ",\"kb_layout\":");
@@ -399,22 +409,31 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     bool first = true;
     const struct swm_workspace *ws;
     wl_list_for_each(ws, &l->workspaces, link) {
-        if (!first) jb_append(&jb, ",");
-        first = false;
+        char entry[256];
+        struct json_buf eb = { .data = entry, .cap = sizeof(entry), .len = 0 };
+        entry[0] = '\0';
         int fcol = (ws->focused && ws->focused->column)
             ? column_index_of(ws, ws->focused->column) : -1;
-        jb_append(&jb, "{\"index\":");
-        jb_append_int(&jb, ws->index);
-        jb_append(&jb, ",\"active\":");
-        jb_append_bool(&jb, ws == l->active_ws);
-        jb_append(&jb, ",\"columns\":");
-        jb_append_int(&jb, ws->column_count);
-        jb_append(&jb, ",\"focused_column\":");
-        jb_append_int(&jb, fcol);
-        jb_append(&jb, ",\"urgent\":");
-        jb_append_bool(&jb, workspace_any_urgent(l, ws));
-        jb_append(&jb, "}");
+        jb_append(&eb, "{\"index\":");
+        jb_append_int(&eb, ws->index);
+        jb_append(&eb, ",\"active\":");
+        jb_append_bool(&eb, ws == l->active_ws);
+        jb_append(&eb, ",\"columns\":");
+        jb_append_int(&eb, ws->column_count);
+        jb_append(&eb, ",\"focused_column\":");
+        jb_append_int(&eb, fcol);
+        jb_append(&eb, ",\"urgent\":");
+        jb_append_bool(&eb, workspace_any_urgent(l, ws));
+        jb_append(&eb, "}");
+
+        size_t need = eb.len + (first ? 0u : 1u);
+        if (jb.len + need + ws_tail_res > cap) break;
+        if (!first) jb_append(&jb, ",");
+        first = false;
+        jb_append(&jb, entry);
     }
+
+    jb.cap = cap > out_tail_res ? (cap - out_tail_res + 1u) : cap;
     jb_append(&jb, "],\"outputs\":[");
     int emitted_outputs = 0;
     int active_out_idx = s->active_output_idx;
@@ -431,7 +450,6 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
     for (int i = 0; i < s->output_head_count; i++) {
         const struct swm_output_head *h = &s->output_heads[i];
         if (!h->enabled) continue;
-        if (emitted_outputs > 0) jb_append(&jb, ",");
         int hw = out_w;
         int hh = out_h;
         if (h->current_mode_idx >= 0 && h->current_mode_idx < h->mode_count) {
@@ -443,45 +461,61 @@ size_t swm_ipc_format_state(const struct swm_server *s, char *buf, size_t cap) {
         int hws = (is_active && l->active_ws) ? l->active_ws->index : h->active_workspace;
         if (hws < 0) hws = 0;
 
-        jb_append(&jb, "{\"name\":");
-        jb_append_str(&jb, h->name);
-        jb_append(&jb, ",\"active\":");
-        jb_append_bool(&jb, is_active);
-        jb_append(&jb, ",\"active_workspace\":");
-        jb_append_int(&jb, hws);
-        jb_append(&jb, ",\"scale\":");
-        jb_append_double2(&jb, hsc);
-        jb_append(&jb, ",\"width\":");
-        jb_append_int(&jb, hw);
-        jb_append(&jb, ",\"height\":");
-        jb_append_int(&jb, hh);
-        jb_append(&jb, ",\"x\":");
-        jb_append_int(&jb, h->x);
-        jb_append(&jb, ",\"y\":");
-        jb_append_int(&jb, h->y);
-        jb_append(&jb, "}");
+        char entry[256];
+        struct json_buf eb = { .data = entry, .cap = sizeof(entry), .len = 0 };
+        entry[0] = '\0';
+        jb_append(&eb, "{\"name\":");
+        jb_append_str(&eb, h->name);
+        jb_append(&eb, ",\"active\":");
+        jb_append_bool(&eb, is_active);
+        jb_append(&eb, ",\"active_workspace\":");
+        jb_append_int(&eb, hws);
+        jb_append(&eb, ",\"scale\":");
+        jb_append_double2(&eb, hsc);
+        jb_append(&eb, ",\"width\":");
+        jb_append_int(&eb, hw);
+        jb_append(&eb, ",\"height\":");
+        jb_append_int(&eb, hh);
+        jb_append(&eb, ",\"x\":");
+        jb_append_int(&eb, h->x);
+        jb_append(&eb, ",\"y\":");
+        jb_append_int(&eb, h->y);
+        jb_append(&eb, "}");
+
+        size_t need = eb.len + (emitted_outputs > 0 ? 1u : 0u);
+        if (jb.len + need + out_tail_res > cap) break;
+        if (emitted_outputs > 0) jb_append(&jb, ",");
+        jb_append(&jb, entry);
         emitted_outputs++;
     }
     if (emitted_outputs == 0) {
-        jb_append(&jb, "{\"name\":");
-        jb_append_str(&jb, out_name);
-        jb_append(&jb, ",\"active\":true,\"active_workspace\":");
-        jb_append_int(&jb, l->active_ws ? l->active_ws->index : 0);
-        jb_append(&jb, ",\"scale\":");
-        jb_append_double2(&jb, sc);
-        jb_append(&jb, ",\"width\":");
-        jb_append_int(&jb, out_w);
-        jb_append(&jb, ",\"height\":");
-        jb_append_int(&jb, out_h);
-        jb_append(&jb, ",\"x\":0,\"y\":0}");
+        char entry[256];
+        struct json_buf eb = { .data = entry, .cap = sizeof(entry), .len = 0 };
+        entry[0] = '\0';
+        jb_append(&eb, "{\"name\":");
+        jb_append_str(&eb, out_name);
+        jb_append(&eb, ",\"active\":true,\"active_workspace\":");
+        jb_append_int(&eb, l->active_ws ? l->active_ws->index : 0);
+        jb_append(&eb, ",\"scale\":");
+        jb_append_double2(&eb, sc);
+        jb_append(&eb, ",\"width\":");
+        jb_append_int(&eb, out_w);
+        jb_append(&eb, ",\"height\":");
+        jb_append_int(&eb, out_h);
+        jb_append(&eb, ",\"x\":0,\"y\":0}");
+        if (jb.len + eb.len + out_tail_res <= cap) {
+            jb_append(&jb, entry);
+        }
     }
+    jb.cap = cap;
     jb_append(&jb, "]}\n");
     return jb.len;
 }
 
 static void format_window_entry(char *out, size_t cap, uint32_t id,
                                 int ws_idx, int col_idx,
-                                bool focused, bool floating, bool maximized, bool urgent,
+                                bool focused, bool floating, bool sticky, bool scratchpad,
+                                bool maximized, bool urgent,
                                 const char *app_id, const char *title) {
     out[0] = '\0';
     struct json_buf jb = { .data = out, .cap = cap, .len = 0 };
@@ -495,6 +529,10 @@ static void format_window_entry(char *out, size_t cap, uint32_t id,
     jb_append_bool(&jb, focused);
     jb_append(&jb, ",\"floating\":");
     jb_append_bool(&jb, floating);
+    jb_append(&jb, ",\"sticky\":");
+    jb_append_bool(&jb, sticky);
+    jb_append(&jb, ",\"scratchpad\":");
+    jb_append_bool(&jb, scratchpad);
     jb_append(&jb, ",\"maximized\":");
     jb_append_bool(&jb, maximized);
     jb_append(&jb, ",\"urgent\":");
@@ -527,7 +565,8 @@ size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap)
             wl_list_for_each(v, &col->views, link) {
                 if (!v->mapped) continue;
                 format_window_entry(entry, sizeof(entry), v->id, ws->index, col_idx,
-                                    v == foc, false, col->maximized, v->urgent,
+                                    v == foc, false, v->sticky, v->in_scratchpad,
+                                    col->maximized, v->urgent,
                                     v->app_id, v->title);
                 size_t elen = strlen(entry);
                 size_t need = elen + (first ? 0u : 1u);
@@ -545,7 +584,8 @@ size_t swm_ipc_format_windows(const struct swm_server *s, char *buf, size_t cap)
         if (!fv->mapped) continue;
         int ws_idx = fv->sticky ? -1 : (fv->float_ws ? fv->float_ws->index : 0);
         format_window_entry(entry, sizeof(entry), fv->id, ws_idx, -1,
-                            fv == foc, true, fv->float_maximized, fv->urgent,
+                            fv == foc, true, fv->sticky, fv->in_scratchpad,
+                            fv->float_maximized, fv->urgent,
                             fv->app_id, fv->title);
         size_t elen = strlen(entry);
         size_t need = elen + (first ? 0u : 1u);

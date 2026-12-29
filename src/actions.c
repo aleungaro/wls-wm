@@ -365,6 +365,7 @@ void swm_execute_action(struct swm_server *s, enum swm_action_type action, const
                                                (double)phys_w / sc,
                                                (double)phys_h / sc, sc);
                     swm_layer_arrange(s);
+                    swm_lock_surface_reconfigure(s);
                     swm_configure_all_views(s);
                     swm_fractional_scale_notify_all(s);
                     swm_output_broadcast_scale(s);
@@ -461,6 +462,7 @@ bool swm_reload_config_atomic(struct swm_server *s) {
     swm_xdg_output_notify_all(s);
     swm_cursor_on_scale_change(s);
     swm_layer_arrange(s);
+    swm_lock_surface_reconfigure(s);
     swm_configure_all_views(s);
     s->overlay_dirty = true;
     swm_ipc_mark_dirty(s);

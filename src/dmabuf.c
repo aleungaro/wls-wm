@@ -40,6 +40,9 @@ static void dmabuf_buffer_resource_destroy(struct wl_resource *res) {
         dma->drm_fb_id = 0;
     }
     if (dma->pending_syncobj_release) {
+        /* When scanout_refs > 0, drm_scanout_slot's destroy listener (invoked prior to resource
+         * destroy) transfers pending_syncobj_release onto the scanout slot so it signals only on
+         * KMS page-flip retirement. Signal here only if no scanout slot claimed ownership. */
         swm_syncobj_release_signal_and_free(dma->pending_syncobj_release);
         dma->pending_syncobj_release = NULL;
     }

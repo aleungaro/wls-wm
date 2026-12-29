@@ -527,8 +527,7 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
                 return;
             }
             if (ch->set_mode &&
-                (ch->mode_idx < 0 || ch->mode_idx >= h->mode_count ||
-                 ch->mode_idx != h->current_mode_idx)) {
+                (ch->mode_idx < 0 || ch->mode_idx >= h->mode_count)) {
                 zwlr_output_configuration_v1_send_failed(res);
                 return;
             }
@@ -573,6 +572,11 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
                 h->active_workspace = next_ws_slot;
             }
             next_ws_slot++;
+            if (ch->set_mode && ch->mode_idx >= 0 && ch->mode_idx < h->mode_count &&
+                h->current_mode_idx != ch->mode_idx) {
+                h->current_mode_idx = ch->mode_idx;
+                changed = true;
+            }
             if (ch->set_position && (h->x != ch->x || h->y != ch->y)) {
                 h->x = ch->x;
                 h->y = ch->y;
@@ -660,12 +664,16 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
             s->config.output_scale = sc;
             swm_layout_resize_viewport(&s->layout, (double)pw / sc, (double)ph_px / sc, sc);
             swm_layer_arrange(s);
+            swm_lock_surface_reconfigure(s);
             swm_cursor_on_scale_change(s);
             swm_fractional_scale_notify_all(s);
             swm_output_broadcast_scale(s);
             swm_configure_all_views(s);
         } else if (changed) {
-            swm_xdg_output_notify_all(s);
+            swm_outputs_sync_globals(s);
+            swm_layer_arrange(s);
+            swm_lock_surface_reconfigure(s);
+            swm_output_broadcast_mode(s);
         }
         swm_ipc_mark_dirty(s);
         swm_schedule_redraw(s);
@@ -673,6 +681,7 @@ static void cfg_apply_or_test(struct wl_client *client, struct wl_resource *res,
 
     zwlr_output_configuration_v1_send_succeeded(res);
     if (changed) {
+        swm_outputs_sync_globals(s);
         swm_output_mgmt_notify_all(s);
     }
 }

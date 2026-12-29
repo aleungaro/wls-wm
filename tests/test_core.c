@@ -14,9 +14,14 @@
 #include <wayland-server-protocol.h>
 
 /* Minimal stubs for overlay.c and cursor.c unit tests */
+static uint32_t g_last_overlay_w = 0;
+static uint32_t g_last_overlay_h = 0;
+
 bool swm_vk_upload_overlay(struct swm_vk *vk, const uint32_t *rgba_pixels,
                            uint32_t width, uint32_t height) {
-    (void)vk; (void)rgba_pixels; (void)width; (void)height;
+    (void)vk; (void)rgba_pixels;
+    g_last_overlay_w = width;
+    g_last_overlay_h = height;
     return true;
 }
 
@@ -50,6 +55,15 @@ struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y
 void swm_seat_clear_pointer_focus(struct swm_server *s) { (void)s; }
 void swm_popups_dismiss_all(struct swm_server *s) { (void)s; }
 void swm_configure_all_views(struct swm_server *s) { (void)s; }
+const char *swm_output_resource_name(struct wl_resource *output_res) {
+    (void)output_res; return "nested";
+}
+bool swm_output_resource_is_primary(struct wl_resource *output_res) {
+    (void)output_res; return true;
+}
+int swm_output_resource_head_idx(const struct swm_server *s, struct wl_resource *output_res) {
+    (void)s; (void)output_res; return 0;
+}
 
 static void test_spring_critically_damped(void) {
     struct swm_spring s;
@@ -327,7 +341,8 @@ static void test_config_parser(void) {
     assert(swm_config_load_auto(&cfg, NULL));
     assert(access(xdg_file, R_OK) == 0);
     assert(cfg.path && strcmp(cfg.path, xdg_file) == 0);
-    assert(cfg.bind_count == 50);
+    assert(cfg.bind_count == 56);
+    assert(cfg.output_res_auto == true);
     assert(cfg.edge_bind_count == 1);
     assert(cfg.rule_count == 2);
     /* First-run config conditionally starts wls-topbar only if installed in PATH */
@@ -1707,7 +1722,7 @@ static void test_v0160_ergonomics_polish(void) {
 
 static void test_v0170_gpu_and_drm_optimizations(void) {
     /* 1. Version constant */
-    assert(strcmp(SWM_VERSION, "0.21.1") == 0);
+    assert(strcmp(SWM_VERSION, "0.22.0") == 0);
 
     /* 2. Opaque non-blending pipeline selection predicate */
     assert(swm_vk_use_opaque_pipeline(0u, true, 0.0f));
@@ -2226,7 +2241,182 @@ static void test_vk_retire_slot_and_fence_mask(void) {
     printf("[PASS] Vulkan texture retirement fence-mask & slot selection regression\n");
 }
 
+static void test_v0220_waves1_to_3(void) {
+    /* 1. resolution = auto default, explicit override, and output_rule parsing/matching */
+    struct swm_config cfg;
+    swm_config_init_defaults(&cfg);
+    assert(cfg.output_res_auto == true);
+    assert(cfg.output_w == 1280 && cfg.output_h == 720);
+    assert(cfg.has_fg_color && cfg.has_muted_color && cfg.has_border_color);
+    swm_config_free(&cfg);
+
+    char tmp_dir[128], theme_dir[160], theme_path[192], cfg_path[192];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/wls_wm_v0220_%ld", (long)getpid());
+    snprintf(theme_dir, sizeof(theme_dir), "%s/wls", tmp_dir);
+    snprintf(theme_path, sizeof(theme_path), "%s/theme.conf", theme_dir);
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config.conf", tmp_dir);
+    mkdir(tmp_dir, 0755);
+    mkdir(theme_dir, 0755);
+
+    /* Auto-loaded $XDG_CONFIG_HOME/wls/theme.conf applies before user config keys */
+    FILE *tf = fopen(theme_path, "w");
+    assert(tf != NULL);
+    fprintf(tf,
+            "BG = #000000 # pure black test\n"
+            "fg = #111111\n"
+            "accent = #1E6FD9\n"
+            "muted = #5C677D\n"
+            "border = #C9D2E3\n"
+            "unknown_future_key = #ABCDEF\n");
+    fclose(tf);
+
+    FILE *cf = fopen(cfg_path, "w");
+    assert(cf != NULL);
+    fprintf(cf,
+            "resolution = auto\n"
+            "output_rule = DP-1, mode=2560x1440@144, scale=1.25, enabled=true\n"
+            "output_rule = HDMI-A-1, enabled=false\n"
+            "focus_ring_color = #FF5500\n");
+    fclose(cf);
+
+    setenv("XDG_CONFIG_HOME", tmp_dir, 1);
+    memset(&cfg, 0, sizeof(cfg));
+    assert(swm_config_load_file(&cfg, cfg_path));
+    assert(cfg.output_res_auto == true);
+    /* Auto-loaded bg (#000000) and fg (#111111) preserved; explicit focus_ring_color overrides accent */
+    assert(cfg.background_color == 0x000000u);
+    assert(cfg.fg_color == 0x111111u && cfg.has_fg_color);
+    assert(cfg.focus_ring_color == 0xFF5500u);
+    assert(cfg.output_rule_count == 2);
+
+    const struct swm_output_rule *r_dp = swm_config_match_output_rule(&cfg, "DP-1");
+    assert(r_dp != NULL && r_dp->has_mode && r_dp->width == 2560 && r_dp->height == 1440 && r_dp->hz == 144);
+    assert(r_dp->has_scale && fabs(r_dp->scale - 1.25) < 1e-6);
+    assert(r_dp->has_enabled && r_dp->enabled == true);
+
+    const struct swm_output_rule *r_hdmi = swm_config_match_output_rule(&cfg, "HDMI-A-1");
+    assert(r_hdmi != NULL && r_hdmi->has_enabled && r_hdmi->enabled == false);
+    assert(swm_config_match_output_rule(&cfg, "eDP-1") == NULL);
+
+    /* Explicit resolution clears output_res_auto */
+    cf = fopen(cfg_path, "w");
+    assert(cf != NULL);
+    fprintf(cf, "resolution = 1920x1080@120\n");
+    fclose(cf);
+    swm_config_free(&cfg);
+    assert(swm_config_load_file(&cfg, cfg_path));
+    assert(cfg.output_res_auto == false && cfg.output_w == 1920 && cfg.output_h == 1080 && cfg.output_hz == 120);
+    swm_config_free(&cfg);
+
+    unlink(cfg_path);
+    unlink(theme_path);
+    rmdir(theme_dir);
+    rmdir(tmp_dir);
+    setenv("XDG_CONFIG_HOME", "/tmp/wls_wm_hermetic_empty_cfg", 1);
+
+    /* 2. Overlay pretty-labeling, 1-based workspaces, #000000 handling, and <=960px width cap */
+    struct swm_server s;
+    memset(&s, 0, sizeof(s));
+    swm_config_init_defaults(&s.config);
+    s.config.background_color = 0xF4F6FAu; /* light theme */
+    s.config.fg_color = 0x000000u;         /* pure black must NOT fall back to white! */
+    s.config.has_fg_color = true;
+    swm_layout_init(&s.layout, 1280.0, 720.0, 1.0);
+
+    struct swm_keybind kb_ws = { .action = SWM_ACT_FOCUS_WORKSPACE, .arg = "0", .mods = SWM_MOD_SUPER, .sym = XKB_KEY_1 };
+    struct swm_keybind kb_launch = {
+        .action = SWM_ACT_SPAWN,
+        .arg = "sh -c 'for l in fuzzel wmenu-run rofi; do exec \"$l\"; done'",
+        .mods = SWM_MOD_SUPER, .sym = XKB_KEY_d,
+    };
+    char kbuf[32], abuf[64];
+    swm_overlay_format_bind(&kb_ws, kbuf, sizeof(kbuf), abuf, sizeof(abuf));
+    assert(strstr(abuf, "workspace 1") != NULL);
+    swm_overlay_format_bind(&kb_launch, kbuf, sizeof(kbuf), abuf, sizeof(abuf));
+    assert(strcmp(abuf, "app launcher") == 0);
+
+    g_last_overlay_w = 0;
+    g_last_overlay_h = 0;
+    s.vk = (struct swm_vk *)(uintptr_t)1;
+    swm_overlay_rebuild(&s);
+    assert(g_last_overlay_w > 0 && g_last_overlay_w <= 960u);
+    assert(g_last_overlay_h > 0);
+    s.vk = NULL;
+
+    /* 3. Screencopy stride%4 validation */
+    assert(swm_screencopy_validate_buffer(WL_SHM_FORMAT_ARGB8888, 100, 100, 400, 100, 100));
+    assert(!swm_screencopy_validate_buffer(WL_SHM_FORMAT_ARGB8888, 100, 100, 402, 100, 100));
+
+    /* 4. Per-workspace fullscreen isolation (swm_layout_fullscreen_view_for_ws + swm_layout_is_view_visible) */
+    struct swm_view v0 = { .id = 1, .mapped = true, .app_id = "mpv", .title = "video" };
+    struct swm_view v1 = { .id = 2, .mapped = true, .app_id = "term", .title = "sh" };
+    struct swm_view v_flt = { .id = 3, .mapped = true, .app_id = "calc", .title = "Calc" };
+    struct swm_view v_stk = { .id = 4, .mapped = true, .app_id = "pip", .title = "PiP" };
+    swm_layout_add_view(&s.layout, &v0);
+    swm_layout_toggle_fullscreen(&s.layout);
+    struct swm_workspace *ws0 = s.layout.active_ws;
+    swm_layout_switch_workspace(&s.layout, 1);
+    swm_layout_add_view(&s.layout, &v1);
+    struct swm_workspace *ws1 = s.layout.active_ws;
+    swm_layout_add_floating(&s.layout, &v_flt, 320.0, 240.0, false);
+    swm_layout_add_floating(&s.layout, &v_stk, 320.0, 180.0, true);
+
+    assert(swm_layout_fullscreen_view_for_ws(&s.layout, ws0) == &v0);
+    assert(swm_layout_fullscreen_view_for_ws(&s.layout, ws1) == NULL);
+
+    /* Simulate primary CRTC on ws0 (fullscreen active) -> floating/sticky occluded on ws0 */
+    s.layout.active_ws = ws0;
+    s.layout.cached_fullscreen_view = &v0;
+    assert(swm_layout_is_view_visible(&s.layout, &v0));
+    assert(!swm_layout_is_view_visible(&s.layout, &v_flt));
+    assert(!swm_layout_is_view_visible(&s.layout, &v_stk));
+
+    /* Simulate secondary CRTC on ws1 even while primary cached_fullscreen_view points to v0 on ws0 */
+    s.layout.active_ws = ws1;
+    assert(swm_layout_is_view_visible(&s.layout, &v_flt));
+    assert(swm_layout_is_view_visible(&s.layout, &v_stk));
+
+    /* Simulate secondary CRTC on uncreated workspace (active_ws == NULL): non-sticky hidden, sticky visible */
+    s.layout.active_ws = NULL;
+    assert(!swm_layout_is_view_visible(&s.layout, &v_flt));
+    assert(swm_layout_is_view_visible(&s.layout, &v_stk));
+
+    /* Restore active_ws = ws1 and remove extra floating views before IPC test */
+    s.layout.active_ws = ws1;
+    swm_layout_remove_view(&s.layout, &v_stk);
+    swm_layout_remove_view(&s.layout, &v_flt);
+    swm_layout_focus_view(&s.layout, &v1);
+
+    /* 5. IPC get-state scratchpad_count + tail truncation safety + get-windows sticky/scratchpad */
+    swm_layout_toggle_sticky(&s.layout);
+    swm_layout_scratchpad_add(&s.layout);
+    char big[4096];
+    size_t n_big = swm_ipc_format_state(&s, big, sizeof(big));
+    assert(n_big > 0);
+    assert(strstr(big, "\"scratchpad_count\":1") != NULL);
+
+    /* Small buffer must still terminate cleanly with "]}\n" */
+    for (size_t cap = 260; cap <= 420; cap += 20) {
+        char tiny[512];
+        size_t n = swm_ipc_format_state(&s, tiny, cap);
+        assert(n > 3 && n < cap);
+        assert(tiny[n - 1] == '\n' && tiny[n - 2] == '}' && tiny[n - 3] == ']');
+    }
+
+    char wjson[4096];
+    assert(swm_ipc_format_windows(&s, wjson, sizeof(wjson)) > 0);
+    assert(strstr(wjson, "\"sticky\":true") != NULL);
+    assert(strstr(wjson, "\"scratchpad\":true") != NULL);
+
+    swm_layout_remove_view(&s.layout, &v1);
+    swm_layout_remove_view(&s.layout, &v0);
+    swm_layout_finish(&s.layout);
+    swm_config_free(&s.config);
+    printf("[PASS] v0.22.0 Waves 1-3 (auto-res, output_rule, auto-theme, overlay<=960px/#000000, stride%%4, per-ws FS, IPC tail & scratchpad)\n");
+}
+
 int main(void) {
+    setenv("XDG_CONFIG_HOME", "/tmp/wls_wm_hermetic_empty_cfg", 1);
     test_spring_critically_damped();
     test_spring_velocity_handoff();
     test_fractional_pixel_snapping();
@@ -2257,6 +2447,7 @@ int main(void) {
     test_wave1_reliability_and_contracts();
     test_wave2_features();
     test_vk_retire_slot_and_fence_mask();
+    test_v0220_waves1_to_3();
     printf("All wls-wm tests passed!\n");
     return 0;
 }

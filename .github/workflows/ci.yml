@@ -53,7 +53,8 @@ jobs:
           shellcheck -s bash -e SC2034,SC2154 extra/PKGBUILD
           sh -n extra/wls-theme
           sh -n extra/wls-window-switcher
-          shellcheck -s sh extra/wls-theme extra/wls-window-switcher
+          sh -n extra/wls-doctor
+          shellcheck -s sh extra/wls-theme extra/wls-window-switcher extra/wls-doctor
 
           SWM_VER="$(awk -F'"' '/#define SWM_VERSION /{print $2; exit}' src/server.h)"
           MSG_VER="$(awk -F'"' '/#define WLS_WM_MSG_VERSION /{print $2; exit}' src/wls_wm_msg.c)"
@@ -108,6 +109,7 @@ jobs:
           test -x /tmp/wls-wm-stage/usr/bin/wls-wm-msg
           test -x /tmp/wls-wm-stage/usr/bin/wls-theme
           test -x /tmp/wls-wm-stage/usr/bin/wls-window-switcher
+          test -x /tmp/wls-wm-stage/usr/bin/wls-doctor
           test -f /tmp/wls-wm-stage/usr/share/man/man1/wls-wm.1
           test -f /tmp/wls-wm-stage/usr/share/man/man1/wls-wm-msg.1
           test -f /tmp/wls-wm-stage/usr/share/wayland-sessions/wls-wm.desktop

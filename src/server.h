@@ -9,9 +9,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 #define SWM_VERSION_MAJOR 0
-#define SWM_VERSION_MINOR 21
-#define SWM_VERSION_PATCH 1
-#define SWM_VERSION "0.21.1"
+#define SWM_VERSION_MINOR 22
+#define SWM_VERSION_PATCH 0
+#define SWM_VERSION "0.22.0"
 
 /* Forward declarations */
 struct swm_server;
@@ -365,6 +365,7 @@ struct swm_layer_surface {
     bool pending_dirty;
 
     char *namespace;
+    char output_name[32]; /* Empty = primary output; non-empty = secondary wl_output head name */
 
     bool configured;
     bool mapped;
@@ -481,6 +482,8 @@ void swm_layout_set_view_maximized(struct swm_layout *l, struct swm_view *view, 
 void swm_layout_toggle_fullscreen(struct swm_layout *l);
 void swm_layout_set_fullscreen(struct swm_layout *l, struct swm_view *view, bool fullscreen);
 struct swm_view *swm_layout_fullscreen_view(const struct swm_layout *l);
+struct swm_view *swm_layout_fullscreen_view_for_ws(const struct swm_layout *l,
+                                                   const struct swm_workspace *ws);
 void swm_layout_resize_focused(struct swm_layout *l, double dw, double dh);
 void swm_layout_resize_view(struct swm_layout *l, struct swm_view *view, double new_w, double new_h);
 void swm_layout_center_column(struct swm_layout *l);
@@ -621,10 +624,23 @@ enum swm_edge_zone {
     SWM_EDGE_BOTTOM,
 };
 
-#define SWM_MAX_BINDS      128
-#define SWM_MAX_EDGE_BINDS 16
-#define SWM_MAX_RULES      64
-#define SWM_MAX_AUTOSTART  16
+#define SWM_MAX_BINDS        128
+#define SWM_MAX_EDGE_BINDS   16
+#define SWM_MAX_RULES        64
+#define SWM_MAX_OUTPUT_RULES 8
+#define SWM_MAX_AUTOSTART    16
+
+struct swm_output_rule {
+    char name[32];
+    bool has_mode;
+    int width;
+    int height;
+    int hz;
+    bool has_scale;
+    double scale;
+    bool has_enabled;
+    bool enabled;
+};
 
 struct swm_window_rule {
     char *match_app_id; /* Substring match (case-insensitive) */
@@ -677,6 +693,9 @@ struct swm_config {
     uint32_t fg_color;
     uint32_t muted_color;
     uint32_t border_color;
+    bool has_fg_color;
+    bool has_muted_color;
+    bool has_border_color;
     char *theme_path;
 
     /* XKB keyboard layout & repeat rate */
@@ -686,6 +705,7 @@ struct swm_config {
     int repeat_rate;   /* keys/sec, default 35, clamp 1..200 */
     int repeat_delay;  /* ms, default 250, clamp 50..2000 */
 
+    bool output_res_auto; /* True when resolution = auto (DRM preferred mode; nested 1280x720) */
     int output_w;      /* Startup resolution width (default 1280) */
     int output_h;      /* Startup resolution height (default 720) */
     int output_hz;     /* Preferred refresh rate in Hz (default 60; used on DRM/KMS) */
@@ -704,6 +724,8 @@ struct swm_config {
     int edge_bind_count;
     struct swm_window_rule rules[SWM_MAX_RULES];
     int rule_count;
+    struct swm_output_rule output_rules[SWM_MAX_OUTPUT_RULES];
+    int output_rule_count;
     char *autostart[SWM_MAX_AUTOSTART];
     int autostart_count;
     char *path;
@@ -723,6 +745,8 @@ const struct swm_edge_bind *swm_config_match_edge(const struct swm_config *cfg,
                                                   enum swm_edge_zone zone);
 const struct swm_window_rule *swm_config_match_rule(const struct swm_config *cfg,
                                                     const char *app_id, const char *title);
+const struct swm_output_rule *swm_config_match_output_rule(const struct swm_config *cfg,
+                                                           const char *name);
 
 /* ---------- Seat & Input ---------- */
 
@@ -786,6 +810,13 @@ struct swm_output_head {
     int current_mode_idx;
 };
 
+struct swm_extra_output_global {
+    struct swm_server *server;
+    struct wl_global *global;
+    char name[32];
+    bool active;
+};
+
 struct swm_server {
     struct wl_display *display;
     struct wl_event_loop *loop;
@@ -832,6 +863,7 @@ struct swm_server {
 
     /* Multi-output head table (wlr-output-management-unstable-v1 + DRM multi-CRTC) */
     struct swm_output_head output_heads[SWM_MAX_OUTPUT_HEADS];
+    struct swm_extra_output_global extra_output_globals[SWM_MAX_OUTPUT_HEADS];
     int output_head_count;
     int active_output_idx;
     struct wl_list output_managers;
@@ -839,8 +871,13 @@ struct swm_server {
 
     /* Session lock state (ext-session-lock-v1) */
     bool session_lock_active;
+    bool lock_kb_left;
+    bool lock_kb_entered;
     struct wl_resource *session_lock_res;
     struct swm_lock_surface *lock_surface;
+
+    /* Direct scanout bypass tracking (for screencopy freshness) */
+    bool direct_scanout_active;
 
     /* Active objects */
     struct wl_list surfaces;
@@ -1008,6 +1045,10 @@ void swm_surface_send_frame_done(struct swm_surface *surf, uint32_t time_ms);
 void swm_surface_send_output_enter(struct swm_surface *surf);
 void swm_output_broadcast_scale(struct swm_server *s);
 void swm_output_broadcast_mode(struct swm_server *s);
+void swm_outputs_sync_globals(struct swm_server *s);
+const char *swm_output_resource_name(struct wl_resource *output_res);
+bool swm_output_resource_is_primary(struct wl_resource *output_res);
+int swm_output_resource_head_idx(const struct swm_server *s, struct wl_resource *output_res);
 
 /* cursor.c */
 void swm_cursor_init(struct swm_server *s);
@@ -1067,6 +1108,7 @@ void swm_idle_sync_inhibitors(struct swm_server *s);
 int swm_idle_inhibited_rearm_ms(uint32_t timeout_ms);
 bool swm_idle_is_inhibited(const struct swm_server *s);
 void swm_lock_surface_commit(struct swm_lock_surface *ls);
+void swm_lock_surface_reconfigure(struct swm_server *s);
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls);
 struct swm_surface *swm_lock_active_surface(const struct swm_server *s);
 bool swm_lock_surface_mapped(const struct swm_server *s);
@@ -1105,6 +1147,7 @@ bool swm_text_input_has_active_im(const struct swm_server *s);
 bool swm_text_input_is_enabled(const struct swm_server *s);
 bool swm_text_input_send_key(struct swm_server *s, uint32_t time_ms, uint32_t key, uint32_t state);
 bool swm_text_input_send_modifiers(struct swm_server *s);
+void swm_text_input_broadcast_keymap(struct swm_server *s);
 bool swm_im_popup_get_rect(const struct swm_im_popup *ip,
                            double *out_x, double *out_y,
                            struct swm_surface **out_surf);
@@ -1276,7 +1319,8 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
 int swm_vk_add_drm_target(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, uint32_t fb_count);
 void swm_vk_remove_drm_target(struct swm_vk *vk, int target_id);
 bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int target_id,
-                              uint32_t fb_idx, int ws_index, double out_scale);
+                              uint32_t fb_idx, int ws_index, double out_scale,
+                              const char *output_name);
 bool swm_vk_get_extent(const struct swm_vk *vk, uint32_t *out_w, uint32_t *out_h);
 bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h,

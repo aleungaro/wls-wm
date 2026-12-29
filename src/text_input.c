@@ -300,6 +300,8 @@ static void ti_set_cursor_rectangle(struct wl_client *c, struct wl_resource *r,
     ti->pending.has_cursor_rect = true;
 }
 
+static void im_popup_notify_rect(struct swm_server *s, struct swm_im_popup *ip);
+
 static void ti_commit(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct swm_text_input *ti = wl_resource_get_user_data(r);
@@ -325,6 +327,17 @@ static void ti_commit(struct wl_client *c, struct wl_resource *r) {
         s->active_text_input = ti;
         if (s->active_im) {
             im_send_state_from_ti(s->active_im, ti, switched);
+        }
+        if (ti->current.has_cursor_rect) {
+            bool any_mapped = false;
+            struct swm_im_popup *ip;
+            wl_list_for_each(ip, &s->im_popups, link) {
+                im_popup_notify_rect(s, ip);
+                if (ip->mapped) any_mapped = true;
+            }
+            if (any_mapped) {
+                swm_schedule_redraw(s);
+            }
         }
     } else if (s->active_text_input == ti) {
         s->active_text_input = NULL;
@@ -659,6 +672,18 @@ bool swm_text_input_send_modifiers(struct swm_server *s) {
                                                      s->mods_depressed, s->mods_latched,
                                                      s->mods_locked, s->mods_group);
     return true;
+}
+
+void swm_text_input_broadcast_keymap(struct swm_server *s) {
+    if (!s || !s->active_im || !s->active_im->kbd_grab_res) return;
+    struct wl_resource *kr = s->active_im->kbd_grab_res;
+    if (s->xkb_keymap_fd >= 0) {
+        zwp_input_method_keyboard_grab_v2_send_keymap(kr, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                                      s->xkb_keymap_fd, s->xkb_keymap_size);
+    }
+    int rate = s->config.repeat_rate > 0 ? s->config.repeat_rate : 35;
+    int delay = s->config.repeat_delay > 0 ? s->config.repeat_delay : 250;
+    zwp_input_method_keyboard_grab_v2_send_repeat_info(kr, rate, delay);
 }
 
 static void im_destroy(struct wl_client *c, struct wl_resource *r) {

@@ -67,6 +67,7 @@ struct swm_vk_texture {
     bool is_dmabuf;
     bool initialized;
     bool needs_initial_layout;
+    uint64_t last_barrier_frame_seq;
     uint32_t retire_fence_mask;
     struct swm_vk_texture *retire_next;
 };
@@ -159,6 +160,7 @@ struct swm_vk {
     struct swm_vk_shm_upload pending_uploads[MAX_PENDING_UPLOADS];
     uint32_t pending_upload_count;
     bool frame_fence_waited;
+    uint64_t barrier_frame_seq;
 
     bool need_recreate;
     uint32_t target_w;
@@ -227,6 +229,7 @@ static uint32_t find_mem_type(VkPhysicalDevice pd, uint32_t type_bits, VkMemoryP
 }
 
 static VkCommandBuffer begin_oneshot_cmd(struct swm_vk *vk) {
+    if (!vk || !vk->device || !vk->cmd_pool || vk->device_lost) return VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = vk->cmd_pool,
@@ -234,32 +237,51 @@ static VkCommandBuffer begin_oneshot_cmd(struct swm_vk *vk) {
         .commandBufferCount = 1,
     };
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vkAllocateCommandBuffers(vk->device, &ai, &cmd);
+    VkResult ar = vkAllocateCommandBuffers(vk->device, &ai, &cmd);
+    if (ar != VK_SUCCESS || cmd == VK_NULL_HANDLE) {
+        vk_handle_error(vk, ar, "vkAllocateCommandBuffers(oneshot)");
+        return VK_NULL_HANDLE;
+    }
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkBeginCommandBuffer(cmd, &bi);
+    VkResult br = vkBeginCommandBuffer(cmd, &bi);
+    if (br != VK_SUCCESS) {
+        vk_handle_error(vk, br, "vkBeginCommandBuffer(oneshot)");
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        return VK_NULL_HANDLE;
+    }
     return cmd;
 }
 
-static void end_oneshot_cmd(struct swm_vk *vk, VkCommandBuffer cmd) {
-    vkEndCommandBuffer(cmd);
-    VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &cmd,
-    };
-    VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, VK_NULL_HANDLE);
-    if (sub != VK_SUCCESS) {
-        vk_handle_error(vk, sub, "vkQueueSubmit(oneshot)");
+static bool end_oneshot_cmd(struct swm_vk *vk, VkCommandBuffer cmd) {
+    if (!vk || !vk->device || cmd == VK_NULL_HANDLE) return false;
+    bool ok = true;
+    VkResult er = vkEndCommandBuffer(cmd);
+    if (er != VK_SUCCESS) {
+        vk_handle_error(vk, er, "vkEndCommandBuffer(oneshot)");
+        ok = false;
     } else {
-        VkResult wi = vkQueueWaitIdle(vk->gfx_queue);
-        if (wi != VK_SUCCESS) {
-            vk_handle_error(vk, wi, "vkQueueWaitIdle(oneshot)");
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmd,
+        };
+        VkResult sub = vkQueueSubmit(vk->gfx_queue, 1, &si, VK_NULL_HANDLE);
+        if (sub != VK_SUCCESS) {
+            vk_handle_error(vk, sub, "vkQueueSubmit(oneshot)");
+            ok = false;
+        } else {
+            VkResult wi = vkQueueWaitIdle(vk->gfx_queue);
+            if (wi != VK_SUCCESS) {
+                vk_handle_error(vk, wi, "vkQueueWaitIdle(oneshot)");
+                ok = false;
+            }
         }
     }
     vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+    return ok;
 }
 
 static void transition_image(VkCommandBuffer cmd, VkImage img,
@@ -369,11 +391,12 @@ static void record_pending_shm_uploads(VkCommandBuffer cmd, struct swm_vk *vk, u
     vk->staging_used[fi] = 0;
 }
 
-static void flush_pending_uploads_sync(struct swm_vk *vk, uint32_t fi) {
-    if (vk->pending_upload_count == 0) return;
+static bool flush_pending_uploads_sync(struct swm_vk *vk, uint32_t fi) {
+    if (vk->pending_upload_count == 0) return true;
     VkCommandBuffer cmd = begin_oneshot_cmd(vk);
+    if (cmd == VK_NULL_HANDLE) return false;
     record_pending_shm_uploads(cmd, vk, fi);
-    end_oneshot_cmd(vk, cmd);
+    return end_oneshot_cmd(vk, cmd);
 }
 
 static VkDescriptorSet alloc_tex_descriptor(struct swm_vk *vk, VkImageView view) {
@@ -510,15 +533,19 @@ static void drain_deferred_releases(struct swm_vk *vk, uint32_t slot) {
 
 bool swm_vk_defer_buffer_release_ex(struct swm_vk *vk, struct wl_resource *buf_res,
                                     struct swm_syncobj_release *syncobj_rel) {
-    if (!vk || !buf_res || !vk->device || !vk->has_rendered_frame) return false;
+    if (!vk || (!buf_res && !syncobj_rel) || !vk->device || !vk->has_rendered_frame) return false;
     struct swm_vk_buf_release *entry = calloc(1, sizeof(*entry));
     if (!entry) return false;
     /* Bind release to the most recently submitted frame that could still sample buf_res */
     uint32_t slot = vk->last_rendered_frame_idx % MAX_FRAMES_IN_FLIGHT;
     entry->buf_res = buf_res;
     entry->syncobj_rel = syncobj_rel;
-    entry->destroy_listener.notify = on_deferred_buf_destroy;
-    wl_resource_add_destroy_listener(buf_res, &entry->destroy_listener);
+    if (buf_res) {
+        entry->destroy_listener.notify = on_deferred_buf_destroy;
+        wl_resource_add_destroy_listener(buf_res, &entry->destroy_listener);
+    } else {
+        wl_list_init(&entry->destroy_listener.link);
+    }
     entry->head_ptr = &vk->release_ring[slot];
     entry->next = vk->release_ring[slot];
     vk->release_ring[slot] = entry;
@@ -1114,7 +1141,7 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
         return false;
     }
     uint64_t full_row_bytes64 = (uint64_t)width * 4ULL;
-    if ((uint64_t)stride < full_row_bytes64) {
+    if ((uint64_t)stride < full_row_bytes64 || (stride & 3u) != 0u) {
         return false;
     }
 
@@ -1160,7 +1187,7 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
     }
 
     /* Wait on 2-frame-old fence for this slot once per frame (zero stall on active GPU frame) */
-    prepare_frame_slot(vk);
+    if (!prepare_frame_slot(vk)) return false;
     uint32_t fi = vk->frame_idx;
 
     uint64_t copy_row_bytes64 = (uint64_t)uw * 4ULL;
@@ -1188,15 +1215,17 @@ bool swm_vk_upload_shm(struct swm_vk *vk, struct swm_surface *surf,
         VkDeviceSize aligned = (staging_used_before + 15ULL) & ~15ULL;
         if (vk->pending_upload_count >= MAX_PENDING_UPLOADS ||
             !vk->staging_ptr[fi] || aligned + total_bytes > vk->staging_cap[fi]) {
-            VkDeviceSize needed = aligned + total_bytes;
-            VkDeviceSize doubled = vk->staging_cap[fi] * 2ULL;
-            VkDeviceSize grow_cap = needed > doubled ? needed : doubled;
             if (vk->pending_upload_count > 0) {
                 /* Rare overflow (>staging_cap or >64 distinct SHM uploads in one frame) */
-                flush_pending_uploads_sync(vk, fi);
+                if (!flush_pending_uploads_sync(vk, fi)) return false;
                 aligned = 0;
             }
-            if (!ensure_staging_slot(vk, fi, grow_cap)) return false;
+            VkDeviceSize needed = aligned + total_bytes;
+            if (!vk->staging_ptr[fi] || needed > vk->staging_cap[fi]) {
+                VkDeviceSize doubled = vk->staging_cap[fi] * 2ULL;
+                VkDeviceSize grow_cap = needed > doubled ? needed : doubled;
+                if (!ensure_staging_slot(vk, fi, grow_cap)) return false;
+            }
         }
         dst_offset = aligned;
         vk->staging_used[fi] = dst_offset + total_bytes;
@@ -1453,7 +1482,7 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
     };
 
     if (vkCreateImage(vk->device, &ici, NULL, &tex->image) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] dmabuf vkCreateImage failed (fmt=0x%x mod=0x%llx)\n",
+        swm_log(SWM_LOG_WARN, "vk", "dmabuf vkCreateImage failed (fmt=0x%x mod=0x%llx)",
                 dma->format, (unsigned long long)dma->modifier);
         close(dup_fd);
         free(tex);
@@ -1512,7 +1541,7 @@ bool swm_vk_import_dmabuf(struct swm_vk *vk, struct swm_surface *surf,
     };
 
     if (vkAllocateMemory(vk->device, &mai, NULL, &tex->memory) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] dmabuf vkAllocateMemory failed (fmt=0x%x mod=0x%llx)\n",
+        swm_log(SWM_LOG_WARN, "vk", "dmabuf vkAllocateMemory failed (fmt=0x%x mod=0x%llx)",
                 dma->format, (unsigned long long)dma->modifier);
         close(dup_fd);
         destroy_texture_now(vk, tex);
@@ -1589,7 +1618,8 @@ static void pick_physical_device(struct swm_vk *vk, bool is_drm, int drm_fd) {
         }
     }
 
-    bool prefer_dgpu = getenv("SWM_VK_PREFER_DGPU") != NULL;
+    bool prefer_dgpu = getenv("WLS_WM_VK_PREFER_DGPU") != NULL ||
+                       getenv("SWM_VK_PREFER_DGPU") != NULL;
     int best_score = -1;
     vk->gfx_family = UINT32_MAX;
 
@@ -1707,7 +1737,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .ppEnabledExtensionNames = inst_exts,
     };
     if (vkCreateInstance(&ici, NULL, &vk->instance) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] vkCreateInstance failed\n");
+        swm_log(SWM_LOG_ERROR, "vk", "vkCreateInstance failed");
         free(vk);
         return NULL;
     }
@@ -1718,7 +1748,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .surface = wl_surface,
     };
     if (vkCreateWaylandSurfaceKHR(vk->instance, &wsci, NULL, &vk->surface) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] vkCreateWaylandSurfaceKHR failed\n");
+        swm_log(SWM_LOG_ERROR, "vk", "vkCreateWaylandSurfaceKHR failed");
         swm_vk_destroy(vk);
         return NULL;
     }
@@ -1726,14 +1756,14 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
     pick_physical_device(vk, false, -1);
 
     if (!vk->phys_dev) {
-        fprintf(stderr, "[vk] no suitable graphics+present queue found\n");
+        swm_log(SWM_LOG_ERROR, "vk", "no suitable graphics+present queue found");
         swm_vk_destroy(vk);
         return NULL;
     }
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(vk->phys_dev, &props);
-    fprintf(stderr, "[vk] using GPU: %s\n", props.deviceName);
+    swm_log(SWM_LOG_INFO, "vk", "using GPU: %s", props.deviceName);
 
     const char *dev_exts[8];
     uint32_t dev_ext_cnt = 0;
@@ -1769,7 +1799,7 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .ppEnabledExtensionNames = dev_exts,
     };
     if (vkCreateDevice(vk->phys_dev, &dci, NULL, &vk->device) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] vkCreateDevice failed\n");
+        swm_log(SWM_LOG_ERROR, "vk", "vkCreateDevice failed");
         swm_vk_destroy(vk);
         return NULL;
     }
@@ -1784,7 +1814,11 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = vk->gfx_family,
     };
-    vkCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool);
+    if (vkCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk", "vkCreateCommandPool failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     VkSamplerCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1794,7 +1828,11 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
-    vkCreateSampler(vk->device, &smci, NULL, &vk->sampler);
+    if (vkCreateSampler(vk->device, &smci, NULL, &vk->sampler) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk", "vkCreateSampler failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     if (!create_swapchain(vk, width, height) || !create_pipeline(vk)) {
         swm_vk_destroy(vk);
@@ -1807,7 +1845,11 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = MAX_FRAMES_IN_FLIGHT,
     };
-    vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs);
+    if (vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk", "vkAllocateCommandBuffers failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     VkFenceCreateInfo fci = {
@@ -1815,9 +1857,13 @@ struct swm_vk *swm_vk_create_wayland(void *wl_display, void *wl_surface,
         .flags = VK_FENCE_CREATE_SIGNALED_BIT,
     };
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        vkCreateSemaphore(vk->device, &sci, NULL, &vk->img_avail[i]);
-        vkCreateSemaphore(vk->device, &sci, NULL, &vk->render_done[i]);
-        vkCreateFence(vk->device, &fci, NULL, &vk->in_flight[i]);
+        if (vkCreateSemaphore(vk->device, &sci, NULL, &vk->img_avail[i]) != VK_SUCCESS ||
+            vkCreateSemaphore(vk->device, &sci, NULL, &vk->render_done[i]) != VK_SUCCESS ||
+            vkCreateFence(vk->device, &fci, NULL, &vk->in_flight[i]) != VK_SUCCESS) {
+            swm_log(SWM_LOG_ERROR, "vk", "sync primitive creation failed");
+            swm_vk_destroy(vk);
+            return NULL;
+        }
     }
 
     /* Create 1x1 white fallback texture for SDF-only draws */
@@ -1871,8 +1917,8 @@ static bool import_drm_scanout_fbs(struct swm_vk *vk, const struct swm_drm_fb_de
             .pPlaneLayouts = &plane_layout,
         };
         if (!swm_drm_scanout_modifier_supported(fbs[i].modifier, vk->has_drm_mod_ext)) {
-            fprintf(stderr, "[vk-drm] non-linear scanout modifier 0x%llx requires "
-                            "VK_EXT_image_drm_format_modifier\n",
+            swm_log(SWM_LOG_ERROR, "vk-drm",
+                    "non-linear scanout modifier 0x%llx requires VK_EXT_image_drm_format_modifier",
                     (unsigned long long)fbs[i].modifier);
             close(dup_fd);
             destroy_swapchain(vk);
@@ -1894,7 +1940,7 @@ static bool import_drm_scanout_fbs(struct swm_vk *vk, const struct swm_drm_fb_de
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
         if (vkCreateImage(vk->device, &img_ci, NULL, &vk->swap_images[i]) != VK_SUCCESS) {
-            fprintf(stderr, "[vk-drm] failed to create scanout VkImage[%u]\n", i);
+            swm_log(SWM_LOG_ERROR, "vk-drm", "failed to create scanout VkImage[%u]", i);
             close(dup_fd);
             destroy_swapchain(vk);
             return false;
@@ -1933,7 +1979,7 @@ static bool import_drm_scanout_fbs(struct swm_vk *vk, const struct swm_drm_fb_de
             .memoryTypeIndex = mtype,
         };
         if (vkAllocateMemory(vk->device, &mai, NULL, &vk->drm_fb_mems[i]) != VK_SUCCESS) {
-            fprintf(stderr, "[vk-drm] failed to import GBM scanout BO[%u]\n", i);
+            swm_log(SWM_LOG_ERROR, "vk-drm", "failed to import GBM scanout BO[%u]", i);
             close(dup_fd);
             destroy_swapchain(vk);
             return false;
@@ -2010,7 +2056,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         .ppEnabledExtensionNames = NULL,
     };
     if (vkCreateInstance(&ici, NULL, &vk->instance) != VK_SUCCESS) {
-        fprintf(stderr, "[vk-drm] vkCreateInstance failed\n");
+        swm_log(SWM_LOG_ERROR, "vk-drm", "vkCreateInstance failed");
         free(vk);
         return NULL;
     }
@@ -2018,14 +2064,14 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
     pick_physical_device(vk, true, drm_fd);
 
     if (!vk->phys_dev) {
-        fprintf(stderr, "[vk-drm] no Vulkan GPU with DMA-BUF external memory found\n");
+        swm_log(SWM_LOG_ERROR, "vk-drm", "no Vulkan GPU with DMA-BUF external memory found");
         swm_vk_destroy(vk);
         return NULL;
     }
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(vk->phys_dev, &props);
-    fprintf(stderr, "[vk-drm] using headless GPU: %s\n", props.deviceName);
+    swm_log(SWM_LOG_INFO, "vk-drm", "using headless GPU: %s", props.deviceName);
 
     const char *dev_exts[8];
     uint32_t dev_ext_cnt = 0;
@@ -2062,7 +2108,7 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         .ppEnabledExtensionNames = dev_exts,
     };
     if (vkCreateDevice(vk->phys_dev, &dci, NULL, &vk->device) != VK_SUCCESS) {
-        fprintf(stderr, "[vk-drm] vkCreateDevice failed\n");
+        swm_log(SWM_LOG_ERROR, "vk-drm", "vkCreateDevice failed");
         swm_vk_destroy(vk);
         return NULL;
     }
@@ -2079,7 +2125,11 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = vk->gfx_family,
     };
-    vkCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool);
+    if (vkCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk-drm", "vkCreateCommandPool failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     VkSamplerCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -2089,7 +2139,11 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
-    vkCreateSampler(vk->device, &smci, NULL, &vk->sampler);
+    if (vkCreateSampler(vk->device, &smci, NULL, &vk->sampler) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk-drm", "vkCreateSampler failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     if (!create_render_pass(vk, VK_IMAGE_LAYOUT_GENERAL) || !create_pipeline(vk)) {
         swm_vk_destroy(vk);
@@ -2107,7 +2161,11 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = MAX_FRAMES_IN_FLIGHT,
     };
-    vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs);
+    if (vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs) != VK_SUCCESS) {
+        swm_log(SWM_LOG_ERROR, "vk-drm", "vkAllocateCommandBuffers failed");
+        swm_vk_destroy(vk);
+        return NULL;
+    }
 
     VkExportSemaphoreCreateInfo esci = {
         .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
@@ -2135,7 +2193,11 @@ struct swm_vk *swm_vk_create_drm(int drm_fd, const struct swm_drm_fb_desc *fbs, 
             (esp.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
     }
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        vkCreateFence(vk->device, &fci, NULL, &vk->in_flight[i]);
+        if (vkCreateFence(vk->device, &fci, NULL, &vk->in_flight[i]) != VK_SUCCESS) {
+            swm_log(SWM_LOG_ERROR, "vk-drm", "vkCreateFence failed");
+            swm_vk_destroy(vk);
+            return NULL;
+        }
         if (sync_fd_exportable) {
             if (vkCreateSemaphore(vk->device, &ssci, NULL, &vk->drm_sync_sem[i]) != VK_SUCCESS) {
                 vk->drm_sync_sem[i] = VK_NULL_HANDLE;
@@ -2359,12 +2421,19 @@ static void draw_surface_tree(VkCommandBuffer cmd, struct swm_vk *vk,
 
 static void draw_layer_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
                                 struct swm_server *s, uint32_t min_layer, uint32_t max_layer,
-                                float vw, float vh, float scale) {
+                                float vw, float vh, float scale,
+                                const char *target_output_name) {
+    bool want_secondary = (target_output_name && target_output_name[0] != '\0');
     for (uint32_t layer = min_layer; layer <= max_layer; layer++) {
         struct swm_layer_surface *ls;
         wl_list_for_each(ls, &s->layer_surfaces, link) {
             if (!ls->mapped || ls->layer != layer || !ls->surface) {
                 continue;
+            }
+            if (want_secondary) {
+                if (strcmp(ls->output_name, target_output_name) != 0) continue;
+            } else {
+                if (ls->output_name[0] != '\0') continue;
             }
             draw_surface_tree(cmd, vk, ls->surface, false, 0, 0, 0, 0,
                               (float)(ls->x * scale), (float)(ls->y * scale),
@@ -2483,6 +2552,7 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
             swm_schedule_redraw(s);
         }
     }
+    uint64_t barrier_seq = ++vk->barrier_frame_seq;
     if (vk->has_foreign_queue_ext) {
         VkImageMemoryBarrier img_bars[64];
         uint32_t cnt = 0;
@@ -2495,6 +2565,8 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
         wl_list_for_each(surf, &s->surfaces, link) {
             if (!surf->vk_tex || !surf->vk_tex->is_dmabuf) continue;
             if (!surface_needs_dmabuf_barrier(s, surf)) continue;
+            if (surf->vk_tex->last_barrier_frame_seq == barrier_seq) continue;
+            surf->vk_tex->last_barrier_frame_seq = barrier_seq;
 
             VkImageLayout old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (acquire && surf->vk_tex->needs_initial_layout) {
@@ -2530,6 +2602,8 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
         wl_list_for_each(surf, &s->surfaces, link) {
             if (!surf->vk_tex || !surf->vk_tex->is_dmabuf) continue;
             if (!surface_needs_dmabuf_barrier(s, surf)) continue;
+            if (surf->vk_tex->last_barrier_frame_seq == barrier_seq) continue;
+            surf->vk_tex->last_barrier_frame_seq = barrier_seq;
             any_dmabuf = true;
             if (surf->vk_tex->needs_initial_layout) {
                 init_bars[init_cnt++] = (VkImageMemoryBarrier){
@@ -2571,7 +2645,8 @@ static void barrier_dmabuf_surfaces(VkCommandBuffer cmd, struct swm_vk *vk,
 }
 
 static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
-                              struct swm_server *s, VkFramebuffer fb) {
+                              struct swm_server *s, VkFramebuffer fb,
+                              const char *target_output_name) {
     /* Configurable canvas background color (default #14171E) */
     uint32_t bg = s->config.background_color;
     VkClearValue clear = { .color = { {
@@ -2624,7 +2699,7 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     double half_lh = l->viewport_h * 0.5;
     struct swm_view *focused_view = swm_layout_focused_view(l);
     struct swm_view *fs_view = (!l->overview_active && zoom > 0.98f)
-        ? swm_layout_fullscreen_view(l) : NULL;
+        ? swm_layout_fullscreen_view_for_ws(l, l->active_ws) : NULL;
 
     if (fs_view && fs_view->mapped && fs_view->surface) {
         /* Dedicated fullscreen fast path: full output, zero gaps, zero wasted draws */
@@ -2637,7 +2712,7 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     }
 
     /* 0. wlr-layer-shell BACKGROUND (0) and BOTTOM (1) shelves/wallpapers */
-    draw_layer_surfaces(cmd, vk, s, 0, 1, vw, vh, scale);
+    draw_layer_surfaces(cmd, vk, s, 0, 1, vw, vh, scale, target_output_name);
 
     /* 1. Draw visible workspaces & columns on the 2D canvas (single pass, zero FBOs) */
     struct swm_workspace *ws;
@@ -2780,11 +2855,11 @@ static void record_scene_pass(VkCommandBuffer cmd, struct swm_vk *vk,
     }
 
     /* 1c. wlr-layer-shell TOP (2) shelves, then XDG popups, then OVERLAY (3) launchers */
-    draw_layer_surfaces(cmd, vk, s, 2, 2, vw, vh, scale);
+    draw_layer_surfaces(cmd, vk, s, 2, 2, vw, vh, scale, target_output_name);
     if (!l->overview_active && zoom > 0.90f) {
         draw_popups(cmd, vk, s, vw, vh, scale);
     }
-    draw_layer_surfaces(cmd, vk, s, 3, 3, vw, vh, scale);
+    draw_layer_surfaces(cmd, vk, s, 3, 3, vw, vh, scale, target_output_name);
 
     /* 2. Ephemeral 2D spatial minimap (horizontal column pills + vertical workspace pills) */
     if (l->minimap_alpha > 0.01 && vk->dummy_tex) {
@@ -2895,7 +2970,7 @@ draw_overlay:
             .rect = { ox - bw, oy - bw, ow + 2.0f * bw, oh + 2.0f * bw },
             .viewport = { vw, vh },
             .radius_bw = { r + bw, bw },
-            .color = { 0.498f, 0.784f, 1.0f, 0.85f },
+            .color = { fr_r, fr_g, fr_b, 0.85f },
             .mode = 1,
         };
         draw_quad(cmd, vk, vk->dummy_tex->desc_set, &border);
@@ -2945,6 +3020,7 @@ static void sync_viewport_before_pass(struct swm_vk *vk, struct swm_server *s) {
         fabs(s->layout.viewport_h - expected_lh) > 1.0) {
         swm_layout_resize_viewport(&s->layout, expected_lw, expected_lh, sc);
         swm_layer_arrange(s);
+        swm_lock_surface_reconfigure(s);
         swm_configure_all_views(s);
         swm_xdg_output_notify_all(s);
     }
@@ -2992,7 +3068,7 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
 
     record_pending_shm_uploads(cmd, vk, fi);
     barrier_dmabuf_surfaces(cmd, vk, s, true);
-    record_scene_pass(cmd, vk, s, vk->framebuffers[img_idx]);
+    record_scene_pass(cmd, vk, s, vk->framebuffers[img_idx], NULL);
     barrier_dmabuf_surfaces(cmd, vk, s, false);
 
     vkEndCommandBuffer(cmd);
@@ -3012,6 +3088,7 @@ bool swm_vk_render_frame(struct swm_vk *vk, struct swm_server *s) {
     if (sub != VK_SUCCESS) {
         vk_handle_error(vk, sub, "vkQueueSubmit");
         if (!vk->device_lost) {
+            vk->need_recreate = true;
             VkFenceCreateInfo fci = {
                 .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
                 .flags = VK_FENCE_CREATE_SIGNALED_BIT,
@@ -3083,6 +3160,39 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cmd, &bi);
 
+    struct swm_workspace *saved_primary_ws = s->layout.active_ws;
+    double saved_primary_cam_y = s->layout.cam_y.pos;
+    bool overridden_primary_ws = false;
+    if (s->output_head_count > 1) {
+        const char *prim_name = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+            ? s->backend->ops->get_output_name(s->backend) : NULL;
+        int prim_idx = 0;
+        if (prim_name && prim_name[0] != '\0') {
+            for (int i = 0; i < s->output_head_count; i++) {
+                if (strcmp(s->output_heads[i].name, prim_name) == 0) {
+                    prim_idx = i;
+                    break;
+                }
+            }
+        }
+        if (s->output_heads[prim_idx].enabled &&
+            (!s->layout.active_ws ||
+             s->output_heads[prim_idx].active_workspace != s->layout.active_ws->index)) {
+            int want_ws = s->output_heads[prim_idx].active_workspace;
+            struct swm_workspace *target_ws = NULL;
+            struct swm_workspace *ws;
+            wl_list_for_each(ws, &s->layout.workspaces, link) {
+                if (ws->index == want_ws) {
+                    target_ws = ws;
+                    break;
+                }
+            }
+            s->layout.active_ws = target_ws;
+            s->layout.cam_y.pos = (double)want_ws * s->layout.viewport_h;
+            overridden_primary_ws = true;
+        }
+    }
+
     record_pending_shm_uploads(cmd, vk, fi);
     barrier_dmabuf_surfaces(cmd, vk, s, true);
     if (vk->has_foreign_queue_ext && fb_idx < 4 && vk->swap_img_initialized[fb_idx]) {
@@ -3103,8 +3213,13 @@ bool swm_vk_render_drm_frame_ex(struct swm_vk *vk, struct swm_server *s, uint32_
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              0, 0, NULL, 0, NULL, 1, &scanout_acq);
     }
-    record_scene_pass(cmd, vk, s, vk->framebuffers[fb_idx]);
+    record_scene_pass(cmd, vk, s, vk->framebuffers[fb_idx], NULL);
     barrier_dmabuf_surfaces(cmd, vk, s, false);
+
+    if (overridden_primary_ws) {
+        s->layout.active_ws = saved_primary_ws;
+        s->layout.cam_y.pos = saved_primary_cam_y;
+    }
 
     /* Release scanout BO to KMS display engine */
     VkImageMemoryBarrier scanout_rel = {
@@ -3395,13 +3510,19 @@ int swm_vk_add_drm_target(struct swm_vk *vk, const struct swm_drm_fb_desc *fbs, 
 }
 
 bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int target_id,
-                              uint32_t fb_idx, int ws_index, double out_scale) {
+                              uint32_t fb_idx, int ws_index, double out_scale,
+                              const char *output_name) {
     if (!vk || !s || !vk->device || !vk->is_drm || vk->device_lost ||
         target_id < 0 || target_id >= SWM_VK_MAX_EXTRA_TARGETS) {
         return false;
     }
     struct swm_vk_drm_target *t = &vk->extra_targets[target_id];
     if (!t->active || fb_idx >= t->fb_count) return false;
+
+    if (vk->pending_upload_count > 0) {
+        if (!prepare_frame_slot(vk)) return false;
+        if (!flush_pending_uploads_sync(vk, vk->frame_idx)) return false;
+    }
 
     uint32_t tfi = t->frame_idx;
     VkResult wr = vkWaitForFences(vk->device, 1, &t->in_flight[tfi], VK_TRUE, SWM_VK_WAIT_TIMEOUT_NS);
@@ -3435,10 +3556,8 @@ bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int targe
             break;
         }
     }
-    if (target_ws) {
-        s->layout.active_ws = target_ws;
-        s->layout.cam_y.pos = (double)target_ws->index * s->layout.viewport_h;
-    }
+    s->layout.active_ws = target_ws;
+    s->layout.cam_y.pos = (double)ws_index * s->layout.viewport_h;
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cmd, &bi);
@@ -3461,7 +3580,7 @@ bool swm_vk_render_drm_target(struct swm_vk *vk, struct swm_server *s, int targe
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              0, 0, NULL, 0, NULL, 1, &scanout_acq);
     }
-    record_scene_pass(cmd, vk, s, t->framebuffers[fb_idx]);
+    record_scene_pass(cmd, vk, s, t->framebuffers[fb_idx], output_name);
     barrier_dmabuf_surfaces(cmd, vk, s, false);
 
     VkImageMemoryBarrier scanout_rel = {
@@ -3616,7 +3735,7 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
         w > vk->swap_extent.width - x || h > vk->swap_extent.height - y) {
         return false;
     }
-    if ((uint64_t)dst_stride < (uint64_t)w * 4ULL) return false;
+    if ((uint64_t)dst_stride < (uint64_t)w * 4ULL || (dst_stride & 3u) != 0u) return false;
 
     VkDeviceSize byte_size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
     if (!ensure_readback_buf(vk, byte_size)) return false;
@@ -3637,6 +3756,7 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
     bool foreign_xfer = vk->is_drm && vk->has_foreign_queue_ext;
 
     VkCommandBuffer cmd = begin_oneshot_cmd(vk);
+    if (cmd == VK_NULL_HANDLE) return false;
     VkImageMemoryBarrier pre_bar = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3679,7 +3799,7 @@ bool swm_vk_readback_region(struct swm_vk *vk, uint32_t x, uint32_t y,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, NULL, 0, NULL, 1, &post_bar);
-    end_oneshot_cmd(vk, cmd);
+    if (!end_oneshot_cmd(vk, cmd)) return false;
 
     if (!vk->readback_coherent) {
         VkMappedMemoryRange range = {

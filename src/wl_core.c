@@ -575,7 +575,7 @@ static void surface_upload_shm_now(struct swm_server *s, struct swm_surface *sur
 
     bool valid_fmt = (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888);
     bool valid_dim = (w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM &&
-                      h <= SWM_MAX_BUFFER_DIM && stride > 0 &&
+                      h <= SWM_MAX_BUFFER_DIM && stride > 0 && (stride & 3) == 0 &&
                       (uint64_t)stride >= (uint64_t)w * (uint64_t)4);
 
     if (valid_fmt && valid_dim && data) {
@@ -752,7 +752,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
             surf->current_buf_released = true;
         }
         if (prev_syncobj_rel) {
-            swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+            if (s->vk && swm_vk_defer_buffer_release_ex(s->vk, NULL, prev_syncobj_rel)) {
+                swm_pacing_schedule_release_poll(s, true);
+            } else {
+                swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+            }
             prev_syncobj_rel = NULL;
         }
         detach_current_buffer(surf);
@@ -790,7 +794,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     surf->pending_damaged = false;
 
     if (prev_syncobj_rel) {
-        swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+        if (s->vk && swm_vk_defer_buffer_release_ex(s->vk, NULL, prev_syncobj_rel)) {
+            swm_pacing_schedule_release_poll(s, true);
+        } else {
+            swm_syncobj_release_signal_and_free(prev_syncobj_rel);
+        }
         prev_syncobj_rel = NULL;
     }
 
@@ -810,7 +818,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 uint32_t fmt = wl_shm_buffer_get_format(shm);
                 if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
                     w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
-                    stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL) {
+                    stride > 0 && (stride & 3) == 0 && (uint64_t)stride >= (uint64_t)w * 4ULL) {
                     if (surf->width != w || surf->height != h) {
                         surf->deferred_dmg_full = true;
                     }
@@ -1121,6 +1129,8 @@ static void bind_compositor(struct wl_client *client, void *data,
 struct swm_output_res {
     struct wl_resource *resource;
     struct wl_list link;
+    char output_name[32];
+    bool is_primary;
 };
 
 static void output_resource_destroy(struct wl_resource *res) {
@@ -1139,25 +1149,140 @@ static const struct wl_output_interface output_impl = {
     .release = output_release,
 };
 
+static const char *resolve_primary_output_name(const struct swm_server *s) {
+    if (!s) return "wls-wm-0";
+    const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
+        ? s->backend->ops->get_output_name(s->backend) : NULL;
+    if (oname && oname[0] != '\0') return oname;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (s->output_heads[i].enabled && s->output_heads[i].name[0] != '\0') {
+            return s->output_heads[i].name;
+        }
+    }
+    return "wls-wm-0";
+}
+
+static int find_output_head_by_name(const struct swm_server *s, const char *name) {
+    if (!s || !name || name[0] == '\0') return -1;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (strcmp(s->output_heads[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char *swm_output_resource_name(struct wl_resource *output_res) {
+    if (!output_res || !wl_resource_instance_of(output_res, &wl_output_interface, &output_impl)) {
+        return NULL;
+    }
+    struct swm_output_res *out = wl_resource_get_user_data(output_res);
+    return (out && out->output_name[0] != '\0') ? out->output_name : NULL;
+}
+
+bool swm_output_resource_is_primary(struct wl_resource *output_res) {
+    if (!output_res || !wl_resource_instance_of(output_res, &wl_output_interface, &output_impl)) {
+        return true;
+    }
+    struct swm_output_res *out = wl_resource_get_user_data(output_res);
+    return out ? out->is_primary : true;
+}
+
+int swm_output_resource_head_idx(const struct swm_server *s, struct wl_resource *output_res) {
+    if (!s || s->output_head_count <= 0) return -1;
+    if (output_res && wl_resource_instance_of(output_res, &wl_output_interface, &output_impl)) {
+        struct swm_output_res *out = wl_resource_get_user_data(output_res);
+        if (out && !out->is_primary && out->output_name[0] != '\0') {
+            return find_output_head_by_name(s, out->output_name);
+        }
+    }
+    const char *pname = resolve_primary_output_name(s);
+    int idx = find_output_head_by_name(s, pname);
+    if (idx >= 0) return idx;
+    for (int i = 0; i < s->output_head_count; i++) {
+        if (s->output_heads[i].enabled) return i;
+    }
+    return -1;
+}
+
+static void resolve_output_res_props(const struct swm_server *s, const struct swm_output_res *out,
+                                     int32_t *out_x, int32_t *out_y,
+                                     int32_t *out_pw_mm, int32_t *out_ph_mm,
+                                     int32_t *out_w, int32_t *out_h,
+                                     int32_t *out_hz_mhz, double *out_scale,
+                                     const char **out_name, const char **out_desc) {
+    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
+    int32_t w = (int32_t)llround(s->layout.viewport_w * sc);
+    int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
+    int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
+    int32_t x = 0, y = 0, pw_mm = 340, ph_mm = 190;
+    const char *name = resolve_primary_output_name(s);
+    const char *desc = "wls-wm primary output";
+
+    int hidx = -1;
+    if (out && !out->is_primary && out->output_name[0] != '\0') {
+        name = out->output_name;
+        desc = "wls-wm secondary output";
+        hidx = find_output_head_by_name(s, out->output_name);
+    } else {
+        hidx = find_output_head_by_name(s, name);
+    }
+    if (hidx >= 0 && hidx < s->output_head_count) {
+        const struct swm_output_head *hd = &s->output_heads[hidx];
+        x = hd->x;
+        y = hd->y;
+        if (hd->phys_w_mm > 0) pw_mm = hd->phys_w_mm;
+        if (hd->phys_h_mm > 0) ph_mm = hd->phys_h_mm;
+        if (hd->description[0] != '\0') desc = hd->description;
+        if (!out || !out->is_primary) {
+            if (hd->scale > 0.0) sc = hd->scale;
+            if (hd->current_mode_idx >= 0 && hd->current_mode_idx < hd->mode_count) {
+                w = hd->modes[hd->current_mode_idx].width;
+                h = hd->modes[hd->current_mode_idx].height;
+                if (hd->modes[hd->current_mode_idx].refresh_mhz > 0) {
+                    hz_mhz = hd->modes[hd->current_mode_idx].refresh_mhz;
+                }
+            }
+        }
+    }
+
+    *out_x = x; *out_y = y;
+    *out_pw_mm = pw_mm; *out_ph_mm = ph_mm;
+    *out_w = w; *out_h = h;
+    *out_hz_mhz = hz_mhz;
+    *out_scale = sc;
+    *out_name = name;
+    *out_desc = desc;
+}
+
 void swm_surface_send_output_enter(struct swm_surface *surf) {
     if (!surf || !surf->resource || !surf->server) return;
     struct wl_client *c = wl_resource_get_client(surf->resource);
+    const char *ls_out = (surf->layer_surface && surf->layer_surface->output_name[0] != '\0')
+        ? surf->layer_surface->output_name : NULL;
     struct swm_output_res *out;
     wl_list_for_each(out, &surf->server->outputs, link) {
-        if (wl_resource_get_client(out->resource) == c) {
-            wl_surface_send_enter(surf->resource, out->resource);
-            surf->sent_output_enter = true;
+        if (wl_resource_get_client(out->resource) != c) continue;
+        if (ls_out) {
+            if (out->is_primary || strcmp(out->output_name, ls_out) != 0) continue;
+        } else if (!out->is_primary) {
+            continue;
         }
+        wl_surface_send_enter(surf->resource, out->resource);
+        surf->sent_output_enter = true;
     }
 }
 
 void swm_output_broadcast_scale(struct swm_server *s) {
     if (!s) return;
-    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
-    int32_t int_scale = (int32_t)ceil(sc);
-    if (int_scale < 1) int_scale = 1;
     struct swm_output_res *out;
     wl_list_for_each(out, &s->outputs, link) {
+        int32_t x, y, pw_mm, ph_mm, w, h, hz_mhz;
+        double sc;
+        const char *name, *desc;
+        resolve_output_res_props(s, out, &x, &y, &pw_mm, &ph_mm, &w, &h, &hz_mhz, &sc, &name, &desc);
+        int32_t int_scale = (int32_t)ceil(sc);
+        if (int_scale < 1) int_scale = 1;
         if (wl_resource_get_version(out->resource) >= 2) {
             wl_output_send_scale(out->resource, int_scale);
         }
@@ -1173,18 +1298,25 @@ void swm_output_broadcast_scale(struct swm_server *s) {
 
 void swm_output_broadcast_mode(struct swm_server *s) {
     if (!s) return;
-    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
-    int32_t w = (int32_t)llround(s->layout.viewport_w * sc);
-    int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
-    int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
-    int32_t int_scale = (int32_t)ceil(sc);
-    if (int_scale < 1) int_scale = 1;
     struct swm_output_res *out;
     wl_list_for_each(out, &s->outputs, link) {
+        int32_t x, y, pw_mm, ph_mm, w, h, hz_mhz;
+        double sc;
+        const char *name, *desc;
+        resolve_output_res_props(s, out, &x, &y, &pw_mm, &ph_mm, &w, &h, &hz_mhz, &sc, &name, &desc);
+        int32_t int_scale = (int32_t)ceil(sc);
+        if (int_scale < 1) int_scale = 1;
         int ver = wl_resource_get_version(out->resource);
+        wl_output_send_geometry(out->resource, x, y, pw_mm, ph_mm, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                                "wls-wm", name, WL_OUTPUT_TRANSFORM_NORMAL);
         wl_output_send_mode(out->resource,
                             WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                             w, h, hz_mhz);
+        if (ver >= 4 && out->is_primary && strcmp(out->output_name, name) != 0) {
+            snprintf(out->output_name, sizeof(out->output_name), "%s", name);
+            wl_output_send_name(out->resource, name);
+            wl_output_send_description(out->resource, desc);
+        }
         if (ver >= 2) {
             wl_output_send_scale(out->resource, int_scale);
         }
@@ -1197,8 +1329,9 @@ void swm_output_broadcast_mode(struct swm_server *s) {
     }
 }
 
-static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    struct swm_server *s = data;
+static void bind_output_common(struct wl_client *client, struct swm_server *s,
+                               uint32_t version, uint32_t id,
+                               bool is_primary, const char *forced_name) {
     uint32_t v = version < 4 ? version : 4;
     struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)v, id);
     if (!res) {
@@ -1212,21 +1345,25 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         return;
     }
     out->resource = res;
+    out->is_primary = is_primary;
+    if (forced_name && forced_name[0] != '\0') {
+        snprintf(out->output_name, sizeof(out->output_name), "%s", forced_name);
+    } else {
+        snprintf(out->output_name, sizeof(out->output_name), "%s", resolve_primary_output_name(s));
+    }
     wl_list_insert(&s->outputs, &out->link);
     wl_resource_set_implementation(res, &output_impl, out, output_resource_destroy);
 
-    double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
-    int32_t w = (int32_t)llround(s->layout.viewport_w * sc);
-    int32_t h = (int32_t)llround(s->layout.viewport_h * sc);
-    int32_t hz_mhz = (s->config.output_hz > 0 ? s->config.output_hz : 60) * 1000;
-    wl_output_send_geometry(res, 0, 0, 340, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                            "wls-wm", "output-0", WL_OUTPUT_TRANSFORM_NORMAL);
+    int32_t x, y, pw_mm, ph_mm, w, h, hz_mhz;
+    double sc;
+    const char *name, *desc;
+    resolve_output_res_props(s, out, &x, &y, &pw_mm, &ph_mm, &w, &h, &hz_mhz, &sc, &name, &desc);
+    wl_output_send_geometry(res, x, y, pw_mm, ph_mm, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                            "wls-wm", name, WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, w, h, hz_mhz);
     if (v >= 4) {
-        const char *oname = (s->backend && s->backend->ops && s->backend->ops->get_output_name)
-            ? s->backend->ops->get_output_name(s->backend) : NULL;
-        wl_output_send_name(res, (oname && oname[0] != '\0') ? oname : "wls-wm-0");
-        wl_output_send_description(res, "wls-wm primary output");
+        wl_output_send_name(res, name);
+        wl_output_send_description(res, desc);
     }
     if (v >= 2) {
         int32_t int_scale = (int32_t)ceil(sc);
@@ -1235,13 +1372,81 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_output_send_done(res);
     }
 
-    /* Notify already-mapped surfaces owned by this client that bound wl_output late */
-    struct swm_surface *surf;
-    wl_list_for_each(surf, &s->surfaces, link) {
-        if (surf->has_buffer && surf->resource &&
-            wl_resource_get_client(surf->resource) == client) {
-            wl_surface_send_enter(surf->resource, res);
-            surf->sent_output_enter = true;
+    if (is_primary) {
+        /* Notify already-mapped primary surfaces owned by this client that bound wl_output late */
+        struct swm_surface *surf;
+        wl_list_for_each(surf, &s->surfaces, link) {
+            if (surf->has_buffer && surf->resource &&
+                wl_resource_get_client(surf->resource) == client &&
+                (!surf->layer_surface || surf->layer_surface->output_name[0] == '\0')) {
+                wl_surface_send_enter(surf->resource, res);
+                surf->sent_output_enter = true;
+            }
+        }
+    }
+}
+
+static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct swm_server *s = data;
+    bind_output_common(client, s, version, id, true, NULL);
+}
+
+static void bind_extra_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct swm_extra_output_global *eg = data;
+    if (!eg || !eg->server) return;
+    bind_output_common(client, eg->server, version, id, false, eg->name);
+}
+
+void swm_outputs_sync_globals(struct swm_server *s) {
+    if (!s || !s->display) return;
+    const char *pname = resolve_primary_output_name(s);
+
+    /* Remove globals for heads that are no longer enabled non-primary heads */
+    for (int i = 0; i < SWM_MAX_OUTPUT_HEADS; i++) {
+        struct swm_extra_output_global *eg = &s->extra_output_globals[i];
+        if (!eg->active) continue;
+        bool keep = false;
+        if (strcmp(eg->name, pname) != 0) {
+            for (int h = 0; h < s->output_head_count; h++) {
+                if (s->output_heads[h].enabled && strcmp(s->output_heads[h].name, eg->name) == 0) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if (!keep) {
+            if (eg->global) {
+                wl_global_destroy(eg->global);
+                eg->global = NULL;
+            }
+            eg->active = false;
+            eg->name[0] = '\0';
+        }
+    }
+
+    /* Create wl_output globals for any newly enabled non-primary heads */
+    for (int h = 0; h < s->output_head_count; h++) {
+        const struct swm_output_head *hd = &s->output_heads[h];
+        if (!hd->enabled || hd->name[0] == '\0' || strcmp(hd->name, pname) == 0) continue;
+        bool exists = false;
+        int free_slot = -1;
+        for (int i = 0; i < SWM_MAX_OUTPUT_HEADS; i++) {
+            if (s->extra_output_globals[i].active) {
+                if (strcmp(s->extra_output_globals[i].name, hd->name) == 0) {
+                    exists = true;
+                    break;
+                }
+            } else if (free_slot < 0) {
+                free_slot = i;
+            }
+        }
+        if (!exists && free_slot >= 0) {
+            struct swm_extra_output_global *eg = &s->extra_output_globals[free_slot];
+            eg->server = s;
+            snprintf(eg->name, sizeof(eg->name), "%s", hd->name);
+            eg->global = wl_global_create(s->display, &wl_output_interface, 4,
+                                          eg, bind_extra_output);
+            eg->active = (eg->global != NULL);
         }
     }
 }
@@ -1348,7 +1553,25 @@ static void seat_get_keyboard_impl(struct wl_client *client, struct wl_resource 
     }
 }
 
-static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {}
+static void touch_release(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_touch_interface touch_impl = {
+    .release = touch_release,
+};
+
+static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    /* Create an inert wl_touch resource so clients calling get_touch + release never trigger INVALID_OBJECT */
+    struct wl_resource *tr = wl_resource_create(client, &wl_touch_interface,
+                                                wl_resource_get_version(res), id);
+    if (!tr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(tr, &touch_impl, NULL, NULL);
+}
 static void seat_release(struct wl_client *client, struct wl_resource *res) {
     wl_resource_destroy(res);
 }
@@ -1456,32 +1679,41 @@ static void send_kb_leave_surface(struct swm_server *s, struct wl_resource *surf
 
 void swm_seat_leave_lock_surface(struct swm_server *s) {
     if (!s || !s->session_lock_active) return;
-    struct swm_surface *ls = swm_lock_active_surface(s);
-    if (ls && ls->resource) {
-        send_kb_leave_surface(s, ls->resource);
+    if (s->lock_kb_entered) {
+        struct swm_surface *ls = swm_lock_active_surface(s);
+        if (ls && ls->resource) {
+            send_kb_leave_surface(s, ls->resource);
+        }
+        s->lock_kb_entered = false;
     }
 }
 
 void swm_seat_sync_lock_focus(struct swm_server *s, bool locked) {
     if (!s) return;
     if (locked) {
-        if (s->layer_kb_focus && s->layer_kb_focus->surface) {
-            send_kb_leave_surface(s, s->layer_kb_focus->surface->resource);
-        } else if (s->keyboard_focus && s->keyboard_focus->surface) {
-            send_kb_leave_surface(s, s->keyboard_focus->surface->resource);
+        swm_seat_clear_pointer_focus(s);
+        if (!s->lock_kb_left) {
+            if (s->layer_kb_focus && s->layer_kb_focus->surface) {
+                send_kb_leave_surface(s, s->layer_kb_focus->surface->resource);
+            } else if (s->keyboard_focus && s->keyboard_focus->surface) {
+                send_kb_leave_surface(s, s->keyboard_focus->surface->resource);
+            }
+            s->lock_kb_left = true;
         }
         struct wl_resource *lock_res = active_kb_surface_res(s);
-        if (lock_res) {
+        if (lock_res && !s->lock_kb_entered) {
             send_kb_enter_surface(s, lock_res);
+            s->lock_kb_entered = true;
         }
-        s->popup_ptr_focus = NULL;
-        s->layer_ptr_focus = NULL;
-        s->pointer_focus = NULL;
     } else {
-        struct swm_surface *ls = s->lock_surface ? swm_lock_active_surface(s) : NULL;
-        if (ls && ls->resource) {
-            send_kb_leave_surface(s, ls->resource);
+        if (s->lock_kb_entered) {
+            struct swm_surface *ls = s->lock_surface ? swm_lock_active_surface(s) : NULL;
+            if (ls && ls->resource) {
+                send_kb_leave_surface(s, ls->resource);
+            }
+            s->lock_kb_entered = false;
         }
+        s->lock_kb_left = false;
         struct wl_resource *res = active_kb_surface_res(s);
         if (res) {
             send_kb_enter_surface(s, res);
@@ -1626,6 +1858,7 @@ bool swm_seat_switch_kb_layout(struct swm_server *s) {
     s->mods_group = (s->mods_group + 1u) % nlayouts;
     xkb_state_update_mask(s->xkb_state, s->mods_depressed, s->mods_latched,
                           s->mods_locked, 0, 0, s->mods_group);
+    swm_text_input_broadcast_keymap(s);
     swm_seat_send_modifiers(s);
     swm_ipc_mark_dirty(s);
     return true;
@@ -1695,7 +1928,14 @@ struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y
 
 void swm_seat_clear_pointer_focus(struct swm_server *s) {
     if (!s) return;
-    struct wl_resource *old_res = active_ptr_surface_res(s);
+    struct wl_resource *old_res = NULL;
+    if (s->popup_ptr_focus && s->popup_ptr_focus->surface) {
+        old_res = s->popup_ptr_focus->surface->resource;
+    } else if (s->layer_ptr_focus && s->layer_ptr_focus->surface) {
+        old_res = s->layer_ptr_focus->surface->resource;
+    } else if (s->pointer_focus && s->pointer_focus->surface) {
+        old_res = s->pointer_focus->surface->resource;
+    }
     s->popup_ptr_focus = NULL;
     s->layer_ptr_focus = NULL;
     s->pointer_focus = NULL;
@@ -2129,6 +2369,7 @@ bool swm_seat_reload_xkb(struct swm_server *s) {
             }
         }
     }
+    swm_text_input_broadcast_keymap(s);
     swm_seat_send_modifiers(s);
     swm_ipc_mark_dirty(s);
     return true;
@@ -2162,6 +2403,13 @@ bool swm_wl_core_init(struct swm_server *s) {
 }
 
 void swm_wl_core_finish(struct swm_server *s) {
+    for (int i = 0; i < SWM_MAX_OUTPUT_HEADS; i++) {
+        if (s->extra_output_globals[i].global) {
+            wl_global_destroy(s->extra_output_globals[i].global);
+            s->extra_output_globals[i].global = NULL;
+        }
+        s->extra_output_globals[i].active = false;
+    }
     if (s->xkb_keymap_fd >= 0) close(s->xkb_keymap_fd);
     if (s->xkb_state) xkb_state_unref(s->xkb_state);
     if (s->xkb_keymap) xkb_keymap_unref(s->xkb_keymap);

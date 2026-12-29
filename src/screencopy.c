@@ -26,7 +26,7 @@ void swm_screencopy_blend_cursor(uint32_t *dst_pixels, uint32_t dst_stride_bytes
                                  const uint32_t *cursor_pixels,
                                  int32_t cur_x, int32_t cur_y) {
     if (!dst_pixels || !cursor_pixels || cap_w == 0 || cap_h == 0) return;
-    if ((uint64_t)dst_stride_bytes < (uint64_t)cap_w * 4ULL) return;
+    if ((dst_stride_bytes & 3u) != 0u || (uint64_t)dst_stride_bytes < (uint64_t)cap_w * 4ULL) return;
 
     int64_t rel_x = (int64_t)cur_x - (int64_t)cap_x;
     int64_t rel_y = (int64_t)cur_y - (int64_t)cap_y;
@@ -117,7 +117,7 @@ bool swm_screencopy_validate_buffer(uint32_t fmt, int32_t w, int32_t h, int32_t 
     if (w <= 0 || h <= 0 || (uint32_t)w != expected_w || (uint32_t)h != expected_h) {
         return false;
     }
-    if (stride <= 0 || (uint64_t)stride < (uint64_t)expected_w * 4ULL) {
+    if (stride <= 0 || (stride & 3) != 0 || (uint64_t)stride < (uint64_t)expected_w * 4ULL) {
         return false;
     }
     return true;
@@ -307,19 +307,23 @@ static void screencopy_frame_do_copy(struct wl_resource *frame_res,
         return;
     }
 
-    if (with_damage) {
+    if (with_damage || f->server->direct_scanout_active) {
         if (!swm_screencopy_can_queue(f->server)) {
             f->failed = true;
             zwlr_screencopy_frame_v1_send_failed(frame_res);
             return;
         }
-        /* Damage-paced capture: wait for the next presented frame in render_and_pace() */
+        /* Damage-paced capture (or direct-scanout active where compositor scanout FB would be stale):
+         * wait for the next Vulkan-composited frame in render_and_pace(). */
         f->buffer_res = buffer_res;
         f->buffer_destroy.notify = on_screencopy_buffer_destroy;
         wl_resource_add_destroy_listener(buffer_res, &f->buffer_destroy);
-        f->with_damage = true;
+        f->with_damage = with_damage;
         f->pending = true;
         wl_list_insert(f->server->screencopy_pending.prev, &f->link);
+        if (!with_damage) {
+            swm_schedule_redraw(f->server);
+        }
         return;
     }
 

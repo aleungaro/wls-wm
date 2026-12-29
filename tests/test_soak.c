@@ -55,6 +55,15 @@ struct swm_surface *swm_seat_surface_at(struct swm_server *s, double x, double y
 void swm_seat_clear_pointer_focus(struct swm_server *s) { (void)s; }
 void swm_popups_dismiss_all(struct swm_server *s) { (void)s; }
 void swm_configure_all_views(struct swm_server *s) { (void)s; }
+const char *swm_output_resource_name(struct wl_resource *output_res) {
+    (void)output_res; return "nested";
+}
+bool swm_output_resource_is_primary(struct wl_resource *output_res) {
+    (void)output_res; return true;
+}
+int swm_output_resource_head_idx(const struct swm_server *s, struct wl_resource *output_res) {
+    (void)s; (void)output_res; return 0;
+}
 
 /* ---------- Deterministic PRNG (xorshift64) ---------- */
 

@@ -2,6 +2,7 @@
 #include "wlr-layer-shell-unstable-v1-server-protocol.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,12 +39,10 @@ static void layer_surface_configure(struct swm_layer_surface *ls, uint32_t w, ui
     zwlr_layer_surface_v1_send_configure(ls->resource, serial, w, h);
 }
 
-void swm_layer_arrange(struct swm_server *s) {
-    if (!s) return;
-    struct swm_layout *l = &s->layout;
-    double vw = l->viewport_w;
-    double vh = l->viewport_h;
-
+static void arrange_layer_group(struct swm_server *s, const char *target_output,
+                                double vw, double vh, double scale,
+                                double *out_left, double *out_right,
+                                double *out_top, double *out_bottom) {
     double left = 0.0, right = 0.0, top = 0.0, bottom = 0.0;
 
     /* Arrange in 4 layers (top/bottom exclusive zones shrink usable work area) */
@@ -51,6 +50,11 @@ void swm_layer_arrange(struct swm_server *s) {
         struct swm_layer_surface *ls;
         wl_list_for_each(ls, &s->layer_surfaces, link) {
             if (ls->layer != layer) continue;
+            if (target_output == NULL) {
+                if (ls->output_name[0] != '\0') continue;
+            } else {
+                if (strcmp(ls->output_name, target_output) != 0) continue;
+            }
 
             double bx = (ls->exclusive_zone == -1) ? 0.0 : left;
             double by = (ls->exclusive_zone == -1) ? 0.0 : top;
@@ -82,10 +86,10 @@ void swm_layer_arrange(struct swm_server *s) {
             else if (a_b && !a_t) y = by + bh - h - ls->margin_bottom;
             else if (a_t && a_b) y = by + ls->margin_top;
 
-            ls->x = swm_snap_px(x, l->scale);
-            ls->y = swm_snap_px(y, l->scale);
-            ls->w = swm_snap_px(w, l->scale);
-            ls->h = swm_snap_px(h, l->scale);
+            ls->x = swm_snap_px(x, scale);
+            ls->y = swm_snap_px(y, scale);
+            ls->w = swm_snap_px(w, scale);
+            ls->h = swm_snap_px(h, scale);
 
             /* Reserve exclusive zone ONLY for mapped shelves (clamped <= 40% viewport) */
             if (ls->mapped && ls->exclusive_zone > 0) {
@@ -109,6 +113,35 @@ void swm_layer_arrange(struct swm_server *s) {
 
             layer_surface_configure(ls, (uint32_t)round(ls->w), (uint32_t)round(ls->h));
         }
+    }
+
+    if (out_left)   *out_left = left;
+    if (out_right)  *out_right = right;
+    if (out_top)    *out_top = top;
+    if (out_bottom) *out_bottom = bottom;
+}
+
+void swm_layer_arrange(struct swm_server *s) {
+    if (!s) return;
+    struct swm_layout *l = &s->layout;
+    double left = 0.0, right = 0.0, top = 0.0, bottom = 0.0;
+
+    arrange_layer_group(s, NULL, l->viewport_w, l->viewport_h, l->scale,
+                        &left, &right, &top, &bottom);
+
+    /* Independently arrange layer surfaces targeting secondary wl_output heads */
+    for (int i = 0; i < s->output_head_count; i++) {
+        const struct swm_output_head *h = &s->output_heads[i];
+        if (!h->enabled || h->name[0] == '\0') continue;
+        double hsc = h->scale > 0.0 ? h->scale : (l->scale > 0.0 ? l->scale : 1.0);
+        double hvw = l->viewport_w;
+        double hvh = l->viewport_h;
+        if (h->current_mode_idx >= 0 && h->current_mode_idx < h->mode_count &&
+            h->modes[h->current_mode_idx].width > 0 && h->modes[h->current_mode_idx].height > 0) {
+            hvw = (double)h->modes[h->current_mode_idx].width / hsc;
+            hvh = (double)h->modes[h->current_mode_idx].height / hsc;
+        }
+        arrange_layer_group(s, h->name, hvw, hvh, hsc, NULL, NULL, NULL, NULL);
     }
 
     bool struts_changed = (fabs(l->strut_top - top) > 0.5 ||
@@ -186,6 +219,7 @@ struct swm_layer_surface *swm_layer_surface_at(struct swm_server *s, double x, d
         struct swm_layer_surface *ls;
         wl_list_for_each(ls, &s->layer_surfaces, link) {
             if (!ls->mapped || !ls->surface || ls->layer != order[i]) continue;
+            if (ls->output_name[0] != '\0') continue;
             if (x >= ls->x && x <= ls->x + ls->w && y >= ls->y && y <= ls->y + ls->h) {
                 double sx = x - ls->x;
                 double sy = y - ls->y;
@@ -313,7 +347,6 @@ static void shell_get_layer_surface(struct wl_client *client, struct wl_resource
                                     const char *namespace) {
     struct swm_server *s = wl_resource_get_user_data(res);
     struct swm_surface *surf = wl_resource_get_user_data(surface_res);
-    (void)output_res;
 
     if (!surf || swm_surface_has_role(surf)) {
         wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ROLE,
@@ -345,6 +378,12 @@ static void shell_get_layer_surface(struct wl_client *client, struct wl_resource
     ls->layer = layer;
     ls->pending_layer = layer;
     ls->namespace = namespace ? strdup(namespace) : NULL;
+    if (output_res && !swm_output_resource_is_primary(output_res)) {
+        const char *oname = swm_output_resource_name(output_res);
+        if (oname && oname[0] != '\0') {
+            snprintf(ls->output_name, sizeof(ls->output_name), "%s", oname);
+        }
+    }
     surf->layer_surface = ls;
     wl_list_insert(s->layer_surfaces.prev, &ls->link);
 

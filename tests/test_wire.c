@@ -96,6 +96,8 @@ struct wire_client {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct wl_output *output;
+    struct wl_output *outputs[4];
+    int output_count;
     struct wl_seat *seat;
     struct xdg_wm_base *wm_base;
     struct zwlr_layer_shell_v1 *layer_shell;
@@ -120,6 +122,12 @@ struct wire_client {
     uint32_t im_grab_last_key;
     uint32_t im_grab_key_events;
     uint32_t im_grab_mod_events;
+    uint32_t im_grab_keymap_events;
+    uint32_t im_grab_repeat_events;
+
+    /* Pointer/keyboard leave counters for session-lock testing */
+    int ptr_leave_events;
+    int kb_leave_events;
 
     /* wlr-output-management-v1 observed state */
     struct zwlr_output_head_v1 *om_heads[8];
@@ -187,7 +195,9 @@ static void on_reg_global(void *data, struct wl_registry *reg,
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
-        c->output = wl_registry_bind(reg, name, &wl_output_interface, version < 4 ? version : 4);
+        struct wl_output *o = wl_registry_bind(reg, name, &wl_output_interface, version < 4 ? version : 4);
+        if (c->output_count < 4) c->outputs[c->output_count++] = o;
+        if (!c->output) c->output = o;
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         c->seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 7 ? version : 7);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -421,8 +431,10 @@ static const struct zwlr_output_configuration_v1_listener om_cfg_listener = {
 
 static void on_im_grab_keymap(void *data, struct zwp_input_method_keyboard_grab_v2 *g,
                               uint32_t fmt, int32_t fd, uint32_t sz) {
-    (void)data; (void)g; (void)fmt; (void)sz;
+    struct wire_client *c = data;
+    (void)g; (void)fmt; (void)sz;
     if (fd >= 0) close(fd);
+    c->im_grab_keymap_events++;
 }
 static void on_im_grab_key(void *data, struct zwp_input_method_keyboard_grab_v2 *g,
                            uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
@@ -439,13 +451,65 @@ static void on_im_grab_mods(void *data, struct zwp_input_method_keyboard_grab_v2
 }
 static void on_im_grab_repeat(void *data, struct zwp_input_method_keyboard_grab_v2 *g,
                               int32_t rate, int32_t delay) {
-    (void)data; (void)g; (void)rate; (void)delay;
+    struct wire_client *c = data;
+    (void)g; (void)rate; (void)delay;
+    c->im_grab_repeat_events++;
 }
 static const struct zwp_input_method_keyboard_grab_v2_listener im_grab_listener = {
     .keymap = on_im_grab_keymap,
     .key = on_im_grab_key,
     .modifiers = on_im_grab_mods,
     .repeat_info = on_im_grab_repeat,
+};
+
+static void on_ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)ser; (void)s; (void)x; (void)y;
+}
+static void on_ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s) {
+    struct wire_client *c = d; (void)p; (void)ser; (void)s;
+    c->ptr_leave_events++;
+}
+static void on_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)t; (void)x; (void)y;
+}
+static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t b, uint32_t st) {
+    (void)d; (void)p; (void)ser; (void)t; (void)b; (void)st;
+}
+static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
+    (void)d; (void)p; (void)t; (void)a; (void)v;
+}
+static void on_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void on_ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void on_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void on_ptr_axis_disc(void *d, struct wl_pointer *p, uint32_t a, int32_t dsc) { (void)d; (void)p; (void)a; (void)dsc; }
+static const struct wl_pointer_listener ptr_listener = {
+    .enter = on_ptr_enter, .leave = on_ptr_leave, .motion = on_ptr_motion,
+    .button = on_ptr_button, .axis = on_ptr_axis, .frame = on_ptr_frame,
+    .axis_source = on_ptr_axis_src, .axis_stop = on_ptr_axis_stop, .axis_discrete = on_ptr_axis_disc,
+};
+
+static void on_kb_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) {
+    (void)d; (void)k; (void)f; (void)sz; if (fd >= 0) close(fd);
+}
+static void on_kb_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *s, struct wl_array *keys) {
+    (void)d; (void)k; (void)ser; (void)s; (void)keys;
+}
+static void on_kb_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *s) {
+    struct wire_client *c = d; (void)k; (void)ser; (void)s;
+    c->kb_leave_events++;
+}
+static void on_kb_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t st) {
+    (void)d; (void)k; (void)ser; (void)t; (void)key; (void)st;
+}
+static void on_kb_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+    (void)d; (void)k; (void)ser; (void)dep; (void)lat; (void)lock; (void)grp;
+}
+static void on_kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t del) {
+    (void)d; (void)k; (void)r; (void)del;
+}
+static const struct wl_keyboard_listener kb_listener = {
+    .keymap = on_kb_keymap, .enter = on_kb_enter, .leave = on_kb_leave,
+    .key = on_kb_key, .modifiers = on_kb_mods, .repeat_info = on_kb_repeat,
 };
 
 static struct wl_buffer *make_shm_buffer(struct wl_shm *shm, int w, int h, uint32_t fmt) {
@@ -647,6 +711,46 @@ int main(void) {
     assert(c.im_grab_key_events == 1 && c.im_grab_last_key == 30);
     assert(c.im_grab_mod_events == 1);
 
+    /* Wave 1: Reloading XKB broadcasts updated keymap + repeat_info to active IM keyboard grab */
+    uint32_t prev_km = c.im_grab_keymap_events;
+    uint32_t prev_rep = c.im_grab_repeat_events;
+    assert(swm_seat_reload_xkb(&s));
+    pump(&s, &c, 6);
+    assert(c.im_grab_keymap_events == prev_km + 1);
+    assert(c.im_grab_repeat_events == prev_rep + 1);
+
+    /* Wave 1: Inert wl_touch resource (get_touch + release must not disconnect client) */
+    struct wl_touch *touch = wl_seat_get_touch(c.seat);
+    assert(touch != NULL);
+    pump(&s, &c, 4);
+    wl_touch_release(touch);
+    pump(&s, &c, 4);
+    assert(wl_display_get_error(c.dpy) == 0);
+
+    /* Wave 1: Session lock clears pointer focus & guards against duplicate wl_keyboard.leave */
+    struct wl_pointer *ptr = wl_seat_get_pointer(c.seat);
+    wl_pointer_add_listener(ptr, &ptr_listener, &c);
+    struct wl_keyboard *kb = wl_seat_get_keyboard(c.seat);
+    wl_keyboard_add_listener(kb, &kb_listener, &c);
+    pump(&s, &c, 6);
+    swm_seat_set_keyboard_focus(&s, srv_tsurf->view);
+    swm_seat_pointer_motion(&s, 200, srv_tsurf->view->x + 10.0, srv_tsurf->view->y + 10.0);
+    pump(&s, &c, 6);
+    int ptr_leaves_before = c.ptr_leave_events;
+    int kb_leaves_before = c.kb_leave_events;
+    s.session_lock_active = true;
+    swm_seat_sync_lock_focus(&s, true);
+    swm_seat_sync_lock_focus(&s, true); /* second call must NOT send duplicate wl_keyboard.leave */
+    pump(&s, &c, 6);
+    assert(c.ptr_leave_events == ptr_leaves_before + 1);
+    assert(c.kb_leave_events == kb_leaves_before + 1);
+    s.session_lock_active = false;
+    swm_seat_sync_lock_focus(&s, false);
+    pump(&s, &c, 4);
+    wl_keyboard_release(kb);
+    wl_pointer_release(ptr);
+    pump(&s, &c, 4);
+
     /* 6. Tier 3: Multi-plane DMA-BUF (reject unrenderable NV12, accept 2-plane compressed RGB) & syncobj */
     int dma_fd0 = memfd_create("wls-wm-dma0", MFD_CLOEXEC);
     int dma_fd1 = memfd_create("wls-wm-dma1", MFD_CLOEXEC);
@@ -739,8 +843,11 @@ int main(void) {
     zwlr_output_configuration_head_v1_destroy(och_locked);
     zwlr_output_configuration_v1_destroy(oc_locked);
 
-    /* 8. Wave 2: multi-CRTC output_mgmt (2 enabled heads) + focus-output / move-to-output */
+    /* 8. Wave 2+3: multi-CRTC output_mgmt (2 enabled heads), mode switching,
+     * per-head wl_output globals & per-output layer_shell isolation */
     s.output_head_count = 2;
+    s.output_heads[0].mode_count = 2;
+    s.output_heads[0].modes[1] = (struct swm_output_head_mode){ 1920, 1080, 120000, false };
     snprintf(s.output_heads[1].name, sizeof(s.output_heads[1].name), "DP-1");
     snprintf(s.output_heads[1].description, sizeof(s.output_heads[1].description), "Mock DP-1");
     snprintf(s.output_heads[1].make, sizeof(s.output_heads[1].make), "Test");
@@ -753,8 +860,58 @@ int main(void) {
     s.output_heads[1].mode_count = 1;
     s.output_heads[1].current_mode_idx = 0;
     s.output_heads[1].modes[0] = (struct swm_output_head_mode){ 1920, 1080, 60000, true };
+    swm_outputs_sync_globals(&s);
     swm_output_mgmt_notify_all(&s);
+    pump(&s, &c, 8);
+    assert(c.output_count == 2 && c.outputs[1] != NULL);
+
+    /* Secondary wl_output gets its own xdg-output geometry & independent layer_shell width */
+    struct zxdg_output_v1 *xout2 = zxdg_output_manager_v1_get_xdg_output(c.xdg_output_mgr, c.outputs[1]);
+    zxdg_output_v1_add_listener(xout2, &xdg_out_listener, &c);
     pump(&s, &c, 6);
+    assert(strcmp(c.xdg_out_name, "DP-1") == 0);
+    assert(c.xdg_out_x == 1280 && c.xdg_out_y == 0);
+    assert(c.xdg_out_w == 1920 && c.xdg_out_h == 1080);
+
+    struct wl_surface *lsurf2 = wl_compositor_create_surface(c.compositor);
+    struct zwlr_layer_surface_v1 *ls2 = zwlr_layer_shell_v1_get_layer_surface(
+        c.layer_shell, lsurf2, c.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_TOP, "topbar-dp1");
+    zwlr_layer_surface_v1_add_listener(ls2, &layer_listener, &c);
+    zwlr_layer_surface_v1_set_size(ls2, 0, 28);
+    zwlr_layer_surface_v1_set_anchor(ls2,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(ls2, 28);
+    wl_surface_commit(lsurf2);
+    pump(&s, &c, 6);
+    struct swm_layer_surface *srv_ls2 = NULL, *ls_it;
+    wl_list_for_each(ls_it, &s.layer_surfaces, link) {
+        if (strcmp(ls_it->output_name, "DP-1") == 0) { srv_ls2 = ls_it; break; }
+    }
+    assert(srv_ls2 != NULL && srv_ls2->w == 1920 && srv_ls2->h == 28);
+
+    /* Mode switching via wlr-output-management-v1 on head 0 (select mode index 1) */
+    int mode_idx_start = c.om_mode_count - 3; /* 2 modes for head 0 + 1 mode for head 1 */
+    assert(mode_idx_start >= 0 && mode_idx_start + 1 < c.om_mode_count);
+    struct zwlr_output_configuration_v1 *oc_mode =
+        zwlr_output_manager_v1_create_configuration(c.output_mgr, c.om_serial);
+    zwlr_output_configuration_v1_add_listener(oc_mode, &om_cfg_listener, &c);
+    struct zwlr_output_configuration_head_v1 *och_mode =
+        zwlr_output_configuration_v1_enable_head(oc_mode, c.om_heads[c.om_head_count - 2]);
+    zwlr_output_configuration_head_v1_set_mode(och_mode, c.om_modes[mode_idx_start + 1]);
+    struct zwlr_output_configuration_head_v1 *och_mode2 =
+        zwlr_output_configuration_v1_enable_head(oc_mode, c.om_heads[c.om_head_count - 1]);
+    zwlr_output_configuration_v1_apply(oc_mode);
+    pump(&s, &c, 6);
+    assert(c.om_cfg_succeeded == 3);
+    assert(s.output_heads[0].current_mode_idx == 1);
+    zwlr_output_configuration_head_v1_destroy(och_mode2);
+    zwlr_output_configuration_head_v1_destroy(och_mode);
+    zwlr_output_configuration_v1_destroy(oc_mode);
+
+    zwlr_layer_surface_v1_destroy(ls2);
+    wl_surface_destroy(lsurf2);
+    zxdg_output_v1_destroy(xout2);
+    pump(&s, &c, 4);
 
     s.active_output_idx = 0;
     s.output_heads[0].focused = true;
@@ -817,7 +974,9 @@ int main(void) {
     zwlr_layer_shell_v1_destroy(c.layer_shell);
     xdg_wm_base_destroy(c.wm_base);
     wl_seat_destroy(c.seat);
-    wl_output_destroy(c.output);
+    for (int i = 0; i < c.output_count; i++) {
+        if (c.outputs[i]) wl_output_destroy(c.outputs[i]);
+    }
     wl_shm_destroy(c.shm);
     wl_compositor_destroy(c.compositor);
     wl_registry_destroy(c.reg);

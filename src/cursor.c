@@ -536,7 +536,7 @@ void swm_cursor_upload_shm(struct swm_server *s, const void *data,
                            uint32_t shm_format, int32_t buffer_scale) {
     if (!s || !data || width <= 0 || height <= 0 ||
         width > SWM_MAX_BUFFER_DIM || height > SWM_MAX_BUFFER_DIM ||
-        stride <= 0 || (uint64_t)stride < (uint64_t)width * 4ULL) {
+        stride <= 0 || (stride & 3) != 0 || (uint64_t)stride < (uint64_t)width * 4ULL) {
         return;
     }
     if (buffer_scale < 1) buffer_scale = 1;
@@ -622,7 +622,7 @@ void swm_cursor_set_surface(struct swm_server *s, struct swm_surface *surf,
             void *data = wl_shm_buffer_get_data(shm);
             if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
                 w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
-                stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
+                stride > 0 && (stride & 3) == 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
                 swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
             }
             wl_shm_buffer_end_access(shm);
@@ -650,7 +650,7 @@ void swm_cursor_on_scale_change(struct swm_server *s) {
                 void *data = wl_shm_buffer_get_data(shm);
                 if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
                     w > 0 && h > 0 && w <= SWM_MAX_BUFFER_DIM && h <= SWM_MAX_BUFFER_DIM &&
-                    stride > 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
+                    stride > 0 && (stride & 3) == 0 && (uint64_t)stride >= (uint64_t)w * 4ULL && data) {
                     swm_cursor_upload_shm(s, data, w, h, stride, fmt, surf->buffer_scale);
                 }
                 wl_shm_buffer_end_access(shm);

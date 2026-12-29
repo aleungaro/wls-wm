@@ -13,13 +13,13 @@ DESTDIR  ?=
 PKG_DEPS := wayland-server wayland-client xkbcommon vulkan libdrm gbm libseat libinput
 BASE_CFLAGS := -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE
 CFLAGS   ?= $(BASE_CFLAGS)
-MSG_CFLAGS := $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
-CFLAGS   += -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter \
-            -D_POSIX_C_SOURCE=200809L -MMD -MP -I$(SRC) -I$(BUILD) \
-            $(shell pkg-config --cflags $(PKG_DEPS))
 LDFLAGS  ?= -Wl,-z,relro,-z,now -pie
-MSG_LDFLAGS := $(LDFLAGS)
-LDFLAGS  += $(shell pkg-config --libs $(PKG_DEPS)) -lm
+ALL_MSG_CFLAGS := $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
+ALL_CFLAGS := $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter \
+              -D_POSIX_C_SOURCE=200809L -MMD -MP -I$(SRC) -I$(BUILD) \
+              $(shell pkg-config --cflags $(PKG_DEPS))
+ALL_MSG_LDFLAGS := $(LDFLAGS) -Wl,--as-needed
+ALL_LDFLAGS := $(LDFLAGS) -Wl,--as-needed $(shell pkg-config --libs $(PKG_DEPS)) -lm
 
 PROTO_SRCS := \
 	$(BUILD)/xdg-shell-protocol.c \
@@ -136,16 +136,16 @@ $(BUILD)/quad_frag_spv.h: $(BUILD)/quad.frag.spv
 # --- Compilation rules ---
 
 $(BUILD)/%.o: $(SRC)/%.c $(SRC)/server.h $(PROTO_HDRS) $(SPV_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%-protocol.o: $(BUILD)/%-protocol.c | $(BUILD)
-	$(CC) $(CFLAGS) -Wno-pedantic -c $< -o $@
+	$(CC) $(ALL_CFLAGS) -Wno-pedantic -c $< -o $@
 
 $(BUILD)/wls-wm: $(CORE_OBJS) $(VK_OBJS) $(PROTO_OBJS)
-	$(CC) $^ $(LDFLAGS) -o $@
+	$(CC) $^ $(ALL_LDFLAGS) -o $@
 
 $(BUILD)/wls-wm-msg: $(SRC)/wls_wm_msg.c | $(BUILD)
-	$(CC) $(MSG_CFLAGS) $< $(MSG_LDFLAGS) -o $@
+	$(CC) $(ALL_MSG_CFLAGS) $< $(ALL_MSG_LDFLAGS) -o $@
 
 -include $(wildcard $(BUILD)/*.d)
 
@@ -189,19 +189,19 @@ WIRE_SRCS := \
 
 # Unit tests for layout engine, spring physics, config parser, overlay, cursor, protocols, data_device, text_input, and IPC
 $(BUILD)/test_core: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+	$(CC) $(ALL_CFLAGS) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
 # Real-wire Wayland protocol integration tests (wl_core, xdg_shell, layer_shell, dmabuf, actions, xdg_output, input_method_v2)
 $(BUILD)/test_wire: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
+	$(CC) $(ALL_CFLAGS) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
 
 # Real wls-wm-msg CLI wire test (spawns ./build/wls-wm-msg against live swm_ipc socket)
 $(BUILD)/test_msg: tests/test_msg.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_msg.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+	$(CC) $(ALL_CFLAGS) tests/test_msg.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
-# Headless Vulkan / Lavapipe smoke test (validates embedded SPIR-V shaders; skips cleanly if no ICD)
+# Headless Vulkan / Lavapipe smoke test (validates embedded SPIR-V shaders + real render pass & SHM staging upload/readback)
 $(BUILD)/test_vk_smoke: tests/test_vk_smoke.c $(SPV_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/test_vk_smoke.c -lvulkan -o $@
+	$(CC) $(ALL_CFLAGS) tests/test_vk_smoke.c -lvulkan -lm -o $@
 
 test-vk: $(BUILD)/test_vk_smoke
 	./$(BUILD)/test_vk_smoke
@@ -215,13 +215,13 @@ SOAK_SANITIZE := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 # High-iteration ASan + UBSan + LSan soak & stress test suite
 $(BUILD)/test_core_soak: tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+	$(CC) $(ALL_CFLAGS) $(SOAK_SANITIZE) tests/test_core.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
 $(BUILD)/test_soak: tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(BUILD)/ext-session-lock-v1-client-protocol.h $(BUILD)/wlr-screencopy-unstable-v1-client-protocol.h | $(BUILD)
-	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
+	$(CC) $(ALL_CFLAGS) $(SOAK_SANITIZE) tests/test_soak.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -lm -o $@
 
 $(BUILD)/test_wire_soak: tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) $(WIRE_CLIENT_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) $(SOAK_SANITIZE) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
+	$(CC) $(ALL_CFLAGS) $(SOAK_SANITIZE) tests/test_wire.c $(WIRE_SRCS) $(PROTO_OBJS) -lwayland-server -lwayland-client -lxkbcommon -ldrm -lm -o $@
 
 soak: $(BUILD)/test_core_soak $(BUILD)/test_soak $(BUILD)/test_wire_soak
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$(BUILD)/test_core_soak
@@ -230,7 +230,7 @@ soak: $(BUILD)/test_core_soak $(BUILD)/test_soak $(BUILD)/test_wire_soak
 
 # Reproducible micro-benchmark suite (compiled with -O2, zero extra dependencies)
 $(BUILD)/bench: tests/bench.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) $(SRC)/server.h $(PROTO_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) tests/bench.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
+	$(CC) $(ALL_CFLAGS) tests/bench.c $(TEST_COMMON_SRCS) $(PROTO_OBJS) -lwayland-server -lxkbcommon -lm -o $@
 
 bench: $(BUILD)/bench
 	./$(BUILD)/bench
@@ -240,6 +240,7 @@ install: all
 	install -Dm755 $(BUILD)/wls-wm-msg $(DESTDIR)$(PREFIX)/bin/wls-wm-msg
 	install -Dm755 extra/wls-theme $(DESTDIR)$(PREFIX)/bin/wls-theme
 	install -Dm755 extra/wls-window-switcher $(DESTDIR)$(PREFIX)/bin/wls-window-switcher
+	install -Dm755 extra/wls-doctor $(DESTDIR)$(PREFIX)/bin/wls-doctor
 	install -Dm644 extra/wls-wm.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1
 	install -Dm644 extra/wls-wm-msg.1 $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1
 	install -Dm644 extra/wls-wm.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop
@@ -254,6 +255,7 @@ uninstall:
 	      $(DESTDIR)$(PREFIX)/bin/wls-wm-msg \
 	      $(DESTDIR)$(PREFIX)/bin/wls-theme \
 	      $(DESTDIR)$(PREFIX)/bin/wls-window-switcher \
+	      $(DESTDIR)$(PREFIX)/bin/wls-doctor \
 	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm.1 \
 	      $(DESTDIR)$(PREFIX)/share/man/man1/wls-wm-msg.1 \
 	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/wls-wm.desktop \

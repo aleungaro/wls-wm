@@ -1,6 +1,6 @@
 # wls-wm — Wayland Simple Window Manager
 
-**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.21.1`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
+**Wayland Simple Window Manager**: a minimal, low-dependency, scrollable-tiling Wayland compositor written in **C11 + Vulkan** (`v0.22.0`) — inspired by [niri](https://github.com/YaLTeR/niri) and **Enlightenment**, built for high performance and large displays (4K, Retina, 21:9, 32:9).
 
 Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar](https://github.com/aleungaro/wls-topbar) (Wayland Simple Topbar) and [wls-term](https://github.com/aleungaro/wls-term) (Wayland Simple Terminal).
 
@@ -10,7 +10,7 @@ Part of the **Wayland Simple (`wls`)** suite, pairing natively with [wls-topbar]
 - **Dual Backend (Bare-Metal TTY + Nested Wayland)** — runs directly on a Linux TTY via atomic DRM/KMS (`IN_FENCE_FD` explicit sync with automatic legacy `drmModePageFlip` fallback) + GBM + `libseat` + `libinput` (with `Ctrl+Alt+F1..F12` VT switching, 64×64 hardware cursor, zero-copy fullscreen **Direct Scanout**, dynamic **VRR**, live **DRM output switching** & `NETLINK_KOBJECT_UEVENT` hotplug failover, and DPMS `output-off`/`output-on`), or nested inside another Wayland compositor (`niri`, `sway`, `hyprland`).
 - **2D Spatial Canvas** — dynamic vertical workspaces (`Y`) with infinite horizontal strips (`X`), critically damped spring camera, big-screen `%`/`px` width presets, vertical column stacking, maximize (`Mod+f`), true fullscreen (`Mod+Shift+f`), incremental resize (`Mod+=`/`Mod+-`), direct workspace/column jumps, and interactive `Mod+Right-Drag` resize.
 - **Enlightenment Ergonomics** — declarative Remember window rules (`rule = app_id:...`), floating & workspace-pinned sticky PiP windows (`Mod+Left-Drag`), zero-FBO Scale Windows Overview (`Mod+Tab`), hot corners (`edge = top-left, toggle-overview`), 3/4-finger touchpad swipe gestures on TTY, and a built-in bitmap hotkey overlay (`Mod+F1`).
-- **Live HiDPI & Multi-Monitor Support** — live `output-scale <f>` (`0.5..4.0`) with instant fractional-scale, `wl_output`, layout, and cursor updates; live `switch-output [name]` and simultaneous **Multi-CRTC** multi-monitor DRM/KMS (`focus-output`, `move-to-output`, `wlr-output-management-v1`) across connected displays (`eDP-1`, `DP-1`, `HDMI-A-1`, `USB-1`) with per-output scale memory, per-output workspaces, and automatic hotplug disconnect failover.
+- **Live HiDPI & Multi-Monitor Support** — live `output-scale <f>` (`0.5..4.0`) with instant fractional-scale, `wl_output`, layout, and cursor updates; `resolution = auto` (preferred DRM mode) and per-connector `output_rule = <NAME>, mode=..., scale=...`; automatic multi-CRTC startup across connected displays (`eDP-1`, `DP-1`, `HDMI-A-1`, `USB-1`) with per-head `wl_output` globals, per-output `wls-topbar` layers, per-output scale memory, per-output workspaces, `wlr-output-management-v1` mode switching, and automatic hotplug disconnect failover.
 - **25 Wayland Protocols** — `wl_compositor`, `wl_subcompositor`, `wl_output`, `wl_seat` (v8 kinetic scroll), `wl_data_device_manager` (v3 clipboard + drag-and-drop), `xdg_wm_base` (toplevels, popups, positioners), `xdg-decoration-v1`, `wlr-layer-shell-v1`, `wp_fractional_scale_v1`, `wp_viewporter`, `linux-dmabuf-v1` (v4 feedback + multi-plane compressed RGB CCS/DCC), `linux-drm-syncobj-v1` (explicit sync), `wlr-output-management-v1` (v4 multi-output configuration), `xdg-output-v1`, `ext-idle-notify-v1`, `idle-inhibit-v1`, `ext-session-lock-v1` (`swaylock`), `wp_cursor_shape_v1`, `xdg-activation-v1`, `primary-selection-v1`, `wlr-screencopy-v1` (v3 damage-paced + cursor overlay for `grim`/`slurp`/`wf-recorder`), `wlr-data-control-v1` (v2 for `wl-copy`/`wl-paste`/`cliphist`), `pointer-gestures-v1` (v3 pinch/hold/swipe), `text-input-v3`, and `input-method-v2` (`fcitx5`/`ibus`).
 - **NDJSON Unix Socket IPC** — `0600` peer-UID-verified Unix domain socket (`$WLS_WM_SOCKET`) with `get-state`, `get-windows`, `get-diagnostics`, `subscribe`, and `action` via the `wls-wm-msg` CLI.
 
@@ -52,7 +52,16 @@ cd extra
 makepkg -si
 ```
 
-Installed files include `/usr/bin/wls-wm`, `/usr/bin/wls-wm-msg`, `/usr/share/wayland-sessions/wls-wm.desktop`, `/usr/share/wls-wm/config*.conf`, and man pages (`man wls-wm`, `man wls-wm-msg`).
+Installed files include `/usr/bin/wls-wm`, `/usr/bin/wls-wm-msg`, `/usr/bin/wls-theme`, `/usr/bin/wls-window-switcher`, `/usr/bin/wls-doctor`, `/usr/share/wayland-sessions/wls-wm.desktop`, `/usr/share/wls-wm/config*.conf`, and man pages (`man wls-wm`, `man wls-wm-msg`).
+
+### Arch Linux / CachyOS, GPU Drivers & Display Managers
+
+- **Vulkan ICDs:** install the driver matching your GPU:
+  - **Intel:** `vulkan-intel`
+  - **AMD:** `vulkan-radeon`
+  - **NVIDIA:** `nvidia-utils` + kernel parameter `nvidia_drm.modeset=1` (verify with `wls-doctor`)
+- **Seat management:** works with `systemd-logind` out of the box (including **SDDM** and **GDM** via `/usr/share/wayland-sessions/wls-wm.desktop`), or standalone `seatd` (`sudo systemctl enable --now seatd && sudo usermod -aG seat "$USER"`).
+- **Pre-flight diagnostics:** run `wls-doctor` before launching from a TTY to verify Vulkan ICDs, DRM devices, seatd/logind, config syntax, shared theme, and optional helpers.
 
 ## How to Run
 
@@ -78,7 +87,7 @@ Uses `mod = alt` (Left Option) so shortcuts never conflict with the host composi
 ./build/wls-wm --check-config     # Validate config & XKB keymap, then exit 0/1
 ./build/wls-wm --log /tmp/wm.log  # Append structured logs to a file
 ./build/wls-wm --help             # Show CLI usage
-./build/wls-wm --version          # Print version (wls-wm 0.21.1)
+./build/wls-wm --version          # Print version (wls-wm 0.22.0); -v / -V aliases
 ./build/wls-wm 1920 1080          # Override startup resolution
 ```
 
@@ -96,9 +105,14 @@ WLS_WM_DEBUG_INPUT=1 ./build/wls-wm -c ./config.tty.conf 2>/tmp/wls-wm-tty.log
 # Enable Vulkan validation layers:
 WLS_WM_VK_VALIDATION=1 ./build/wls-wm -c ./config.nested.conf
 
-# Optional DRM scanout / submit overrides (bare-metal troubleshooting):
-WLS_WM_LINEAR_SCANOUT=1 ./build/wls-wm -c ./config.tty.conf   # Force linear GBM scanout BOs
-WLS_WM_SYNC_SUBMIT=0 ./build/wls-wm -c ./config.tty.conf      # Opt out of default synchronous DRM Vulkan submit wait
+# Optional DRM / Vulkan overrides (bare-metal troubleshooting):
+WLS_WM_LINEAR_SCANOUT=1 ./build/wls-wm -c ./config.tty.conf         # Force linear GBM scanout BOs
+WLS_WM_SYNC_SUBMIT=0 ./build/wls-wm -c ./config.tty.conf            # Opt out of default synchronous DRM Vulkan submit wait
+WLS_WM_VK_PREFER_DGPU=1 ./build/wls-wm -c ./config.tty.conf         # Prefer discrete GPU during Vulkan device selection
+WLS_WM_NO_AUTO_MULTI_OUTPUT=1 ./build/wls-wm -c ./config.tty.conf   # Disable automatic secondary DRM output activation
+
+# Environment & GPU pre-flight diagnostic check:
+wls-doctor
 
 # Query or control a running session via IPC:
 ./build/wls-wm-msg get-state
@@ -132,9 +146,17 @@ wls-theme dark
 wls-theme light
 ```
 
-### 5. Running Native Wayland Browsers
-- **Firefox**: runs natively on Wayland out of the box (`MOZ_ENABLE_WAYLAND=1 firefox`).
-- **Chrome / Chromium / Electron**: since `wls-wm` is pure Wayland (no XWayland), launch with `--ozone-platform=wayland` or add `--ozone-platform-hint=auto` to `~/.config/chrome-flags.conf`.
+### 5. Wayland Environment Variables & App Compatibility
+`wls-wm` is pure Wayland (zero XWayland). Recommended session environment variables (e.g. in `~/.config/environment.d/wls.conf` or shell profile):
+```bash
+MOZ_ENABLE_WAYLAND=1
+QT_QPA_PLATFORM=wayland
+ELECTRON_OZONE_PLATFORM_HINT=auto
+SDL_VIDEODRIVER=wayland
+```
+- **Firefox:** native Wayland (`MOZ_ENABLE_WAYLAND=1`).
+- **Chrome / Chromium / Electron:** native Wayland via `ELECTRON_OZONE_PLATFORM_HINT=auto` or `--ozone-platform=wayland` in `~/.config/chrome-flags.conf`.
+- **Legacy X11 apps (optional):** run rootless [`xwayland-satellite`](https://github.com/Supreeeme/xwayland-satellite) when needed without adding XWayland complexity to the compositor.
 
 ## Configuration
 
@@ -157,9 +179,10 @@ Three ready-to-use configs are included in the repo:
 | `Mod+b` | Spawn default web browser (`gtk-launch` / `xdg-open` fallback) |
 | `Mod+Tab` | Toggle Scale Windows Overview (or top-left hot corner) |
 | `Mod+grave` | Switch focus to previous window (`focus-previous`) |
-| `Mod+u` | Toggle floating scratchpad window (`toggle-scratchpad`) |
+| `Mod+w` | Open interactive window switcher (`wls-window-switcher`) |
+| `Mod+u` / `Mod+Shift+u` / `Mod+Ctrl+u` | Toggle / add to / cycle floating scratchpad (`toggle-scratchpad`, `scratchpad-add`, `scratchpad-next`) |
 | `Mod+p` | Cycle connected DRM outputs (`switch-output`) |
-| `Mod+1..5` / `Mod+Shift+1..5` | Focus workspace 0..4 / move window to workspace 0..4 |
+| `Mod+1..5` / `Mod+Shift+1..5` | Focus workspace 1..5 / move window to workspace 1..5 |
 | `Mod+h / l` (or Arrows) | Focus left / right column |
 | `Mod+k / j` (or Arrows) | Focus up / down (stack or workspace) |
 | `Mod+Shift+h / l` | Move column left / right |
@@ -175,10 +198,12 @@ Three ready-to-use configs are included in the repo:
 | `Mod+F1` / `Mod+Shift+?` | Toggle built-in hotkey overlay |
 | `Mod+Shift+r` | Hot-reload config (or send `SIGHUP`) |
 | `Mod+Shift+e` | Quit `wls-wm` |
+| `Print` / `Shift+Print` | Capture full-screen / region screenshot (`grim` / `slurp`) |
+| `XF86Audio*` / `XF86MonBrightness*` | Volume, sink & mic mute (`wpctl`), and backlight (`brightnessctl`) |
 | 3-finger swipe L/R / U/D (TTY) | Focus left/right column / switch workspace up/down |
 | 4-finger swipe U/D (TTY) | Open / close Scale Windows Overview |
 
-Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `focus-window <id>` (IPC), `focus-previous`, `toggle-scratchpad`, `scratchpad-add`, `scratchpad-next`, `unscratchpad`, `switch-kb-layout`, `output-scale <f>`, `switch-output [name]`, `focus-output <next|prev|name>`, `move-to-output <next|prev|name>`, `output-off`, `output-on`. Optional config keys include `theme = ~/.config/wls/theme.conf` (shared suite theme include with `bg`, `fg`, `accent`, `muted`, `border` tokens; explicit keys after `theme` override), `gap` (`0..64`, default `12`), `corner_radius` (`0..32`, default `10`), `focus_follows_mouse = true|false`, `background_color = #14171E`, and `focus_ring_color = #7FC8FF` (booleans accept `true|false|on|off|yes|no|1|0`).
+Additional bindable/IPC actions: `focus-workspace <N>`, `move-to-workspace <N>`, `focus-column <N>`, `focus-window <id>` (IPC), `focus-previous`, `toggle-scratchpad`, `scratchpad-add`, `scratchpad-next`, `unscratchpad`, `switch-kb-layout`, `output-scale <f>`, `switch-output [name]`, `focus-output <next|prev|name>`, `move-to-output <next|prev|name>`, `output-off`, `output-on`. Optional config keys include `resolution = auto` (default), `output_rule = DP-1, mode=2560x1440@144, scale=1.25` (per-connector DRM rules), `theme = ~/.config/wls/theme.conf` (auto-loaded if present; explicit keys override theme tokens), `gap` (`0..64`, default `12`), `corner_radius` (`0..32`, default `10`), `focus_follows_mouse = true|false`, `background_color = #14171E`, and `focus_ring_color = #7FC8FF` (booleans accept `true|false|on|off|yes|no|1|0`).
 
 ## Documentation & License
 

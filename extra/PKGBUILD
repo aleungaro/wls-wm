@@ -1,6 +1,6 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
 pkgname=wls-wm
-pkgver=0.21.1
+pkgver=0.22.0
 pkgrel=1
 pkgdesc='Wayland Simple Window Manager — minimal C11 + Vulkan scrollable-tiling Wayland compositor'
 arch=('x86_64' 'aarch64')
@@ -27,6 +27,12 @@ makedepends=(
 optdepends=(
   'wls-topbar: Wayland Simple Topbar (macOS-inspired Wayland top bar)'
   'wls-term: Wayland Simple Terminal (default native Wayland terminal)'
+  'fuzzel: Wayland application launcher and window switcher menu'
+  'wmenu: minimal dmenu-compatible Wayland launcher'
+  'mako: lightweight Wayland notification daemon'
+  'swaybg: Wayland wallpaper utility'
+  'wlr-randr: dynamic output configuration via wlr-output-management-v1'
+  'kanshi: automatic multi-monitor profile manager'
   'swaylock: screen locker via ext-session-lock-v1'
   'swayidle: idle daemon via ext-idle-notify-v1'
   'grim: screenshot utility via wlr-screencopy-v1'
@@ -34,7 +40,9 @@ optdepends=(
   'wl-clipboard: Wayland clipboard utilities'
   'wireplumber: audio volume/mute keybinds via wpctl'
   'brightnessctl: backlight brightness keybinds'
+  'procps-ng: pkill for live theme and topbar signaling'
   'xdg-utils: open default browser via Mod+b'
+  'xwayland-satellite: rootless X11 application compatibility'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

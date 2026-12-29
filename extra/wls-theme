@@ -58,6 +58,12 @@ reload_suite() {
     fi
 }
 
+sync_desktop_scheme() {
+    if [ -n "$1" ] && command -v gsettings >/dev/null 2>&1; then
+        gsettings set org.gnome.desktop.interface color-scheme "$1" >/dev/null 2>&1 || true
+    fi
+}
+
 if [ "$#" -ne 1 ]; then
     usage >&2
     exit 1
@@ -83,12 +89,15 @@ mkdir -p -- "$THEME_DIR"
 TMP_FILE="$(mktemp "$THEME_DIR/.theme.conf.XXXXXX")"
 trap 'rm -f -- "$TMP_FILE"' EXIT
 
+DESKTOP_SCHEME=""
 case "$1" in
     dark)
         write_dark > "$TMP_FILE"
+        DESKTOP_SCHEME="prefer-dark"
         ;;
     light)
         write_light > "$TMP_FILE"
+        DESKTOP_SCHEME="prefer-light"
         ;;
     *)
         if [ ! -f "$1" ] || [ ! -r "$1" ]; then
@@ -101,5 +110,6 @@ esac
 
 mv -f -- "$TMP_FILE" "$THEME_FILE"
 trap - EXIT
+sync_desktop_scheme "$DESKTOP_SCHEME"
 reload_suite
 printf 'wls-theme: applied %s -> %s\n' "$1" "$THEME_FILE"

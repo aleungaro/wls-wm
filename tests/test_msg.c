@@ -44,6 +44,15 @@ void swm_seat_send_key(struct swm_server *s, uint32_t t, uint32_t k, uint32_t st
 }
 void swm_seat_send_modifiers(struct swm_server *s) { (void)s; }
 void swm_seat_clear_pointer_focus(struct swm_server *s) { (void)s; }
+const char *swm_output_resource_name(struct wl_resource *output_res) {
+    (void)output_res; return "nested";
+}
+bool swm_output_resource_is_primary(struct wl_resource *output_res) {
+    (void)output_res; return true;
+}
+int swm_output_resource_head_idx(const struct swm_server *s, struct wl_resource *output_res) {
+    (void)s; (void)output_res; return 0;
+}
 
 static bool test_msg_on_action(struct swm_server *s, const char *act, const char *arg) {
     if (strcmp(act, "focus-column") == 0 && arg) {
@@ -165,6 +174,7 @@ int main(void) {
         struct swm_view v1 = { .id = 2, .mapped = true, .app_id = "firefox",  .title = "browser" };
         swm_layout_add_view(&s.layout, &v0);
         swm_layout_add_view(&s.layout, &v1);
+        swm_layout_toggle_sticky(&s.layout);
 
         assert(swm_ipc_init(&s, sock_path, test_msg_on_action));
         assert(write(ready_pipe[1], "R", 1) == 1);
@@ -190,21 +200,44 @@ int main(void) {
 
     char out[4096];
 
-    /* 1. --version exits 0 */
+    /* 1. --version and -V exit 0; --help exits 0 on stdout; bare -s exits 1 */
     const char *ver_args[] = { "--version", NULL };
     int rc = run_msg_cli(NULL, ver_args, out, sizeof(out));
     assert(rc == 0);
-    assert(strstr(out, "wls-wm-msg ") != NULL);
+    assert(strstr(out, "wls-wm-msg 0.22.0") != NULL);
 
-    /* 2. get-state exits 0 and includes outputs[] + locked + scale + output_name */
+    const char *v_alias[] = { "-V", NULL };
+    rc = run_msg_cli(NULL, v_alias, out, sizeof(out));
+    assert(rc == 0);
+    assert(strstr(out, "wls-wm-msg 0.22.0") != NULL);
+
+    const char *help_args[] = { "--help", NULL };
+    rc = run_msg_cli(NULL, help_args, out, sizeof(out));
+    assert(rc == 0);
+    assert(strstr(out, "Usage: wls-wm-msg") != NULL);
+
+    const char *missing_s[] = { "-s", NULL };
+    rc = run_msg_cli(NULL, missing_s, out, sizeof(out));
+    assert(rc == 1);
+
+    /* 2. get-state exits 0 and includes outputs[] + locked + scale + scratchpad_count */
     const char *st_args[] = { "get-state", NULL };
     rc = run_msg_cli(sock_path, st_args, out, sizeof(out));
     assert(rc == 0);
     assert(strstr(out, "\"type\":\"state\"") != NULL);
     assert(strstr(out, "\"locked\":false") != NULL);
+    assert(strstr(out, "\"scratchpad_count\":0") != NULL);
     assert(strstr(out, "\"scale\":1.25") != NULL);
     assert(strstr(out, "\"outputs\":[{\"name\":\"eDP-1\",\"active\":true,\"active_workspace\":0") != NULL);
     assert(strstr(out, "{\"name\":\"DP-1\",\"active\":false,\"active_workspace\":1,\"scale\":1.00,\"width\":2560,\"height\":1440,\"x\":1536,\"y\":0}") != NULL);
+
+    /* 2b. get-windows exports sticky and scratchpad flags */
+    const char *win_args[] = { "get-windows", NULL };
+    rc = run_msg_cli(sock_path, win_args, out, sizeof(out));
+    assert(rc == 0);
+    assert(strstr(out, "\"sticky\":false") != NULL);
+    assert(strstr(out, "\"sticky\":true") != NULL);
+    assert(strstr(out, "\"scratchpad\":false") != NULL);
 
     /* 3. get-diagnostics exits 0 with exact schema */
     const char *dg_args[] = { "get-diagnostics", NULL };

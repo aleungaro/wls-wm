@@ -7,6 +7,8 @@ struct swm_lock_surface {
     struct swm_server *server;
     struct swm_surface *surface;
     struct wl_resource *resource;
+    uint32_t last_cfg_w;
+    uint32_t last_cfg_h;
     bool configured;
     bool mapped;
 };
@@ -25,9 +27,17 @@ static void lock_surface_configure(struct swm_lock_surface *ls) {
     if (!ls || !ls->resource || !ls->server) return;
     uint32_t w = ls->server->layout.viewport_w > 0.0 ? (uint32_t)ls->server->layout.viewport_w : 1280u;
     uint32_t h = ls->server->layout.viewport_h > 0.0 ? (uint32_t)ls->server->layout.viewport_h : 720u;
+    if (ls->configured && ls->last_cfg_w == w && ls->last_cfg_h == h) return;
     uint32_t serial = wl_display_next_serial(ls->server->display);
     ls->configured = true;
+    ls->last_cfg_w = w;
+    ls->last_cfg_h = h;
     ext_session_lock_surface_v1_send_configure(ls->resource, serial, w, h);
+}
+
+void swm_lock_surface_reconfigure(struct swm_server *s) {
+    if (!s || !s->session_lock_active || !s->lock_surface) return;
+    lock_surface_configure(s->lock_surface);
 }
 
 void swm_lock_surface_on_wl_destroy(struct swm_lock_surface *ls) {

@@ -317,6 +317,7 @@ static void host_xdg_surface_configure(void *data, struct xdg_surface *xs, uint3
         double sc = s->layout.scale > 0.0 ? s->layout.scale : 1.0;
         swm_layout_resize_viewport(&s->layout, (double)nb->width / sc, (double)nb->height / sc, sc);
         swm_layer_arrange(s);
+        swm_lock_surface_reconfigure(s);
         swm_configure_all_views(s);
         if (s->vk) {
             swm_vk_resize(s->vk, (uint32_t)nb->width, (uint32_t)nb->height);
@@ -389,18 +390,33 @@ static int on_host_display_event(int fd, uint32_t mask, void *data) {
     }
 
     if (mask & WL_EVENT_READABLE) {
-        if (wl_display_dispatch(nb->host_display) < 0) {
-            int err = wl_display_get_error(nb->host_display);
-            swm_log(SWM_LOG_ERROR, "nested",
-                    "host Wayland display disconnected (err=%d: %s); shutting down",
-                    err, strerror(err ? err : errno));
-            nb->base.server->running = false;
-            wl_display_terminate(nb->base.server->display);
-            return 0;
+        /* Non-blocking dispatch: Vulkan WSI may have already drained host_fd on its own queue,
+         * so wl_display_dispatch() could block forever. */
+        while (wl_display_prepare_read(nb->host_display) != 0) {
+            if (wl_display_dispatch_pending(nb->host_display) < 0) {
+                goto disconnect;
+            }
+        }
+        if (wl_display_read_events(nb->host_display) < 0) {
+            goto disconnect;
+        }
+        if (wl_display_dispatch_pending(nb->host_display) < 0) {
+            goto disconnect;
         }
     }
     wl_display_flush(nb->host_display);
     return 0;
+
+disconnect:
+    {
+        int err = wl_display_get_error(nb->host_display);
+        swm_log(SWM_LOG_ERROR, "nested",
+                "host Wayland display disconnected (err=%d: %s); shutting down",
+                err, strerror(err ? err : errno));
+        nb->base.server->running = false;
+        wl_display_terminate(nb->base.server->display);
+        return 0;
+    }
 }
 
 static void *nested_get_wl_display(struct swm_backend *b) {
